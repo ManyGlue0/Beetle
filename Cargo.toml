@@ -27,6 +27,8 @@ fancy-regex = "0.20.2"
 half = "2.7.1"
 libloading = "0.8"
 memmap2 = "0.9.12"
+serde_json = { version = "1", features = ["preserve_order"] }
+ctrlc = "3"
 
 [profile.release]
 debug = "line-tables-only"

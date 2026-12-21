@@ -12,3 +12,4 @@ anyhow.workspace = true
 fancy-regex.workspace = true
 half.workspace = true
 memmap2.workspace = true
+serde_json.workspace = true

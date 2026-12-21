@@ -121,7 +121,7 @@ fn a_chosen_token_is_the_next_input() {
         fed.staged = None;
         fed.step(token).unwrap();
         assert!(e.logits().unwrap() == fed.logits().unwrap(), "step {draw}");
-        token = e.choose(&sampling, &[], draw).unwrap();
+        token = e.choose(&sampling, draw).unwrap();
     }
     // a token other than the chosen one
     e.step(token ^ 1).unwrap();

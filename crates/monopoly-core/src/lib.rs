@@ -1,5 +1,7 @@
-//! What every model family needs besides the GPU: GGUF files, tokenizer, quantization formats and sampling rules.
+//! What every model family needs besides the GPU: GGUF files, tokenizer, quantization formats,
+//! conversations and sampling rules.
 
+pub mod chat;
 mod codec_tables;
 pub mod codecs;
 pub mod gguf;

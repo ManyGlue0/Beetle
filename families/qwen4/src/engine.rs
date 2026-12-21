@@ -249,7 +249,8 @@ impl Engine {
 
     /// Choose the token after the last one. `draw` numbers the draws of a request. The logits change, unless the choice
     /// is the best one.
-    pub fn choose(&mut self, s: &Sampling, history: &[u32], draw: u64) -> Result<u32> {
+    pub fn choose(&mut self, s: &Sampling, draw: u64) -> Result<u32> {
+        let history = &self.tokens;
         if s.is_greedy() && s.penalized(history).is_empty() && s.ban.is_none() {
             return self.best();
         }

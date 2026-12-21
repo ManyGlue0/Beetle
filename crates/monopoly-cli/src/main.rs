@@ -1,3 +1,4 @@
+mod chat;
 mod generate;
 mod npy;
 
@@ -6,8 +7,10 @@ use std::path::PathBuf;
 
 use anyhow::{Result, ensure};
 use clap::{Args, Parser, Subcommand};
+use monopoly_core::chat::Message;
 use monopoly_core::{Gguf, Header, Sampling, Tokenizer, Value};
 use monopoly_cuda::{Gpu, Limits, check};
+use monopoly_qwen4::chat::Effort;
 use monopoly_qwen4::{KvFormats, Options};
 
 /// One inference engine for several families of large models.
@@ -28,15 +31,21 @@ enum Command {
         /// Tokens to write at most
         #[arg(short, default_value_t = 256)]
         n: usize,
-        /// 0 always takes the most likely token
-        #[arg(long, default_value_t = 0.0)]
-        temperature: f32,
-        #[arg(long, default_value_t = 0.95)]
-        top_p: f32,
-        #[arg(long, default_value_t = 20)]
-        top_k: u32,
-        #[arg(long, default_value_t = 0)]
-        seed: u64,
+        #[command(flatten)]
+        sampling: SamplingArgs,
+    },
+    /// Talk with a model
+    Chat {
+        #[command(flatten)]
+        load: Load,
+        /// Instructions for the whole conversation
+        #[arg(long)]
+        system: Option<String>,
+        /// How long to think before answering: off, low, high or xhigh
+        #[arg(long, default_value_t)]
+        think: Effort,
+        #[command(flatten)]
+        sampling: SamplingArgs,
     },
     /// Measure the speed of prompts and of decoding
     Bench {
@@ -55,6 +64,37 @@ enum Command {
     /// Tools for working on Monopoly itself
     #[command(subcommand)]
     Dev(Dev),
+}
+
+/// What is not given is as the model's file recommends, and without randomness if it doesn't.
+#[derive(Args)]
+struct SamplingArgs {
+    /// 0 always takes the most likely token, higher values vary more
+    #[arg(long)]
+    temperature: Option<f32>,
+    /// Choose among the most likely tokens that make up this probability
+    #[arg(long)]
+    top_p: Option<f32>,
+    /// Choose among this many of the most likely tokens; 0: all
+    #[arg(long)]
+    top_k: Option<u32>,
+    /// The same seed gives the same choices; random if not given
+    #[arg(long)]
+    seed: Option<u64>,
+}
+
+impl SamplingArgs {
+    fn get(&self, model: &Header) -> Sampling {
+        let recommended = |key: &str| model.f64(&format!("general.sampling.{key}")).ok();
+        let now = || std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_nanos() as u64);
+        Sampling {
+            temperature: self.temperature.or(recommended("temp").map(|v| v as f32)).unwrap_or(0.0),
+            top_p: self.top_p.or(recommended("top_p").map(|v| v as f32)).unwrap_or(1.0),
+            top_k: self.top_k.or(recommended("top_k").map(|v| v as u32)).unwrap_or(0),
+            seed: self.seed.unwrap_or_else(now),
+            ..Sampling::GREEDY
+        }
+    }
 }
 
 /// How to load a model.
@@ -103,6 +143,15 @@ enum Dev {
         /// List every tensor
         #[arg(long)]
         tensors: bool,
+        /// Print only this metadata text, whole
+        #[arg(long)]
+        key: Option<String>,
+    },
+    /// Print the prompt for a conversation: a JSON file with `messages` and `tools` as the OpenAI API writes them
+    Render {
+        conversation: PathBuf,
+        #[arg(long, default_value_t)]
+        think: Effort,
     },
     /// Print a text file's token ids as JSON
     Tokenize {
@@ -118,10 +167,15 @@ enum Dev {
 
 fn main() -> Result<()> {
     match Cli::parse().command {
-        Command::Run { load, prompt, n, temperature, top_p, top_k, seed } => {
-            let sampling = Sampling { temperature, top_p, top_k, seed, ..Sampling::GREEDY };
+        Command::Run { load, prompt, n, sampling } => {
             let (mut engine, tokenizer) = generate::load(&load.model, &load.options())?;
+            let sampling = sampling.get(engine.model());
             generate::run(&mut engine, &tokenizer, &prompt, n, &sampling)
+        }
+        Command::Chat { load, system, think, sampling } => {
+            let (engine, tokenizer) = generate::load(&load.model, &load.options())?;
+            let sampling = sampling.get(engine.model());
+            chat::Chat::new(engine, tokenizer, system, think, sampling)?.run()
         }
         Command::Bench { load, prompts, n, profile } => {
             ensure!(!prompts.is_empty() && !prompts.contains(&0), "prompts of 0 tokens");
@@ -155,7 +209,14 @@ fn dev(command: Dev) -> Result<()> {
             npy::write(&out.join("tokens.npy"), "<i4", &[tokens.len()], &tokens)?;
             npy::write(&out.join("logits.npy"), "<f4", &[tokens.len(), logits.len() / tokens.len()], &logits)?;
         }
-        Dev::Inspect { model, tensors } => inspect(&Header::read(model)?, tensors),
+        Dev::Inspect { model, key: Some(key), .. } => print!("{}", Header::read_part(model)?.str(&key)?),
+        Dev::Inspect { model, tensors, key: None } => inspect(&Header::read(model)?, tensors),
+        Dev::Render { conversation, think } => {
+            let request: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(conversation)?)?;
+            let list = |key: &str| request[key].as_array().cloned().unwrap_or_default();
+            let messages = list("messages").iter().map(Message::from_json).collect::<Result<Vec<_>>>()?;
+            print!("{}", monopoly_qwen4::chat::prompt(&messages, &list("tools"), think)?.text);
+        }
         Dev::Tokenize { model, text, special } => {
             // the first file of a split model is enough
             let tokenizer = Tokenizer::from_gguf(&Header::read_part(model)?)?;

@@ -14,6 +14,8 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+ctrlc.workspace = true
 monopoly-core.workspace = true
 monopoly-cuda.workspace = true
 monopoly-qwen4.workspace = true
+serde_json.workspace = true

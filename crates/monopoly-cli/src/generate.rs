@@ -5,6 +5,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{Result, ensure};
+use monopoly_core::chat::Utf8Stream;
 use monopoly_core::{Gguf, Sampling, Tokenizer};
 use monopoly_qwen4::{Engine, Options};
 
@@ -19,53 +20,64 @@ pub fn load(model: &Path, options: &Options) -> Result<(Engine, Tokenizer)> {
     Ok((engine, tokenizer))
 }
 
+/// Tokens generated, and how long it took.
+pub struct Generated {
+    pub tokens: usize,
+    pub seconds: f64,
+}
+
+/// Generate up to `n` tokens after what the engine has read, until the context is full or `each` returns false for a
+/// token. The engine has then processed every token before that one.
+pub fn generate(
+    engine: &mut Engine,
+    sampling: &Sampling,
+    draw: &mut u64,
+    n: usize,
+    each: &mut dyn FnMut(u32) -> Result<bool>,
+) -> Result<Generated> {
+    let start = Instant::now();
+    let mut tokens = 0;
+    while tokens < n && engine.tokens().len() < engine.context() {
+        let token = engine.choose(sampling, *draw)?;
+        *draw += 1;
+        if !each(token)? {
+            break;
+        }
+        engine.step(token)?;
+        tokens += 1;
+    }
+    Ok(Generated { tokens, seconds: start.elapsed().as_secs_f64() })
+}
+
 /// Continue `prompt` by up to `n` tokens.
 pub fn run(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &str, n: usize, sampling: &Sampling) -> Result<()> {
-    let mut history = tokenizer.encode_prompt(prompt, &[])?;
+    let tokens = tokenizer.encode_prompt(prompt, &[])?;
     let eos = engine.model().u64("tokenizer.ggml.eos_token_id").ok();
-    let prompt_tokens = history.len();
     let start = Instant::now();
-    engine.prefill(&history)?;
-    let mut token = engine.choose(sampling, &history, 0)?;
+    engine.prefill(&tokens)?;
+    // the GPU works in the background: the first token is there when the prompt is done
+    engine.best()?;
     let prefill = start.elapsed().as_secs_f64();
     print!("{prompt}");
 
-    let mut text = Vec::new();
-    let start = Instant::now();
-    for i in 1..=n {
+    let mut text = Utf8Stream::default();
+    let done = generate(engine, sampling, &mut 0, n, &mut |token| {
         if eos == Some(token.into()) {
-            break;
+            return Ok(false);
         }
-        history.push(token);
-        text.extend(tokenizer.token_bytes(token));
-        print_whole(&mut text)?;
-        if i < n {
-            engine.step(token)?;
-            token = engine.choose(sampling, &history, i as u64)?;
-        }
-    }
-    let seconds = start.elapsed().as_secs_f64();
-    println!("{}", String::from_utf8_lossy(&text));
-    let steps = (history.len() - prompt_tokens).saturating_sub(1);
+        print!("{}", text.push(&tokenizer.token_bytes(token)));
+        std::io::stdout().flush()?;
+        Ok(true)
+    })?;
+    println!("{}", text.finish());
     eprintln!(
-        "prompt: {prompt_tokens} tokens, {:.1} tok/s; output: {:.1} tok/s",
-        prompt_tokens as f64 / prefill,
-        steps as f64 / seconds
+        "prompt: {} tokens, {:.1} tok/s; output: {} tokens, {:.1} tok/s",
+        tokens.len(),
+        tokens.len() as f64 / prefill,
+        done.tokens,
+        done.tokens as f64 / done.seconds
     );
     Ok(())
-}
-
-/// Print the text up to the last whole character: a token can end in the middle of one.
-fn print_whole(text: &mut Vec<u8>) -> Result<()> {
-    let whole = match std::str::from_utf8(text) {
-        Ok(_) => text.len(),
-        // bytes that no further byte can complete are printed as they are
-        Err(e) if e.error_len().is_some() => text.len(),
-        Err(e) => e.valid_up_to(),
-    };
-    print!("{}", String::from_utf8_lossy(&text[..whole]));
-    text.drain(..whole);
-    Ok(std::io::stdout().flush()?)
 }
 
 /// About `n` tokens of prose.

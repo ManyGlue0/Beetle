@@ -1,6 +1,7 @@
 //! The Qwen4 family (`qwen4exp`): Gated DeltaNet and sparse attention layers over hyper-connection streams, a mixture
 //! of experts in every layer, and an n-gram memory.
 
+pub mod chat;
 pub mod config;
 mod engine;
 pub mod kv;

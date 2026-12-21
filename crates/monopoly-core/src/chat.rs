@@ -1,0 +1,223 @@
+//! Conversations, as every family's chat format takes and gives them.
+
+use std::ops::Range;
+
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Map, Value};
+
+use crate::Tokenizer;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    /// The result of a tool call.
+    Tool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Message {
+    pub role: Role,
+    pub text: String,
+    /// What the assistant thought before its answer.
+    pub reasoning: String,
+    /// The tools the assistant called.
+    pub calls: Vec<ToolCall>,
+    /// The call a tool result answers.
+    pub call_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolCall {
+    pub id: Option<String>,
+    pub name: String,
+    pub arguments: Map<String, Value>,
+}
+
+impl Message {
+    pub fn new(role: Role, text: impl Into<String>) -> Self {
+        Self { role, text: text.into(), reasoning: String::new(), calls: Vec::new(), call_id: None }
+    }
+
+    /// A message as the OpenAI API writes it.
+    pub fn from_json(m: &Value) -> Result<Self> {
+        let role = match m["role"].as_str().context("a message without a role")? {
+            "system" | "developer" => Role::System,
+            "user" => Role::User,
+            "assistant" => Role::Assistant,
+            "tool" => Role::Tool,
+            other => bail!("unknown message role `{other}`"),
+        };
+        // the key a client uses says which one it means, even when it is null
+        let reasoning = m.get("reasoning_content").unwrap_or(&m["reasoning"]);
+        let calls = match &m["tool_calls"] {
+            Value::Null => Vec::new(),
+            Value::Array(calls) => calls.iter().map(ToolCall::from_json).collect::<Result<_>>()?,
+            _ => bail!("tool_calls is not a list"),
+        };
+        let call_id = m["tool_call_id"].as_str().map(str::to_owned);
+        Ok(Self { role, text: text(&m["content"])?, reasoning: text(reasoning)?, calls, call_id })
+    }
+}
+
+/// The text of a message's content: a string or a list of parts.
+fn text(content: &Value) -> Result<String> {
+    match content {
+        Value::Null => Ok(String::new()),
+        Value::String(s) => Ok(s.clone()),
+        Value::Array(parts) => parts
+            .iter()
+            .map(|part| match (part, part["type"].as_str()) {
+                (Value::String(s), _) => Ok(s.as_str()),
+                (_, None | Some("text" | "input_text")) => part["text"].as_str().context("a text part without text"),
+                (_, Some(kind)) => bail!("content of type `{kind}` is not supported"),
+            })
+            .collect(),
+        _ => bail!("content is neither text nor a list of parts"),
+    }
+}
+
+impl ToolCall {
+    fn from_json(call: &Value) -> Result<Self> {
+        let function = if call["function"].is_object() { &call["function"] } else { call };
+        let arguments = match &function["arguments"] {
+            Value::Null => Map::new(),
+            Value::String(s) if s.trim().is_empty() => Map::new(),
+            Value::String(s) => serde_json::from_str(s).context("a tool call's arguments are not a JSON object")?,
+            Value::Object(m) => m.clone(),
+            _ => bail!("a tool call's arguments are not a JSON object"),
+        };
+        let name = function["name"].as_str().context("a tool call without a name")?.to_owned();
+        ensure!(!name.is_empty(), "a tool call without a name");
+        Ok(Self { id: call["id"].as_str().map(str::to_owned), name, arguments })
+    }
+}
+
+/// A piece of a parsed answer.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    Reasoning(String),
+    Text(String),
+    Call(ToolCall),
+    /// A tool call that does not have the family's form, as the model wrote it.
+    BadCall(String),
+    /// The end of the turn.
+    End,
+}
+
+/// A prompt under construction: its text, and which parts of it are somebody's words, where the strings of control
+/// tokens are only text. Without that a message could fake a turn.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Prompt {
+    pub text: String,
+    pub literal: Vec<Range<usize>>,
+}
+
+impl Prompt {
+    /// Text of the format itself.
+    pub fn format(&mut self, s: &str) {
+        self.text.push_str(s);
+    }
+
+    /// Words of a user, tool or model.
+    pub fn words(&mut self, s: &str) {
+        let start = self.text.len();
+        self.text.push_str(s);
+        self.literal.push(start..self.text.len());
+    }
+
+    pub fn tokens(&self, tokenizer: &Tokenizer) -> Result<Vec<u32>> {
+        tokenizer.encode_prompt(&self.text, &self.literal)
+    }
+}
+
+/// Joins the bytes of tokens into text: a token can end in the middle of a character.
+#[derive(Default)]
+pub struct Utf8Stream(Vec<u8>);
+
+impl Utf8Stream {
+    /// The text up to the last whole character.
+    pub fn push(&mut self, bytes: &[u8]) -> String {
+        self.0.extend(bytes);
+        let mut whole = 0;
+        while let Err(e) = std::str::from_utf8(&self.0[whole..]) {
+            whole += e.valid_up_to();
+            match e.error_len() {
+                // no further byte can complete these
+                Some(n) => whole += n,
+                None => return self.take(whole),
+            }
+        }
+        self.take(self.0.len())
+    }
+
+    /// What is left at the end.
+    pub fn finish(&mut self) -> String {
+        self.take(self.0.len())
+    }
+
+    fn take(&mut self, n: usize) -> String {
+        let text = String::from_utf8_lossy(&self.0[..n]).into_owned();
+        self.0.drain(..n);
+        text
+    }
+}
+
+/// JSON as Python's `json.dumps(v, ensure_ascii=False)` writes it, which is what chat templates give the models.
+pub fn python_json(v: &Value) -> String {
+    let list = |items: Vec<String>| items.join(", ");
+    match v {
+        Value::Object(m) => {
+            let item = |(k, v): (&String, &Value)| format!("{}: {}", Value::from(k.as_str()), python_json(v));
+            format!("{{{}}}", list(m.iter().map(item).collect()))
+        }
+        Value::Array(a) => format!("[{}]", list(a.iter().map(python_json).collect())),
+        _ => v.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn messages_from_json() {
+        let m = Message::from_json(&json!({"role": "user", "content": ["a", {"type": "text", "text": "b"}]})).unwrap();
+        assert_eq!(m, Message::new(Role::User, "ab"));
+        let m = Message::from_json(&json!({
+            "role": "assistant", "content": null, "reasoning_content": "hm",
+            "tool_calls": [{"id": "1", "function": {"name": "f", "arguments": "{\"b\": 1, \"a\": 2}"}}],
+        }))
+        .unwrap();
+        assert_eq!((m.text.as_str(), m.reasoning.as_str(), m.calls[0].name.as_str()), ("", "hm", "f"));
+        assert!(m.calls[0].arguments.keys().eq(["b", "a"]));
+        for bad in [
+            json!({"content": "x"}),
+            json!({"role": "king", "content": "x"}),
+            json!({"role": "user", "content": 5}),
+            json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}),
+            json!({"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": "[1]"}}]}),
+        ] {
+            assert!(Message::from_json(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn json_as_python_writes_it() {
+        let v = json!({"b": [1, 2.5, "é\n\"", {}], "a": null, "c": []});
+        assert_eq!(python_json(&v), r#"{"b": [1, 2.5, "é\n\"", {}], "a": null, "c": []}"#);
+    }
+
+    #[test]
+    fn characters_over_several_tokens() {
+        let mut s = Utf8Stream::default();
+        let bytes = "a🙂é".as_bytes();
+        let parts = [&bytes[..3], &bytes[3..6], &bytes[6..]].map(|b| s.push(b));
+        assert_eq!(parts, ["a", "🙂", "é"]);
+        // a byte that cannot start a character, then one that waits for the rest
+        assert_eq!(s.push(b"\xffb\xc3"), "\u{fffd}b");
+        assert_eq!((s.finish(), s.finish()), ("\u{fffd}".into(), String::new()));
+    }
+}
