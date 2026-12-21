@@ -108,6 +108,12 @@ struct Load {
     /// KV cache format: f16, q8, q6 or q4, or two of them for keys and values, as in q8:q4
     #[arg(long, default_value_t)]
     kv: KvFormats,
+    /// Tokens to guess ahead per pass, 0 to 7; 2 if there is room for the head that guesses, unless given
+    #[arg(long)]
+    draft: Option<usize>,
+    /// Let the guesses look at only so many of the last tokens, which leaves room for more context
+    #[arg(long)]
+    draft_window: Option<usize>,
     /// Tokens of a prompt to process at once: fewer take less memory, more are faster
     #[arg(long, default_value_t = 1024, value_parser = clap::value_parser!(u32).range(1..=4096))]
     chunk: u32,
@@ -118,7 +124,15 @@ struct Load {
 
 impl Load {
     fn options(&self) -> Options {
-        Options { context: self.ctx, kv: self.kv, chunk: self.chunk as usize, record: !self.no_record }
+        Options {
+            context: self.ctx,
+            kv: self.kv,
+            streams: 1,
+            drafts: self.draft,
+            draft_window: self.draft_window,
+            chunk: self.chunk as usize,
+            record: !self.no_record,
+        }
     }
 }
 
@@ -168,22 +182,22 @@ enum Dev {
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Run { load, prompt, n, sampling } => {
-            let (mut engine, tokenizer) = generate::load(&load.model, &load.options())?;
+            let mut engine = generate::load(&load.model, &load.options())?;
             let sampling = sampling.get(engine.model());
-            generate::run(&mut engine, &tokenizer, &prompt, n, &sampling)
+            generate::run(&mut engine, &prompt, n, &sampling)
         }
         Command::Chat { load, system, think, sampling } => {
-            let (engine, tokenizer) = generate::load(&load.model, &load.options())?;
+            let engine = generate::load(&load.model, &load.options())?;
             let sampling = sampling.get(engine.model());
-            chat::Chat::new(engine, tokenizer, system, think, sampling)?.run()
+            chat::Chat::new(engine, system, think, sampling).run()
         }
         Command::Bench { load, prompts, n, profile } => {
             ensure!(!prompts.is_empty() && !prompts.contains(&0), "prompts of 0 tokens");
-            let (mut engine, tokenizer) = generate::load(&load.model, &load.options())?;
+            let mut engine = generate::load(&load.model, &load.options())?;
             if profile {
-                return generate::profile(&mut engine, &tokenizer, prompts[0], 8);
+                return generate::profile(&mut engine, prompts[0], 8);
             }
-            generate::bench(&mut engine, &tokenizer, &prompts, n)
+            generate::bench(&mut engine, &prompts, n)
         }
         Command::Dev(command) => dev(command),
     }
@@ -192,13 +206,13 @@ fn main() -> Result<()> {
 fn dev(command: Dev) -> Result<()> {
     match command {
         Dev::Logits { load, text, out, n, steps } => {
-            let (mut engine, tokenizer) = generate::load(&load.model, &load.options())?;
-            let mut tokens = tokenizer.encode_text(&std::fs::read_to_string(text)?)?;
+            let mut engine = generate::load(&load.model, &load.options())?;
+            let mut tokens = engine.tokenizer().encode_text(&std::fs::read_to_string(text)?)?;
             tokens.truncate(n);
             let logits = if steps {
                 let mut all = Vec::new();
                 for &token in &tokens {
-                    engine.step(token)?;
+                    engine.step(0, token)?;
                     all.extend(engine.logits()?);
                 }
                 all

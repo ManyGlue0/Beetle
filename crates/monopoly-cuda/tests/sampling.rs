@@ -43,7 +43,8 @@ fn draws_follow_the_cpu_distribution() {
     let (logits, order) = logits();
     // the window holds the best tokens, so that the penalties change the outcome
     let history = [order[0], order[0], order[1], order[3], 7, 7, 7];
-    let penalties = Sampling { repeat_penalty: 1.3, presence_penalty: 0.5, frequency_penalty: 0.4, window: 64, ..PLAIN };
+    let penalties =
+        Sampling { repeat_penalty: 1.3, presence_penalty: 0.5, frequency_penalty: 0.4, window: 64, ..PLAIN };
     let cases = [
         penalties,
         Sampling { temperature: 0.8, top_k: 40, ban: Some(order[2]), ..penalties },
@@ -56,7 +57,8 @@ fn draws_follow_the_cpu_distribution() {
         let draws = if want.len() == 1 { 20 } else { 3000 };
         for d in 0..draws {
             gpu.copy(x.ptr, original.ptr, N * 4).unwrap();
-            sampler.draw(&gpu, x.ptr, N, &s, &history, d as u64, out.at(d * 4), 0).unwrap();
+            let s = Sampling { seed: d as u64, ..s };
+            sampler.draw(&gpu, x.ptr, N, &s, &history, out.at(d * 4), 0).unwrap();
         }
         let gap = gap(&gpu.read(out.ptr, draws).unwrap(), &want);
         assert!(gap < 0.035, "{s:?}: {gap}");
@@ -90,6 +92,35 @@ fn drafts_do_not_change_the_distribution() {
             let gap = gap(&tokens, &want);
             assert!(gap < 0.02, "draft {draft}, {s:?}: {gap}");
         }
+    }
+}
+
+/// The tokens after checked drafts, each row with the penalties of its own history.
+#[test]
+fn checked_drafts_follow_the_cpu_distribution() {
+    let gpu = gpu();
+    let mut sampler = Sampler::new(&gpu).unwrap();
+    let (logits, order) = logits();
+    let s = Sampling { temperature: 1.0, top_k: 4, repeat_penalty: 1.3, presence_penalty: 0.5, window: 64, ..PLAIN };
+    // the last token read, and a likely draft that is itself penalized in the row after it
+    let history = [7, order[1], 9, order[0]];
+    let original = gpu.upload(&[&logits[..], &logits].concat()).unwrap();
+    let x = gpu.alloc(2 * N * 4).unwrap();
+    let (mut first, mut second) = (Vec::new(), Vec::new());
+    for seed in 0..6000 {
+        gpu.copy(x.ptr, original.ptr, 2 * N * 4).unwrap();
+        let (taken, token) = sampler.check(&gpu, x.ptr, N, &Sampling { seed, ..s }, &history, 2).unwrap();
+        if taken == 1 {
+            first.push(order[0] as i32);
+            second.push(token as i32);
+        } else {
+            assert_ne!(token, order[0], "a refused draft was drawn");
+            first.push(token as i32);
+        }
+    }
+    for (drawn, read) in [(first, 3), (second, 4)] {
+        let gap = gap(&drawn, &distribution(&mut logits.clone(), &s, &history[..read], None));
+        assert!(drawn.len() > 500 && gap < 0.04, "after {read} tokens, {} draws: {gap}", drawn.len());
     }
 }
 

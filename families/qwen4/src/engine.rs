@@ -1,60 +1,120 @@
-//! A loaded model and its one sequence.
+//! A loaded model: its buffers, and the passes over one stream. What the streams do with them is in `stream`.
 
-use std::ops::Range;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use monopoly_core::codecs;
-use monopoly_core::{Gguf, Sampling};
+use monopoly_core::sampling::{Rng, Sampling, sample};
+use monopoly_core::{Gguf, Tokenizer};
 use monopoly_cuda::sampler::Sampler;
 use monopoly_cuda::{DevBuf, Gpu, Graph, Limits};
 
 use crate::config::Config;
+use crate::draft::Drafting;
 use crate::kv::KvFormats;
-use crate::pass::{Pass, Pending};
-use crate::state::{Scratch, State};
+use crate::pass::{Pass, Tokens};
+use crate::state::{Scratch, Shape, State};
+use crate::stream::Stream;
 use crate::weights::{ENGRAM_TABLE, Weights, vram_bytes};
 
 const MIB: usize = 1 << 20;
-/// Contexts are whole multiples of this.
+/// Contexts are whole multiples of this when they are as long as fits.
 const CONTEXT_STEP: usize = 4096;
 /// Most tokens whose logits are all kept at once.
 const ALL_LOGITS: usize = 64;
+/// Most tokens of a short pass: over drafts to check, or over one token of several streams. The products have kernels
+/// for so few.
+pub const SHORT: usize = 8;
+/// Drafts per pass when nothing else is asked for.
+const DRAFTS: usize = 2;
 
 pub struct Options {
-    /// Positions of the context; as many as fit if not given.
+    /// Positions of each stream's context; as many as fit if not given.
     pub context: Option<usize>,
     pub kv: KvFormats,
+    /// Sequences that can be written at the same time, up to 8.
+    pub streams: usize,
+    /// Tokens to draft per pass, up to 7; 0 leaves the drafting head out. If not given: 2 when the head fits.
+    pub drafts: Option<usize>,
+    /// Let the drafting head remember only so many of the last positions, which saves memory.
+    pub draft_window: Option<usize>,
     /// Tokens of a prompt that are processed at once.
     pub chunk: usize,
-    /// Record the decode step and replay it. Without, every kernel is launched on its own.
+    /// Record the passes that are repeated and replay them. Without, every kernel is launched on its own.
     pub record: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { context: None, kv: KvFormats::default(), chunk: 1024, record: true }
+        Self {
+            context: None,
+            kv: KvFormats::default(),
+            streams: 1,
+            drafts: None,
+            draft_window: None,
+            chunk: 1024,
+            record: true,
+        }
     }
 }
 
+/// The recorded pieces of work.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum Work {
+    /// A step of a stream, before and after the engram.
+    StepStart(usize),
+    StepEnd(usize),
+    /// A pass of `t` tokens that checks a stream's drafts, before and after the engram.
+    CheckStart { stream: usize, t: usize },
+    CheckEnd { stream: usize, t: usize },
+    /// Drafts after `rows` tokens, chosen from the first `vocabulary` ones.
+    Draft { stream: usize, rows: usize, vocabulary: usize },
+    /// Taking drafts back: only the first `n` tokens of a pass stay.
+    Keep { stream: usize, n: usize },
+    /// One token of `t` streams each, before and after the engram.
+    TogetherStart(usize),
+    TogetherEnd(usize),
+}
+
+/// For passes over a few tokens.
+pub(crate) struct Short {
+    pub scratch: Scratch,
+    /// The row table of a pass over several streams.
+    pub rows: DevBuf,
+    /// The logits after each token, and the best token.
+    pub logits: DevBuf,
+    pub next: DevBuf,
+}
+
 pub struct Engine {
-    // a graph refers to the buffers below: it goes first
-    step: Option<(Graph, Pending, Graph)>,
+    // they refer to the buffers below, so they go first
+    graphs: RefCell<HashMap<Work, Graph>>,
     batch: Option<Scratch>,
-    single: Scratch,
-    sampler: Sampler,
-    logits: DevBuf,
-    next: DevBuf,
-    state: State,
+    pub(crate) short: Short,
+    pub(crate) single: Scratch,
+    pub(crate) drafting: Option<Drafting>,
+    pub(crate) sampler: Sampler,
+    /// The logits of the last prompt or step, and the token chosen from them.
+    pub(crate) logits: DevBuf,
+    pub(crate) next: DevBuf,
+    /// The stream and the number of tokens they belong to.
+    pub(crate) logits_of: Option<(usize, usize)>,
+    pub(crate) state: State,
     pub(crate) weights: Weights,
     engram: Option<EngramTable>,
-    gpu: Gpu,
-    cfg: Config,
+    pub(crate) gpu: Gpu,
+    pub(crate) cfg: Config,
     model: Gguf,
+    tokenizer: Arc<Tokenizer>,
     chunk: usize,
     record: bool,
-    tokens: Vec<u32>,
-    /// The last pass was a step, which leaves the position after it on the GPU.
-    stepped: bool,
+    /// All weights have kernels for batches.
+    pub(crate) batches: bool,
+    pub(crate) streams: Vec<Stream>,
+    /// The stream of the last step, which leaves the position after it on the GPU.
+    pub(crate) stepped: Option<usize>,
     /// The token chosen after that step, which is already the input of the next one.
     pub(crate) staged: Option<u32>,
 }
@@ -69,28 +129,48 @@ impl Engine {
     /// `progress` is called with the number of layers loaded and of all layers.
     pub fn load(model: Gguf, options: &Options, progress: &mut dyn FnMut(usize, usize)) -> Result<Self> {
         let cfg = Config::from_gguf(&model)?;
-        ensure!(options.chunk >= 1, "chunks of 0 tokens");
-        let gpu = Gpu::new(0, crate::KERNELS, Limits::default())?;
-        let reserve = reserve(options.chunk);
-        let per_position = State::bytes_per_position(&cfg, options.kv);
-        let free = gpu.free_vram()?;
-        let least = options.context.unwrap_or(CONTEXT_STEP);
+        let &Options { kv, streams, chunk, .. } = options;
+        ensure!(chunk >= 1, "chunks of 0 tokens");
+        ensure!((1..=SHORT).contains(&streams), "{streams} streams (1 to {SHORT} are supported)");
+        let has_head = cfg.n_layer_mtp > 0;
+        let drafts = options.drafts.unwrap_or(if has_head { DRAFTS } else { 0 });
+        ensure!(drafts < SHORT, "{drafts} drafts per pass (up to {} are supported)", SHORT - 1);
+        ensure!(drafts == 0 || has_head, "this model has no head for drafting");
+        let window = options.draft_window.unwrap_or(0);
+        let window_ok = window % cfg.idx_block == 0 && (window == 0 || window >= 2 * cfg.idx_top_k);
+        let (smallest, step) = (2 * cfg.idx_top_k, cfg.idx_block);
+        ensure!(window_ok, "a draft window of {window} (at least {smallest}, in steps of {step})");
+        let least = options.context.unwrap_or(CONTEXT_STEP.min(cfg.context_length));
         ensure!(least >= 1 && least <= cfg.context_length, "the model's context has {} positions", cfg.context_length);
+
+        let tokenizer = Arc::new(Tokenizer::from_gguf(&model)?);
+        let gpu = Gpu::new(0, crate::KERNELS, Limits::default())?;
+        let free = gpu.free_vram()?;
+        let per_position = |head| streams * State::bytes_per_position(&cfg, kv, head, window);
+        // a stream has its state and the copy to come back to; the first one's is in the fixed part, as are the copies
+        // for taking back two drafts
+        let reserve = |head| {
+            let copies = (streams - 1) * 2 + drafts.saturating_sub(DRAFTS);
+            reserve(chunk) + copies * State::bytes_per_stream(&cfg, kv, false, 0)
+                + if head { streams * State::bytes_per_stream(&cfg, kv, true, window) } else { 0 }
+        };
+        let needed = |head| vram_bytes(&model, &cfg, head) + reserve(head) + least * per_position(head);
+        // the drafting head is worth less than a model that fits
+        let head = drafts > 0 && (options.drafts.is_some() || needed(true) <= free);
         // On Windows an allocation past the VRAM does not fail but moves memory to RAM, and everything gets slow.
-        let needed = vram_bytes(&model, &cfg) + reserve + least * per_position;
         ensure!(
-            needed <= free,
+            needed(head) <= free,
             "the model does not fit in VRAM: with a context of {least} it takes {} MiB, and {} MiB are free",
-            needed / MIB,
+            needed(head) / MIB,
             free / MIB
         );
-        let weights = Weights::load(&gpu, &model, &cfg, &mut |done| progress(done, cfg.n_layer))?;
+        let weights = Weights::load(&gpu, &model, &cfg, head, &mut |done| progress(done, cfg.n_layer))?;
         gpu.sync()?;
         let context = match options.context {
             Some(n) => n,
             None => {
-                let room = gpu.free_vram()?.saturating_sub(reserve) / per_position;
-                (room / CONTEXT_STEP * CONTEXT_STEP).clamp(CONTEXT_STEP, cfg.context_length)
+                let room = gpu.free_vram()?.saturating_sub(reserve(head)) / per_position(head);
+                (room / CONTEXT_STEP * CONTEXT_STEP).max(CONTEXT_STEP).min(cfg.context_length)
             }
         };
         // the block scores need a whole number of blocks
@@ -109,23 +189,35 @@ impl Engine {
             }
             None => None,
         };
+        let state = State::new(&gpu, &cfg, Shape { kv, positions, streams, head, window })?;
+        let batches = weights.batches();
         Ok(Self {
-            step: None,
+            graphs: RefCell::default(),
             batch: None,
-            single: Scratch::new(&gpu, &cfg, positions, 1)?,
+            short: Short {
+                scratch: Scratch::new(&gpu, &cfg, positions, SHORT, head)?,
+                rows: gpu.alloc(SHORT * 8)?,
+                logits: gpu.alloc(SHORT * cfg.n_vocab * 4)?,
+                next: gpu.alloc(SHORT * 4)?,
+            },
+            single: Scratch::new(&gpu, &cfg, positions, 1, head)?,
+            drafting: if head && batches { Some(Drafting::new(&gpu, &cfg, &state, drafts)?) } else { None },
             sampler: Sampler::new(&gpu)?,
             logits: gpu.alloc(cfg.n_vocab * 4)?,
             next: gpu.alloc(4)?,
-            state: State::new(&gpu, &cfg, options.kv, positions)?,
+            logits_of: None,
+            state,
             weights,
             engram,
             gpu,
             cfg,
             model,
-            chunk: options.chunk,
+            tokenizer,
+            chunk,
             record: options.record,
-            tokens: Vec::new(),
-            stepped: false,
+            batches,
+            streams: (0..streams).map(|_| Stream::default()).collect(),
+            stepped: None,
             staged: None,
         })
     }
@@ -142,125 +234,156 @@ impl Engine {
         &self.model
     }
 
-    /// Positions of the context.
-    pub fn context(&self) -> usize {
-        self.state.positions
+    pub fn tokenizer(&self) -> &Arc<Tokenizer> {
+        &self.tokenizer
     }
 
-    /// The sequence so far.
-    pub fn tokens(&self) -> &[u32] {
-        &self.tokens
+    /// Tokens drafted per pass.
+    pub fn drafts(&self) -> usize {
+        self.drafting.as_ref().map_or(0, |d| d.count)
     }
 
-    /// Start a new sequence.
-    pub fn reset(&mut self) -> Result<()> {
-        self.tokens.clear();
-        (self.stepped, self.staged) = (false, None);
-        self.state.reset(&self.gpu)
-    }
-
-    /// Process `tokens` as the next ones, in chunks. The logits after the last are then ready to choose from.
-    pub fn prefill(&mut self, tokens: &[u32]) -> Result<()> {
-        self.check(tokens)?;
-        if !self.can_batch() {
-            return tokens.iter().try_for_each(|&t| self.step(t));
+    /// Process `tokens` as the next ones of a stream, in chunks. The logits after the last are then ready to choose
+    /// from. `reading` is called with the number of tokens done; when it returns false, the rest is left out, and so
+    /// is this function's result.
+    pub fn prefill(
+        &mut self,
+        stream: usize,
+        tokens: &[u32],
+        reading: &mut dyn FnMut(usize) -> bool,
+    ) -> Result<bool> {
+        self.check(stream, tokens)?;
+        let mut done = 0;
+        if !self.batches {
+            for &token in tokens {
+                self.step(stream, token)?;
+                done += 1;
+                if done < tokens.len() && !reading(done) {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
         }
+        self.leave_step();
         let chunk = self.chunk.min(tokens.len());
         self.ensure_batch(chunk)?;
-        let mut left = tokens.len();
         for chunk in tokens.chunks(chunk) {
-            left -= chunk.len();
-            self.extend(chunk);
-            let (pass, pending) = self.run_last(chunk.len())?;
-            if left == 0 {
-                pass.last_logits(pending, self.logits.ptr)?;
-                self.sampler.greedy(&self.gpu, self.logits.ptr, self.cfg.n_vocab, self.next.ptr, None)?;
+            self.streams[stream].tokens.extend_from_slice(chunk);
+            done += chunk.len();
+            self.read_chunk(stream, chunk.len(), done == tokens.len())?;
+            if done < tokens.len() && !reading(done) {
+                return Ok(false);
             }
         }
-        Ok(())
+        self.logits_of = Some((stream, self.streams[stream].tokens.len()));
+        Ok(true)
     }
 
-    /// `prefill` that returns the logits after every token, one row after the other.
+    /// The last `n` tokens of a stream as a chunk, through the drafting head too. `last`: with logits.
+    fn read_chunk(&self, stream: usize, n: usize, last: bool) -> Result<()> {
+        let pass = self.run_last(stream, n)?;
+        let Some(head) = self.weights.head.as_ref().filter(|_| self.drafting.is_some()) else {
+            if last {
+                pass.last_logits(self.logits.ptr)?;
+                self.sampler.greedy(&self.gpu, self.logits.ptr, self.cfg.n_vocab, self.next.ptr, None)?;
+            }
+            return Ok(());
+        };
+        pass.finish_streams()?;
+        if last {
+            pass.logits_of(n - 1, self.logits.ptr)?;
+            self.sampler.greedy(&self.gpu, self.logits.ptr, self.cfg.n_vocab, self.next.ptr, None)?;
+        }
+        // the head reads each token with the streams after the one before it
+        let (residual, size) = self.residual(stream);
+        let residuals = &pass.b.head.as_ref().expect("no room for the drafting head").residuals;
+        self.gpu.copy(residuals.ptr, residual, size)?;
+        self.gpu.copy(residuals.at(size), pass.b.h.ptr, n * size)?;
+        pass.head(head, residuals.ptr)?;
+        self.gpu.copy(residual, residuals.at(n * size), size)
+    }
+
+    /// Where the hyper-connection streams after a stream's last token are kept for the drafting head, and their size.
+    pub(crate) fn residual(&self, stream: usize) -> (u64, usize) {
+        let residual = self.state.residual.as_ref().expect("no drafting head");
+        (residual.of(stream), residual.part)
+    }
+
+    /// `prefill` of the first stream that returns the logits after every token, one row after the other.
     pub fn prefill_logits(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
-        self.check(tokens)?;
-        ensure!(self.can_batch(), "the experts' format has no batched kernels");
+        self.check(0, tokens)?;
+        ensure!(self.batches, "the experts' format has no batched kernels");
+        self.leave_step();
         self.ensure_batch(self.chunk.min(tokens.len()))?;
         let n = self.cfg.n_vocab;
         let rows = self.chunk.min(ALL_LOGITS);
         let logits = self.gpu.alloc(rows.min(tokens.len()) * n * 4)?;
         let mut all = Vec::with_capacity(tokens.len() * n);
         for chunk in tokens.chunks(rows) {
-            self.extend(chunk);
-            let (pass, pending) = self.run_last(chunk.len())?;
-            pass.all_logits(pending, logits.ptr)?;
+            self.streams[0].tokens.extend_from_slice(chunk);
+            self.run_last(0, chunk.len())?.all_logits(logits.ptr)?;
             all.extend(self.gpu.read::<f32>(logits.ptr, chunk.len() * n)?);
         }
         Ok(all)
     }
 
-    /// Process one token as the next one.
-    pub fn step(&mut self, token: u32) -> Result<()> {
-        self.check(&[token])?;
-        let position = self.tokens.len();
-        self.tokens.push(token);
-        self.stepped = true;
-        if self.staged.take() != Some(token) {
+    /// Process one token as the next one of a stream.
+    pub fn step(&mut self, stream: usize, token: u32) -> Result<()> {
+        self.check(stream, &[token])?;
+        let position = self.streams[stream].tokens.len();
+        self.streams[stream].tokens.push(token);
+        let staged = self.stepped == Some(stream) && self.staged == Some(token);
+        if !staged {
             self.gpu.write(self.single.tokens.ptr, &[token])?;
             self.gpu.write(self.single.position.ptr, &[position as i32])?;
         }
-        if self.record && !self.gpu.profiling() {
-            if self.step.is_none() {
-                self.step = Some(self.record_step()?);
+        (self.stepped, self.staged) = (Some(stream), None);
+        self.logits_of = Some((stream, position + 1));
+
+        let pass = || self.next_tokens(&self.single, stream, 1, None);
+        self.run(Work::StepStart(stream), || pass().before_engram())?;
+        self.write_engram(&self.single, self.positions(stream, position, 1))?;
+        self.run(Work::StepEnd(stream), || {
+            let (b, pass) = (&self.single, pass());
+            pass.after_engram()?;
+            pass.last_logits(self.logits.ptr)?;
+            if self.drafting.is_some() {
+                let (residual, size) = self.residual(stream);
+                self.gpu.copy(residual, b.h.ptr, size)?;
             }
-            let (head, _, tail) = self.step.as_ref().unwrap();
-            self.gpu.replay(head)?;
-            self.write_engram(&self.single, position..position + 1)?;
-            return self.gpu.replay(tail);
-        }
-        let pending = self.pass(&self.single, 1, None).head()?;
-        self.write_engram(&self.single, position..position + 1)?;
-        self.step_tail(pending)
+            // the best token and the position after it become the input of the next step
+            let input = Some((b.tokens.ptr, b.position.ptr));
+            self.sampler.greedy(&self.gpu, self.logits.ptr, self.cfg.n_vocab, self.next.ptr, input)
+        })
     }
 
-    fn record_step(&self) -> Result<(Graph, Pending, Graph)> {
-        let mut pending = Pending::None;
-        let head = self.gpu.record(|| {
-            pending = self.pass(&self.single, 1, None).head()?;
-            Ok(())
-        })?;
-        let tail = self.gpu.record(|| self.step_tail(pending))?;
-        Ok((head, pending, tail))
-    }
-
-    /// The step after the engram. The best token and the position after it become the input of the next step.
-    fn step_tail(&self, pending: Pending) -> Result<()> {
-        let (b, pass) = (&self.single, self.pass(&self.single, 1, None));
-        pass.last_logits(pass.tail(pending)?, self.logits.ptr)?;
-        let input = Some((b.tokens.ptr, b.position.ptr));
-        self.sampler.greedy(&self.gpu, self.logits.ptr, self.cfg.n_vocab, self.next.ptr, input)
-    }
-
-    /// The best token after the last one.
+    /// The best token after the last prompt or step.
     pub fn best(&mut self) -> Result<u32> {
         let token = self.gpu.read::<u32>(self.next.ptr, 1)?[0];
-        self.staged = self.stepped.then_some(token);
+        self.staged = self.stepped.map(|_| token);
         Ok(token)
     }
 
-    /// Choose the token after the last one. `draw` numbers the draws of a request. The logits change, unless the choice
-    /// is the best one.
-    pub fn choose(&mut self, s: &Sampling, draw: u64) -> Result<u32> {
-        let history = &self.tokens;
+    /// Choose the token after the last prompt or step, which was `stream`'s, among all or only the `allowed` ones (a
+    /// bit each). The logits change, unless the choice is the best one of all.
+    pub fn choose(&mut self, stream: usize, s: &Sampling, allowed: Option<&[u32]>) -> Result<u32> {
+        let history = &self.streams[stream].tokens;
+        ensure!(self.logits_of == Some((stream, history.len())), "there are no logits after the last token");
+        if let Some(allowed) = allowed {
+            let mut logits = self.logits()?;
+            self.staged = None;
+            return Ok(choose_allowed(&mut logits, s, history, allowed));
+        }
         if s.is_greedy() && s.penalized(history).is_empty() && s.ban.is_none() {
             return self.best();
         }
-        let input = if self.stepped { self.single.tokens.ptr } else { 0 };
-        let n = self.cfg.n_vocab;
-        self.sampler.draw(&self.gpu, self.logits.ptr, n, s, history, draw, self.next.ptr, input)?;
+        self.logits_of = None;
+        let input = if self.stepped.is_some() { self.single.tokens.ptr } else { 0 };
+        self.sampler.draw(&self.gpu, self.logits.ptr, self.cfg.n_vocab, s, history, self.next.ptr, input)?;
         self.best()
     }
 
-    /// The logits after the last token.
+    /// The logits after the last prompt or step.
     pub fn logits(&self) -> Result<Vec<f32>> {
         self.gpu.read(self.logits.ptr, self.cfg.n_vocab)
     }
@@ -271,27 +394,54 @@ impl Engine {
     }
 }
 
+/// Draw one of the `allowed` tokens after `history`. The outcome depends on the seed and the length of `history`.
+pub(crate) fn choose_allowed(logits: &mut [f32], s: &Sampling, history: &[u32], allowed: &[u32]) -> u32 {
+    let mut rng = Rng::new(s.seed ^ (history.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    sample(logits, s, history, Some(allowed), &mut rng)
+}
+
 impl Engine {
-    fn check(&self, tokens: &[u32]) -> Result<()> {
+    pub(crate) fn check(&self, stream: usize, tokens: &[u32]) -> Result<()> {
         ensure!(!tokens.is_empty(), "no tokens");
-        let (used, context) = (self.tokens.len(), self.context());
+        ensure!(stream < self.streams.len(), "there is no stream {stream}");
+        let (used, context) = (self.streams[stream].tokens.len(), self.state.positions);
         ensure!(used + tokens.len() <= context, "{} more tokens after {used} do not fit in {context}", tokens.len());
         let known = tokens.iter().all(|&t| (t as usize) < self.cfg.n_vocab);
         ensure!(known, "a token is outside the vocabulary of {}", self.cfg.n_vocab);
         Ok(())
     }
 
-    /// The matmuls have no kernels for experts in Q2_K, or with rows that are not a multiple of 128 values.
-    fn can_batch(&self) -> bool {
-        let q2_k = 10;
-        self.weights.layers.iter().all(|l| {
-            let mut experts = l.moe.gate_up.iter().map(|(routed, _)| routed).chain([&l.moe.down]);
-            experts.all(|m| m.fmt != q2_k && m.k % 128 == 0)
-        })
+    /// Replay `work` as it was recorded the first time, or run it.
+    pub(crate) fn run(&self, key: Work, work: impl FnOnce() -> Result<()>) -> Result<()> {
+        if !self.record || self.gpu.profiling() {
+            return work();
+        }
+        if let Some(graph) = self.graphs.borrow().get(&key) {
+            return self.gpu.replay(graph);
+        }
+        let graph = self.gpu.record(work).with_context(|| format!("recording {key:?}"))?;
+        self.gpu.replay(&graph)?;
+        self.graphs.borrow_mut().insert(key, graph);
+        Ok(())
     }
 
-    pub(crate) fn pass<'a>(&'a self, b: &'a Scratch, t: usize, first: Option<usize>) -> Pass<'a> {
-        Pass { gpu: &self.gpu, cfg: &self.cfg, weights: &self.weights, state: &self.state, b, t, first }
+    pub(crate) fn pass<'a>(&'a self, b: &'a Scratch, t: usize, rows: Tokens<'a>) -> Pass<'a> {
+        Pass { gpu: &self.gpu, cfg: &self.cfg, weights: &self.weights, state: &self.state, b, t, rows }
+    }
+
+    pub(crate) fn next_tokens<'a>(
+        &'a self,
+        b: &'a Scratch,
+        stream: usize,
+        t: usize,
+        first: Option<usize>,
+    ) -> Pass<'a> {
+        self.pass(b, t, Tokens::Next { stream, first, slots: None })
+    }
+
+    /// Something else than a step is about to run.
+    pub(crate) fn leave_step(&mut self) {
+        (self.stepped, self.staged, self.logits_of) = (None, None, None);
     }
 
     /// Make room for chunks of `tokens`.
@@ -300,40 +450,48 @@ impl Engine {
         let cap = tokens.max(2);
         if self.batch.as_ref().is_none_or(|b| b.cap < cap) {
             self.batch = None;
-            self.batch = Some(Scratch::new(&self.gpu, &self.cfg, self.state.positions, cap)?);
+            let head = self.drafting.is_some();
+            self.batch = Some(Scratch::new(&self.gpu, &self.cfg, self.state.positions, cap, head)?);
         }
         Ok(())
     }
 
-    fn extend(&mut self, chunk: &[u32]) {
-        self.tokens.extend_from_slice(chunk);
-        (self.stepped, self.staged) = (false, None);
-    }
-
-    /// Run the last `n` tokens through the layers as a chunk.
-    fn run_last(&self, n: usize) -> Result<(Pass<'_>, Pending)> {
-        let first = self.tokens.len() - n;
+    /// Run the last `n` tokens of a stream through the layers as a chunk.
+    fn run_last(&self, stream: usize, n: usize) -> Result<Pass<'_>> {
+        let tokens = &self.streams[stream].tokens;
+        let first = tokens.len() - n;
         let b = self.batch.as_ref().expect("no room for a chunk");
-        self.gpu.write(b.tokens.ptr, &self.tokens[first..])?;
+        self.gpu.write(b.tokens.ptr, &tokens[first..])?;
         self.gpu.write(b.position.ptr, &[first as i32])?;
-        let pass = self.pass(b, n, Some(first));
-        let pending = pass.head()?;
-        self.write_engram(b, first..first + n)?;
-        Ok((pass, pass.tail(pending)?))
+        let pass = self.next_tokens(b, stream, n, Some(first));
+        pass.before_engram()?;
+        self.write_engram(b, self.positions(stream, first, n))?;
+        pass.after_engram()?;
+        Ok(pass)
     }
 
-    /// Gather the engram rows of the tokens at `positions` for a pass over `b`.
-    fn write_engram(&self, b: &Scratch, positions: Range<usize>) -> Result<()> {
+    /// `n` positions of a stream, each with the stream's tokens.
+    pub(crate) fn positions(&self, stream: usize, first: usize, n: usize) -> impl Iterator<Item = (&[u32], usize)> {
+        let tokens = &self.streams[stream].tokens[..];
+        (first..first + n).map(move |position| (tokens, position))
+    }
+
+    /// Gather the engram rows for a pass over `b`: of each token, given as a position in a sequence.
+    pub(crate) fn write_engram<'a>(
+        &self,
+        b: &Scratch,
+        tokens: impl Iterator<Item = (&'a [u32], usize)>,
+    ) -> Result<()> {
         let (Some(e), Some(table)) = (&self.cfg.engram, &self.engram) else { return Ok(()) };
         let fmt = table.tensor.ty.id();
         let data = self.model.data(&table.tensor);
         let size = codecs::row_bytes(fmt, e.head_dim);
         let mut rows = vec![0; e.n_heads()];
-        let mut values = Vec::with_capacity(positions.len() * self.cfg.n_embd);
-        for position in positions {
+        let mut values = Vec::with_capacity(tokens.size_hint().0 * self.cfg.n_embd);
+        for (tokens, position) in tokens {
             let before: Vec<Option<u32>> =
-                (1..e.ngram).map(|back| position.checked_sub(back).map(|p| self.tokens[p])).collect();
-            e.rows(self.tokens[position], &before, &mut rows);
+                (1..e.ngram).map(|back| position.checked_sub(back).map(|p| tokens[p])).collect();
+            e.rows(tokens[position], &before, &mut rows);
             ensure!(rows.iter().all(|&r| (r as usize) < table.tensor.n_rows()), "an engram row is outside the table");
             let ranges: Vec<_> = rows.iter().map(|&r| (r as usize * size, size)).collect();
             // rows that are not in RAM yet are read at the same time
@@ -347,8 +505,8 @@ impl Engine {
     }
 }
 
-/// VRAM to leave free for what does not grow with the context: the scratch, the recorded step and the allocator's
-/// slack.
+/// VRAM to leave free for what does not grow with the context: the scratch, a stream's copies, the recorded passes and
+/// the allocator's slack.
 fn reserve(chunk: usize) -> usize {
     472 * MIB + chunk.max(64) * (504 << 10)
 }

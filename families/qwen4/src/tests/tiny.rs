@@ -28,6 +28,7 @@ enum Value<'a> {
     F32(f32),
     Str(&'a str),
     U32s(&'a [u32]),
+    Strs(&'a [String]),
 }
 
 struct Writer {
@@ -63,6 +64,12 @@ impl Writer {
                 let mut bytes = 4u32.to_le_bytes().to_vec();
                 bytes.extend((v.len() as u64).to_le_bytes());
                 v.iter().for_each(|x| bytes.extend(x.to_le_bytes()));
+                put(9, &bytes);
+            }
+            Value::Strs(v) => {
+                let mut bytes = 8u32.to_le_bytes().to_vec();
+                bytes.extend((v.len() as u64).to_le_bytes());
+                v.iter().for_each(|s| string(&mut bytes, s));
                 put(9, &bytes);
             }
         }
@@ -111,12 +118,29 @@ pub const VOCAB: usize = 512;
 const FF: usize = 256;
 const EXPERTS: usize = 8;
 
-/// Layer 0 and 3: DeltaNet; 1: DeltaNet with the engram; 2: attention, which chooses its cells after 16 positions.
+/// A token for every byte, as vocabularies spell them, and others up to `VOCAB`.
+fn vocabulary() -> Vec<String> {
+    let mut others = 256..;
+    let bytes = (0..=255u8).map(|b| match b {
+        b'!'..=b'~' | 0xa1..=0xac | 0xae..=0xff => char::from(b).to_string(),
+        _ => char::from_u32(others.next().unwrap()).unwrap().to_string(),
+    });
+    let mut tokens: Vec<String> = bytes.collect();
+    tokens.extend((tokens.len()..VOCAB).map(|i| format!("<{i}>")));
+    tokens
+}
+
+/// Layer 0 and 3: DeltaNet; 1: DeltaNet with the engram; 2: attention, which chooses its cells after 16 positions;
+/// 4: the drafting head, with attention.
 fn write(f: Formats) -> Vec<u8> {
     let mut w = Writer { kv: vec![], n_kv: 0, infos: vec![], n_tensors: 0, data: vec![] };
     w.kv("general.architecture", Value::Str("qwen4exp"));
+    w.kv("tokenizer.ggml.model", Value::Str("gpt2"));
+    w.kv("tokenizer.ggml.pre", Value::Str("qwen4"));
+    w.kv("tokenizer.ggml.tokens", Value::Strs(&vocabulary()));
     let numbers = [
-        ("block_count", 4),
+        ("block_count", 5),
+        ("nextn_predict_layers", 1),
         ("context_length", 4096),
         ("embedding_length", D),
         ("hyper_connection.count", HC),
@@ -150,8 +174,8 @@ fn write(f: Formats) -> Vec<u8> {
     w.kv("qwen4exp.attention.layer_norm_rms_epsilon", Value::F32(1e-6));
     w.kv("qwen4exp.rope.freq_base", Value::F32(1e6));
     let lists: [(&str, &[u32]); 7] = [
-        ("attention.recurrent_layers", &[1, 1, 0, 1]),
-        ("attention.compress_ratios", &[0, 0, 4, 0]),
+        ("attention.recurrent_layers", &[1, 1, 0, 1, 0]),
+        ("attention.compress_ratios", &[0, 0, 4, 0, 4]),
         ("rope.dimension_sections", &[11, 11, 10, 0]),
         ("ple.layers", &[1]),
         ("ple.layer_multipliers", &[3, 5, 7]),
@@ -166,11 +190,11 @@ fn write(f: Formats) -> Vec<u8> {
     w.random("output.weight", 14, D, VOCAB);
     w.mix("output_hc", f.mix, false);
     w.random("per_layer_token_embd.weight", Q8_0, 64, 200);
-    for l in 0..4 {
+    for l in 0..5 {
         let name = |s: &str| format!("blk.{l}.{s}");
         w.mix(&name("hc_attn"), f.mix, true);
         w.mix(&name("hc_ffn"), f.mix, true);
-        if l == 2 {
+        if l == 2 || l == 4 {
             w.random(&name("attn_q.weight"), f.mixer, D, 2 * 4 * 256);
             w.random(&name("attn_k.weight"), f.mixer, D, 2 * 256);
             w.random(&name("attn_v.weight"), 14, D, 2 * 256);
@@ -188,6 +212,12 @@ fn write(f: Formats) -> Vec<u8> {
             w.vector(&name("ssm_dt.bias"), 4, 0.0);
             w.vector(&name("ssm_a"), 4, -1.0);
             w.vector(&name("ssm_norm.weight"), 128, 1.0);
+        }
+        if l == 4 {
+            w.random(&name("nextn.eh_proj.weight"), f.mixer, 2 * D, D);
+            w.vector(&name("nextn.enorm.weight"), D, 1.0);
+            w.vector(&name("nextn.hnorm.weight"), HC * D, 1.0);
+            w.mix(&name("nextn.hc_head"), f.mix, false);
         }
         if l == 1 {
             w.random(&name("ple_key.weight"), BF16, D, HC * D);

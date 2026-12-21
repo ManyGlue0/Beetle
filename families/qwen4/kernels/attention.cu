@@ -184,3 +184,13 @@ MP_KERNEL void qw_attn_combine(const float* __restrict__ part, const float* __re
     const float gt = qg[(size_t)h * 2 * hd + hd + i];
     out[h * hd + i] = a / Ls / (1.0f + expf(-gt));
 }
+
+// qw_attn_prep with a stream and a position per row (rt, as in delta.cu). Each stream has ctx cells of the cache and
+// fstride floats of the rope tables.
+MP_KERNEL void qw_attn_prep_rows(const float* __restrict__ qg, const float* __restrict__ kin, const float* __restrict__ vin, const float* __restrict__ qn,
+                                const float* __restrict__ kn, float* __restrict__ qo, void* __restrict__ kc, void* __restrict__ vc, int kf, int vf,
+                                const int* __restrict__ rt, int ctx, int n_head, int n_kv, int hd, int n_rot, const float* __restrict__ freq, int fstride,
+                                float eps) {
+    const int y = blockIdx.y, s = rt[2 * y], pos = rt[2 * y + 1];
+    attn_prep_row(qg, kin, vin, qn, kn, qo, kc, vc, kf, vf, y, pos, s * ctx + pos, n_head, n_kv, hd, n_rot, freq + (size_t)s * fstride, eps);
+}

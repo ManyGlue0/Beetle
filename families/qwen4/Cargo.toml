@@ -14,4 +14,5 @@ monopoly-nvcc.workspace = true
 anyhow.workspace = true
 monopoly-core.workspace = true
 monopoly-cuda.workspace = true
+monopoly-runtime.workspace = true
 serde_json.workspace = true

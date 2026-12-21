@@ -14,6 +14,8 @@ pub struct Sampler {
     /// Each block's best logit and its token.
     best: DevBuf,
     tokens: DevBuf,
+    /// For `check`, with the number of rows it has room for.
+    checks: Option<(usize, DevBuf)>,
 }
 
 impl Sampler {
@@ -22,6 +24,7 @@ impl Sampler {
             penalties: gpu.alloc(MAX_WINDOW * 8)?,
             best: gpu.alloc(BLOCKS * 4)?,
             tokens: gpu.alloc(BLOCKS * 4)?,
+            checks: None,
         })
     }
 
@@ -34,8 +37,8 @@ impl Sampler {
         gpu.launch("mp_argmax_final", 1, 128, args)
     }
 
-    /// Draw from the `n` logits at `logits`, which change, after the tokens `history`. `draw` numbers the draws of a
-    /// request: its seed and this number decide the outcome. The token goes to `out`, and to `next` unless that is 0.
+    /// Draw from the `n` logits at `logits`, which change, after the tokens `history`. The seed and the
+    /// length of `history` decide the outcome. The token goes to `out`, and to `next` unless that is 0.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,
@@ -44,17 +47,59 @@ impl Sampler {
         n: usize,
         s: &Sampling,
         history: &[u32],
-        draw: u64,
         out: u64,
         next: u64,
     ) -> Result<()> {
         let penalized: Vec<u32> = s.penalized(history).into_iter().flat_map(|(token, count)| [token, count]).collect();
         gpu.write(self.penalties.ptr, &penalized)?;
         let args = args![
-            logits, n as i32, s.temperature, s.top_p, s.min_p, s.top_k as i32, s.seed as i64, draw as i64,
+            logits, n as i32, s.temperature, s.top_p, s.min_p, s.top_k as i32, s.seed as i64, history.len() as i64,
             self.penalties.ptr, (penalized.len() / 2) as i32, s.repeat_penalty, s.presence_penalty,
             s.frequency_penalty, s.ban.map_or(-1, |t| t as i32), out, next,
         ];
         gpu.launch("mp_sample", 1, 1024, args)
+    }
+
+    /// Choose the tokens after each of `rows`, whose logits lie one row after the other and change. The tokens so far
+    /// are `history`, which ends with those of the rows. Each row's token is a draft of the next one's: it is taken
+    /// with the probability the rules give it, and otherwise one of the others is drawn. Returns how many drafts in a
+    /// row were taken, and the token after them. The outcome is as likely as with a `draw` after each token.
+    pub fn check(
+        &mut self,
+        gpu: &Gpu,
+        logits: u64,
+        n: usize,
+        s: &Sampling,
+        history: &[u32],
+        rows: usize,
+    ) -> Result<(usize, u32)> {
+        let first = history.len() - rows;
+        let pairs = MAX_WINDOW * 2;
+        if self.checks.as_ref().is_none_or(|(most, _)| *most < rows) {
+            self.checks = None;
+            self.checks = Some((rows, gpu.alloc((4 + pairs) * rows * 4)?));
+        }
+        // for each row its draft, the number of penalized tokens, the token drawn and whether that is the draft; then
+        // the rows' penalized tokens with their counts
+        let buf = &self.checks.as_ref().expect("allocated above").1;
+        let at = |i: usize| buf.at(i * rows * 4);
+        let penalized: Vec<Vec<u32>> = (0..rows)
+            .map(|i| s.penalized(&history[..first + i + 1]).into_iter().flat_map(|(t, count)| [t, count]).collect())
+            .collect();
+        for (i, p) in penalized.iter().enumerate() {
+            gpu.write(at(4) + (i * pairs * 4) as u64, p)?;
+        }
+        let mut head: Vec<i32> = history[first + 1..].iter().map(|&t| t as i32).chain([-1]).collect();
+        head.extend(penalized.iter().map(|p| (p.len() / 2) as i32));
+        gpu.write(buf.ptr, &head)?;
+        gpu.launch("mp_sample_rows", rows, 1024, args![
+            logits, n as i32, n as i64, s.temperature, s.top_p, s.min_p, s.top_k as i32, s.seed as i64,
+            (first + 1) as i64, at(4), pairs as i32, at(1), s.repeat_penalty, s.presence_penalty,
+            s.frequency_penalty, s.ban.map_or(-1, |t| t as i32), at(0), at(2), at(3),
+        ])?;
+        let out: Vec<i32> = gpu.read(at(2), 2 * rows)?;
+        let (tokens, taken) = out.split_at(rows);
+        let k = taken[..rows - 1].iter().take_while(|&&t| t == 1).count();
+        Ok((k, tokens[k] as u32))
     }
 }

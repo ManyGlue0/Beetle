@@ -4,64 +4,86 @@ use std::io::Write;
 use std::path::Path;
 use std::time::Instant;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use monopoly_core::chat::Utf8Stream;
 use monopoly_core::{Gguf, Sampling, Tokenizer};
 use monopoly_qwen4::{Engine, Options};
+use monopoly_runtime::{Model, Row};
 
 /// Load a model with its progress on the terminal.
-pub fn load(model: &Path, options: &Options) -> Result<(Engine, Tokenizer)> {
+pub fn load(model: &Path, options: &Options) -> Result<Engine> {
     let start = Instant::now();
-    let model = Gguf::open(model)?;
-    let tokenizer = Tokenizer::from_gguf(&model)?;
-    let engine = Engine::load(model, options, &mut |done, of| eprint!("\rloading: layer {done} of {of}"))?;
+    let engine =
+        Engine::load(Gguf::open(model)?, options, &mut |done, of| eprint!("\rloading: layer {done} of {of}"))?;
     let seconds = start.elapsed().as_secs_f64();
-    eprintln!("\rloaded in {seconds:.1} s, context of {} tokens, {} KV cache", engine.context(), options.kv);
-    Ok((engine, tokenizer))
+    let drafts = match engine.drafts() {
+        0 => String::new(),
+        n => format!(", {n} drafts per pass"),
+    };
+    eprintln!("\rloaded in {seconds:.1} s, context of {} tokens, {} KV cache{drafts}", engine.context(), options.kv);
+    Ok(engine)
 }
 
-/// Tokens generated, and how long it took.
+/// Tokens written after a prompt, and how long everything took.
 pub struct Generated {
     pub tokens: usize,
-    pub seconds: f64,
+    /// Tokens of the prompt that had to be read.
+    pub read: usize,
+    pub reading: f64,
+    pub writing: f64,
 }
 
-/// Generate up to `n` tokens after what the engine has read, until the context is full or `each` returns false for a
-/// token. The engine has then processed every token before that one.
+impl Generated {
+    /// Tokens per second, without the first, which comes with the prompt.
+    pub fn speed(&self) -> f64 {
+        self.tokens.saturating_sub(1) as f64 / self.writing.max(1e-9)
+    }
+}
+
+/// Write up to `n` tokens after `prompt`, until the context is full or `each` returns false for a token.
 pub fn generate(
-    engine: &mut Engine,
+    model: &mut dyn Model,
+    prompt: &[u32],
     sampling: &Sampling,
-    draw: &mut u64,
     n: usize,
     each: &mut dyn FnMut(u32) -> Result<bool>,
 ) -> Result<Generated> {
+    let n = n.min(model.context() + 1 - prompt.len().min(model.context()));
+    let row = |most| Row { stream: 0, sampling, allowed: None, most };
+    let start = Instant::now();
+    let begun = model.begin(row(n.max(1)), prompt, true, &mut |_| true)?.context("the prompt was not read")?;
+    let (read, reading) = (prompt.len() - begun.reused, start.elapsed().as_secs_f64());
     let start = Instant::now();
     let mut tokens = 0;
-    while tokens < n && engine.tokens().len() < engine.context() {
-        let token = engine.choose(sampling, *draw)?;
-        *draw += 1;
-        if !each(token)? {
-            break;
-        }
-        engine.step(token)?;
+    let mut result = Ok(());
+    let mut take = |token| {
         tokens += 1;
+        let more = each(token).unwrap_or_else(|e| {
+            result = Err(e);
+            false
+        });
+        more && tokens < n
+    };
+    let mut more = n > 0 && take(begun.token);
+    while more {
+        let left = model.context() - model.tokens(0).len();
+        model.decode(&[row(left)], &mut |_, token| {
+            more = take(token);
+            more
+        })?;
     }
-    Ok(Generated { tokens, seconds: start.elapsed().as_secs_f64() })
+    result?;
+    Ok(Generated { tokens, read, reading, writing: start.elapsed().as_secs_f64() })
 }
 
 /// Continue `prompt` by up to `n` tokens.
-pub fn run(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &str, n: usize, sampling: &Sampling) -> Result<()> {
+pub fn run(engine: &mut Engine, prompt: &str, n: usize, sampling: &Sampling) -> Result<()> {
+    let tokenizer = engine.tokenizer().clone();
     let tokens = tokenizer.encode_prompt(prompt, &[])?;
     let eos = engine.model().u64("tokenizer.ggml.eos_token_id").ok();
-    let start = Instant::now();
-    engine.prefill(&tokens)?;
-    // the GPU works in the background: the first token is there when the prompt is done
-    engine.best()?;
-    let prefill = start.elapsed().as_secs_f64();
     print!("{prompt}");
-
     let mut text = Utf8Stream::default();
-    let done = generate(engine, sampling, &mut 0, n, &mut |token| {
+    let done = generate(engine, &tokens, sampling, n, &mut |token| {
         if eos == Some(token.into()) {
             return Ok(false);
         }
@@ -70,12 +92,17 @@ pub fn run(engine: &mut Engine, tokenizer: &Tokenizer, prompt: &str, n: usize, s
         Ok(true)
     })?;
     println!("{}", text.finish());
+    let drafted = engine.drafted(0);
+    let drafts = match drafted.drafts {
+        0 => String::new(),
+        n => format!(", {:.0}% of the drafts were right", 100.0 * drafted.accepted as f64 / n as f64),
+    };
     eprintln!(
-        "prompt: {} tokens, {:.1} tok/s; output: {} tokens, {:.1} tok/s",
-        tokens.len(),
-        tokens.len() as f64 / prefill,
+        "prompt: {} tokens, {:.1} tok/s; output: {} tokens, {:.1} tok/s{drafts}",
+        done.read,
+        done.read as f64 / done.reading,
         done.tokens,
-        done.tokens as f64 / done.seconds
+        done.speed()
     );
     Ok(())
 }
@@ -100,19 +127,19 @@ pub fn long_prompt(tokenizer: &Tokenizer, n: usize) -> Result<Vec<u32>> {
 
 const WINDOW: usize = 32;
 
-/// Measure prompts of the given lengths, each followed by `n` greedy steps.
-pub fn bench(engine: &mut Engine, tokenizer: &Tokenizer, prompts: &[usize], n: usize) -> Result<()> {
+/// Measure prompts of the given lengths, each followed by `n` greedy steps, and `n` tokens written with drafts.
+pub fn bench(engine: &mut Engine, prompts: &[usize], n: usize) -> Result<()> {
     engine.wait_ready();
     let titles = ["prompt tok/s", "median tok/s", "best tok/s"].map(|t| format!("{t:>14}")).join(" ");
-    println!("{:>8} {titles} {:>12}", "prompt", "ms per step");
+    println!("{:>8} {titles} {:>12} {:>12} {:>9}", "prompt", "ms per step", "with drafts", "accepted");
     for &length in prompts {
-        let prompt = long_prompt(tokenizer, length)?;
+        let prompt = long_prompt(engine.tokenizer(), length)?;
         let mut prefill = f64::MAX;
         // the first run allocates the scratch and wakes the GPU up
         for _ in 0..3 {
-            engine.reset()?;
+            engine.reset(0)?;
             let start = Instant::now();
-            engine.prefill(&prompt)?;
+            engine.prefill(0, &prompt, &mut |_| true)?;
             engine.best()?;
             prefill = prefill.min(start.elapsed().as_secs_f64());
         }
@@ -122,7 +149,7 @@ pub fn bench(engine: &mut Engine, tokenizer: &Tokenizer, prompts: &[usize], n: u
         for _ in 0..n.div_ceil(WINDOW) {
             let start = Instant::now();
             for _ in 0..WINDOW {
-                engine.step(token)?;
+                engine.step(0, token)?;
                 token = engine.best()?;
             }
             windows.push(start.elapsed().as_secs_f64() / WINDOW as f64);
@@ -130,25 +157,33 @@ pub fn bench(engine: &mut Engine, tokenizer: &Tokenizer, prompts: &[usize], n: u
         windows.sort_by(f64::total_cmp);
         let (median, best) = (windows[windows.len() / 2], windows[0]);
         let speed = length as f64 / prefill;
-        println!("{length:>8} {speed:>14.1} {:>14.1} {:>14.1} {:>12.3}", 1.0 / median, 1.0 / best, median * 1e3);
+        print!("{length:>8} {speed:>14.1} {:>14.1} {:>14.1} {:>12.3}", 1.0 / median, 1.0 / best, median * 1e3);
+        if engine.drafts() == 0 {
+            println!();
+            continue;
+        }
+        let done = generate(engine, &prompt, &Sampling::GREEDY, n, &mut |_| Ok(true))?;
+        let drafted = engine.drafted(0);
+        let accepted = 100.0 * drafted.accepted as f64 / drafted.drafts.max(1) as f64;
+        println!(" {:>12.1} {accepted:>8.0}%", done.speed());
     }
     Ok(())
 }
 
 /// Time every kernel of `steps` decode steps after a prompt of `length` tokens, and of that prompt.
-pub fn profile(engine: &mut Engine, tokenizer: &Tokenizer, length: usize, steps: usize) -> Result<()> {
-    let prompt = long_prompt(tokenizer, length)?;
+pub fn profile(engine: &mut Engine, length: usize, steps: usize) -> Result<()> {
+    let prompt = long_prompt(engine.tokenizer(), length)?;
     engine.wait_ready();
-    engine.prefill(&prompt)?;
-    engine.reset()?;
+    engine.prefill(0, &prompt, &mut |_| true)?;
+    engine.reset(0)?;
     engine.gpu().profile_start();
-    engine.prefill(&prompt)?;
+    engine.prefill(0, &prompt, &mut |_| true)?;
     let times = engine.gpu().profile_stop()?;
     print_profile(&format!("a prompt of {length} tokens"), &times, 1);
     let mut token = engine.best()?;
     engine.gpu().profile_start();
     for _ in 0..steps {
-        engine.step(token)?;
+        engine.step(0, token)?;
         token = engine.best()?;
     }
     let times = engine.gpu().profile_stop()?;

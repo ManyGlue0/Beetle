@@ -5,6 +5,7 @@ mod tiny;
 
 use monopoly_core::Sampling;
 use monopoly_core::codecs::{dequant_row, quant_q8_1, row_bytes};
+use monopoly_runtime::{Model, Row};
 
 use crate::engine::{Engine, Options};
 use crate::pass::Pending;
@@ -42,13 +43,41 @@ fn silu(x: f32) -> f32 {
     x * sigmoid(x)
 }
 
-fn engine(file: &TinyFile, chunk: usize, record: bool) -> Engine {
-    let options = Options { context: Some(256), chunk, record, ..Options::default() };
+fn options(chunk: usize) -> Options {
+    Options { context: Some(256), chunk, drafts: Some(0), ..Options::default() }
+}
+
+fn load(file: &TinyFile, options: Options) -> Engine {
     Engine::load(file.open(), &options, &mut |_, _| ()).unwrap()
+}
+
+fn engine(file: &TinyFile, chunk: usize) -> Engine {
+    load(file, options(chunk))
 }
 
 fn prompt(n: usize) -> Vec<u32> {
     (0..n as u32).map(|i| (i * i * 7 + 13 * i + 5) % VOCAB as u32).collect()
+}
+
+fn read(e: &mut Engine, tokens: &[u32]) {
+    assert!(e.prefill(0, tokens, &mut |_| true).unwrap());
+}
+
+const GREEDY: Row = Row { stream: 0, sampling: &Sampling::GREEDY, allowed: None, most: usize::MAX };
+
+/// `n` tokens after `prompt`, and how many of its tokens did not have to be read.
+fn write(e: &mut Engine, row: Row, prompt: &[u32], n: usize) -> (Vec<u32>, usize) {
+    let begun = e.begin(row, prompt, true, &mut |_| true).unwrap().unwrap();
+    let mut tokens = vec![begun.token];
+    while tokens.len() < n {
+        e.decode(&[Row { most: n - tokens.len(), ..row }], &mut |_, token| {
+            tokens.push(token);
+            true
+        })
+        .unwrap();
+    }
+    assert_eq!(tokens.len(), n);
+    (tokens, begun.reused)
 }
 
 #[test]
@@ -57,20 +86,20 @@ fn steps_and_chunks_agree() {
         let file = TinyFile::new(formats);
         // across the position where attention starts to choose its cells, which is 20
         let tokens = prompt(75);
-        let mut e = engine(&file, 64, true);
+        let mut e = engine(&file, 64);
         let mut steps = Vec::new();
         for &t in &tokens {
-            e.step(t).unwrap();
+            e.step(0, t).unwrap();
             steps.extend(e.logits().unwrap());
         }
         for chunk in [2, 7, 64] {
-            let mut e = engine(&file, chunk, true);
+            let mut e = engine(&file, chunk);
             let batch = e.prefill_logits(&tokens).unwrap();
             for (t, (got, want)) in batch.chunks(VOCAB).zip(steps.chunks(VOCAB)).enumerate() {
                 close(&format!("chunks of {chunk}, token {t}"), got, want, 0.05);
             }
-            e.reset().unwrap();
-            e.prefill(&tokens).unwrap();
+            e.reset(0).unwrap();
+            read(&mut e, &tokens);
             close(&format!("chunks of {chunk}"), &e.logits().unwrap(), &steps[74 * VOCAB..], 0.05);
         }
     }
@@ -79,11 +108,12 @@ fn steps_and_chunks_agree() {
 #[test]
 fn recorded_steps_are_the_same_steps() {
     let file = TinyFile::new(FUSED);
-    let (mut recorded, mut launched) = (engine(&file, 64, true), engine(&file, 64, false));
+    let mut recorded = engine(&file, 64);
+    let mut launched = load(&file, Options { record: false, ..options(64) });
     let mut token = 3;
     for _ in 0..40 {
-        recorded.step(token).unwrap();
-        launched.step(token).unwrap();
+        recorded.step(0, token).unwrap();
+        launched.step(0, token).unwrap();
         assert!(recorded.logits().unwrap() == launched.logits().unwrap());
         token = recorded.best().unwrap();
         assert_eq!(token, launched.best().unwrap());
@@ -93,52 +123,216 @@ fn recorded_steps_are_the_same_steps() {
 #[test]
 fn a_reset_forgets_everything() {
     let file = TinyFile::new(FUSED);
-    let mut e = engine(&file, 64, true);
-    let run = |e: &mut Engine| {
-        e.prefill(&prompt(30)).unwrap();
-        let mut token = e.best().unwrap();
-        for _ in 0..5 {
-            e.step(token).unwrap();
-            token = e.best().unwrap();
-        }
-        e.logits().unwrap()
-    };
-    let first = run(&mut e);
-    e.reset().unwrap();
-    assert!(e.tokens().is_empty());
-    assert!(first == run(&mut e));
+    let mut e = load(&file, Options { drafts: Some(2), ..options(64) });
+    let first = write(&mut e, GREEDY, &prompt(30), 20);
+    e.reset(0).unwrap();
+    assert!(e.tokens(0).is_empty());
+    assert_eq!(first, write(&mut e, GREEDY, &prompt(30), 20));
 }
 
 #[test]
 fn a_chosen_token_is_the_next_input() {
     let file = TinyFile::new(FUSED);
-    let (mut e, mut fed) = (engine(&file, 64, true), engine(&file, 64, true));
+    let (mut e, mut fed) = (engine(&file, 64), engine(&file, 64));
     let sampling = Sampling { temperature: 1.5, seed: 7, ..Sampling::GREEDY };
     let mut token = 3;
-    for draw in 0..12 {
-        e.step(token).unwrap();
+    for step in 0..12 {
+        e.step(0, token).unwrap();
         // the token the draw left on the GPU, against the same token written there
         fed.staged = None;
-        fed.step(token).unwrap();
-        assert!(e.logits().unwrap() == fed.logits().unwrap(), "step {draw}");
-        token = e.choose(&sampling, draw).unwrap();
+        fed.step(0, token).unwrap();
+        assert!(e.logits().unwrap() == fed.logits().unwrap(), "step {step}");
+        token = e.choose(0, &sampling, None).unwrap();
     }
     // a token other than the chosen one
-    e.step(token ^ 1).unwrap();
+    e.step(0, token ^ 1).unwrap();
     fed.staged = None;
-    fed.step(token ^ 1).unwrap();
+    fed.step(0, token ^ 1).unwrap();
     assert!(e.logits().unwrap() == fed.logits().unwrap());
 }
 
 #[test]
 fn the_context_is_a_limit() {
     let file = TinyFile::new(FUSED);
-    let mut e = engine(&file, 64, true);
+    let mut e = load(&file, Options { drafts: Some(2), ..options(64) });
     assert_eq!(e.context(), 256);
-    assert!(e.prefill(&prompt(257)).is_err() && e.prefill(&[]).is_err() && e.step(VOCAB as u32).is_err());
-    e.prefill(&prompt(255)).unwrap();
-    e.step(1).unwrap();
-    assert!(e.step(1).is_err());
+    let mut fails = |tokens: &[u32]| e.prefill(0, tokens, &mut |_| true).is_err();
+    assert!(fails(&prompt(257)) && fails(&[]) && fails(&[VOCAB as u32]));
+    // the last token written needs no room
+    let (tokens, _) = write(&mut e, GREEDY, &prompt(240), 17);
+    assert_eq!((tokens.len(), e.tokens(0).len()), (17, 256));
+    assert!(e.decode(&[GREEDY], &mut |_, _| true).is_err());
+}
+
+/// A pass over a token and drafts, of which any number can be right, leaves the state of reading the right ones.
+#[test]
+fn wrong_drafts_leave_no_trace() {
+    let n = 3;
+    for formats in [FUSED, PLAIN] {
+        let file = TinyFile::new(formats);
+        let mut e = load(&file, Options { drafts: Some(n), ..options(64) });
+        let mut plain = engine(&file, 64);
+        // before, across and after the position where attention starts to choose
+        for length in [5, 17, 40] {
+            let start = prompt(length);
+            let (right, _) = write(&mut plain, GREEDY, &start, n + 2);
+            for accepted in 0..=n {
+                let begun = e.begin(GREEDY, &start, false, &mut |_| true).unwrap().unwrap();
+                assert_eq!(begun.token, right[0]);
+                let mut drafts = right[1..=n].to_vec();
+                drafts[accepted..].iter_mut().for_each(|t| *t ^= 1);
+                e.start_check(0, &drafts).unwrap();
+                let mut got = Vec::new();
+                e.decode(&[Row { most: n + 1, ..GREEDY }], &mut |_, token| {
+                    got.push(token);
+                    got.len() <= accepted
+                })
+                .unwrap();
+                let what = format!("{accepted} right drafts after {length} tokens");
+                assert_eq!(got, right[1..accepted + 2], "{what}");
+                assert_eq!(e.tokens(0), [&start[..], &right[..=accepted]].concat(), "{what}");
+                // the next logits, against a state that never saw a draft
+                let next = got[accepted];
+                e.step(0, next).unwrap();
+                let all = [&start[..], &right[..=accepted], &[next]].concat();
+                plain.reset(0).unwrap();
+                read(&mut plain, &all);
+                close(&what, &e.logits().unwrap(), &plain.logits().unwrap(), 0.05);
+            }
+        }
+    }
+}
+
+#[test]
+fn drafting_does_not_change_the_text() {
+    let file = TinyFile::new(FUSED);
+    let want = write(&mut engine(&file, 64), GREEDY, &prompt(30), 60);
+    for drafts in [1, 2, 4] {
+        for record in [true, false] {
+            let mut e = load(&file, Options { drafts: Some(drafts), record, ..options(64) });
+            assert_eq!(write(&mut e, GREEDY, &prompt(30), 60), want, "{drafts} drafts");
+            assert!(e.drafted(0).drafts >= drafts);
+        }
+    }
+}
+
+/// Check that each of `tokens` was one of the `k` best of the allowed ones, by the logits of single steps after the
+/// prompt. Random weights often give two tokens nearly the same logit, and passes of different sizes round differently.
+#[track_caller]
+fn plausible(what: &str, file: &TinyFile, prompt: &[u32], tokens: &[u32], k: usize, allowed: Option<&[u32]>) {
+    let mut e = engine(file, 64);
+    read(&mut e, prompt);
+    for (i, &token) in tokens.iter().enumerate() {
+        let row = e.logits().unwrap();
+        e.step(0, token).unwrap();
+        let is_allowed = |t: usize| allowed.is_none_or(|a| a[t / 32] >> (t % 32) & 1 == 1);
+        assert!(is_allowed(token as usize), "{what}: token {i} is not allowed");
+        let mut best: Vec<f32> = (0..VOCAB).filter(|&t| is_allowed(t)).map(|t| row[t]).collect();
+        best.sort_by(|a, b| b.total_cmp(a));
+        let below = best[k - 1] - row[token as usize];
+        assert!(below < 0.03, "{what}: token {i} is {below} below the best {k}");
+    }
+}
+
+#[test]
+fn streams_do_not_mix() {
+    let sampling = Sampling { temperature: 0.8, top_k: 3, seed: 5, ..Sampling::GREEDY };
+    let allowed = vec![0x0f0f_0f0f; VOCAB / 32];
+    let rows = [
+        Row { stream: 2, ..GREEDY },
+        Row { stream: 0, sampling: &sampling, ..GREEDY },
+        Row { stream: 1, allowed: Some(&allowed), ..GREEDY },
+    ];
+    let n = 24;
+    let together = |file: &TinyFile, drafts: usize, prompts: &[Vec<u32>; 3]| {
+        let mut e = load(file, Options { streams: 3, drafts: Some(drafts), ..options(64) });
+        let mut got = vec![Vec::new(); 3];
+        // the second one starts later, and the first one ends earlier
+        for (i, at) in [(0, 0), (2, 0), (1, 9)] {
+            while got[0].len() < at {
+                e.decode(&[rows[0], rows[2]], &mut |i, token| {
+                    got[i * 2].push(token);
+                    true
+                })
+                .unwrap();
+            }
+            got[i].push(e.begin(rows[i], &prompts[i], true, &mut |_| true).unwrap().unwrap().token);
+        }
+        loop {
+            let left: Vec<usize> = (0..3).filter(|&i| got[i].len() < n).collect();
+            if left.is_empty() {
+                return got;
+            }
+            let rows: Vec<Row> = left.iter().map(|&i| Row { most: n - got[i].len(), ..rows[i] }).collect();
+            e.decode(&rows, &mut |i, token| {
+                got[left[i]].push(token);
+                true
+            })
+            .unwrap();
+        }
+    };
+    for formats in [FUSED, PLAIN] {
+        let file = TinyFile::new(formats);
+        for drafts in [0, 2] {
+            let prompts = [prompt(12), prompt(50), prompt(33)[3..].to_vec()];
+            let got = together(&file, drafts, &prompts);
+            for (i, row) in rows.iter().enumerate() {
+                let what = format!("row {i} with {drafts} drafts");
+                assert_eq!(got[i].len(), n, "{what}");
+                plausible(&what, &file, &prompts[i], &got[i], if i == 1 { 3 } else { 1 }, row.allowed);
+                // with other neighbours the same passes give the same tokens, to the last bit
+                let mut others = prompts.clone().map(|p| p.iter().map(|t| (t * 5 + 1) % VOCAB as u32).collect());
+                others[i] = prompts[i].clone();
+                let other = together(&file, drafts, &others);
+                assert_eq!(other[i], got[i], "{what}");
+                assert_ne!(other[(i + 1) % 3], got[(i + 1) % 3], "{what}");
+            }
+        }
+    }
+}
+
+#[test]
+fn prompts_go_on_from_what_is_known() {
+    let file = TinyFile::new(FUSED);
+    for drafts in [0, 2] {
+        let mut e = load(&file, Options { drafts: Some(drafts), ..options(64) });
+        let mut write = |prompt: &[u32], known: usize| {
+            let what = format!("{} tokens with {drafts} drafts", prompt.len());
+            assert_eq!(e.reusable(0, prompt), known, "{what}");
+            let (tokens, reused) = write(&mut e, GREEDY, prompt, 10);
+            assert_eq!(reused, known, "{what}");
+            plausible(&what, &file, prompt, &tokens, 1, None);
+            tokens
+        };
+        let first = prompt(40);
+        let answer = write(&first, 0);
+        // everything so far, and more: only the last token of the answer was not read yet
+        let second = [&first[..], &answer, &prompt(7)].concat();
+        write(&second, 49);
+        // another end than what was written
+        let third = [&second[..], &[1, 2, 3]].concat();
+        let answer = write(&third, 57);
+        // the same again, from the copy with its logits
+        assert_eq!(write(&third, 60), answer);
+        // something else
+        write(&second, 0);
+    }
+}
+
+#[test]
+fn reading_can_be_stopped() {
+    let file = TinyFile::new(FUSED);
+    let mut e = engine(&file, 16);
+    let tokens = prompt(60);
+    let mut seen = Vec::new();
+    let stopped = e.begin(GREEDY, &tokens, true, &mut |n| {
+        seen.push(n);
+        n < 32
+    });
+    assert_eq!((stopped.unwrap(), seen), (None, vec![16, 32]));
+    assert!(e.decode(&[GREEDY], &mut |_, _| true).is_err());
+    let want = write(&mut engine(&file, 16), GREEDY, &tokens, 5).0;
+    assert_eq!(write(&mut e, GREEDY, &tokens, 5), (want, 32));
 }
 
 /// W x for the rows of a tensor, with `x` quantized as the GPU does it.
@@ -161,13 +355,13 @@ fn mixes() {
     let formats = |mix| Formats { mix, ..FUSED };
     for fmt in [8u32, 12, 13, 14, 23, 2] {
         let file = TinyFile::new(formats(fmt));
-        let e = engine(&file, 64, true);
+        let e = engine(&file, 64);
         let c = e.config();
         let norm = e.model().require("blk.0.hc_attn_norm.weight").unwrap();
         let norm = dequant_row(0, e.model().data(norm), HC * D);
         for t in few_and_many {
-            let b = Scratch::new(e.gpu(), c, 256, t.max(2)).unwrap();
-            let pass = e.pass(&b, t, None);
+            let b = Scratch::new(e.gpu(), c, 256, t.max(2), false).unwrap();
+            let pass = e.next_tokens(&b, 0, t, None);
             let used = c.n_expert_used;
             let (h, y, inject) = (noise(t * HC * D, 1), noise(t * D, 2), noise(t * HC, 3));
             let (experts, shares) = (noise(t * (used + 1) * D, 4), noise(t * used, 5));

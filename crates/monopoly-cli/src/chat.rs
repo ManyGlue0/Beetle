@@ -5,9 +5,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
 use monopoly_core::chat::{Event, Message, Role};
-use monopoly_core::{Sampling, Tokenizer};
+use monopoly_core::Sampling;
 use monopoly_qwen4::Engine;
 use monopoly_qwen4::chat::{AnswerParser, Effort, next_turn, prompt};
+use monopoly_runtime::Model;
 
 use crate::generate::generate;
 
@@ -19,25 +20,19 @@ static STOP: AtomicBool = AtomicBool::new(false);
 
 pub struct Chat {
     engine: Engine,
-    tokenizer: Tokenizer,
     system: Option<Message>,
     effort: Effort,
     sampling: Sampling,
-    draw: u64,
+    /// The conversation as the model read and wrote it.
+    tokens: Vec<u32>,
     /// The last answer was stopped while the model was thinking.
     thinking: bool,
 }
 
 impl Chat {
-    pub fn new(
-        engine: Engine,
-        tokenizer: Tokenizer,
-        system: Option<String>,
-        effort: Effort,
-        sampling: Sampling,
-    ) -> Result<Self> {
+    pub fn new(engine: Engine, system: Option<String>, effort: Effort, sampling: Sampling) -> Self {
         let system = system.map(|text| Message::new(Role::System, text));
-        Ok(Self { engine, tokenizer, system, effort, sampling, draw: 0, thinking: false })
+        Self { engine, system, effort, sampling, tokens: Vec::new(), thinking: false }
     }
 
     pub fn run(mut self) -> Result<()> {
@@ -54,7 +49,7 @@ impl Chat {
             match text.trim() {
                 "" => {}
                 "/exit" | "/quit" => break,
-                "/new" => self.engine.reset()?,
+                "/new" => self.tokens.clear(),
                 command if command.starts_with('/') && !command.contains(char::is_whitespace) => eprintln!("{HELP}"),
                 text => self.answer(text)?,
             }
@@ -63,16 +58,16 @@ impl Chat {
     }
 
     fn answer(&mut self, text: &str) -> Result<()> {
-        // the engine keeps the answers as the model wrote them, so only what is new has to be read
+        // earlier answers stay as the model wrote them, so only what is new has to be read
         let user = Message::new(Role::User, text);
-        let next = if self.engine.tokens().is_empty() {
+        let next = if self.tokens.is_empty() {
             let messages: Vec<Message> = self.system.iter().cloned().chain([user]).collect();
             prompt(&messages, &[], self.effort)?
         } else {
             next_turn(&[user], self.effort, self.thinking)
         };
-        let tokens = next.tokens(&self.tokenizer)?;
-        let left = self.engine.context() - self.engine.tokens().len();
+        let tokens = next.tokens(self.engine.tokenizer())?;
+        let left = self.engine.context().saturating_sub(self.tokens.len());
         if tokens.len() >= left {
             let needed = tokens.len();
             eprintln!("This needs {needed} tokens and the context has {left} left. /new starts another conversation.");
@@ -81,34 +76,40 @@ impl Chat {
 
         STOP.store(false, Ordering::SeqCst);
         ANSWERING.store(true, Ordering::SeqCst);
-        let result = self.write_answer(&tokens);
+        self.tokens.extend(tokens);
+        let result = self.write_answer();
         ANSWERING.store(false, Ordering::SeqCst);
         result
     }
 
-    fn write_answer(&mut self, tokens: &[u32]) -> Result<()> {
-        let tokenizer = &self.tokenizer;
-        let mut parser = AnswerParser::new(tokenizer, &[], self.effort)?;
+    fn write_answer(&mut self) -> Result<()> {
+        let tokenizer = self.engine.tokenizer().clone();
+        let mut parser = AnswerParser::new(&tokenizer, &[], self.effort)?;
         let mut printer = Printer::new();
-        self.engine.prefill(tokens)?;
         let mut ended = false;
-        let done = generate(&mut self.engine, &self.sampling, &mut self.draw, usize::MAX, &mut |token| {
+        let mut answer = Vec::new();
+        let done = generate(&mut self.engine, &self.tokens, &self.sampling, usize::MAX, &mut |token| {
             if STOP.load(Ordering::SeqCst) {
                 return Ok(false);
             }
-            for event in parser.push(tokenizer, token) {
+            for event in parser.push(&tokenizer, token) {
                 ended |= event == Event::End;
                 printer.print(event)?;
             }
+            // the next turn starts with the end of this one
+            if !ended {
+                answer.push(token);
+            }
             Ok(!ended)
         })?;
+        self.tokens.extend(answer);
         printer.end()?;
         self.thinking = parser.thinking();
-        let (used, context) = (self.engine.tokens().len(), self.engine.context());
-        let speed = done.tokens as f64 / done.seconds;
+        let (used, context) = (self.tokens.len(), self.engine.context());
+        let speed = done.speed();
         let why = match () {
             () if ended => "",
-            () if used == context => "; the context is full, /new starts another conversation",
+            () if used >= context => "; the context is full, /new starts another conversation",
             () => "; stopped",
         };
         eprintln!("[{} tokens, {speed:.0} tok/s, {used} of {context} used{why}]\n", done.tokens);

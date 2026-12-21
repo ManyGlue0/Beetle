@@ -328,6 +328,7 @@ dependencies = [
  "monopoly-core",
  "monopoly-cuda",
  "monopoly-qwen4",
+ "monopoly-runtime",
  "serde_json",
 ]
 
@@ -368,7 +369,16 @@ dependencies = [
  "monopoly-core",
  "monopoly-cuda",
  "monopoly-nvcc",
+ "monopoly-runtime",
  "serde_json",
+]
+
+[[package]]
+name = "monopoly-runtime"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "monopoly-core",
 ]
 
 [[package]]

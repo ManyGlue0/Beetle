@@ -218,8 +218,14 @@ impl Gpu {
 
     /// Set a buffer to zero, in order with the launches.
     pub fn clear(&self, buf: &DevBuf) -> Result<()> {
+        self.clear_at(buf.ptr, buf.bytes)
+    }
+
+    /// Set `bytes` bytes from an address on to zero, in order with the launches.
+    pub fn clear_at(&self, ptr: u64, bytes: usize) -> Result<()> {
         self.not_recording()?;
-        Ok(unsafe { result::memset_d8_async(buf.ptr, 0, buf.bytes, self.stream.cu_stream()) }?)
+        self.ctx.bind_to_thread()?;
+        Ok(unsafe { result::memset_d8_async(ptr, 0, bytes, self.stream.cu_stream()) }?)
     }
 
     pub fn alloc_pinned(&self, bytes: usize) -> Result<HostBuf> {

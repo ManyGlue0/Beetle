@@ -3,10 +3,12 @@
 
 pub mod chat;
 pub mod config;
+mod draft;
 mod engine;
 pub mod kv;
 mod pass;
 mod state;
+mod stream;
 #[cfg(test)]
 mod tests;
 mod weights;

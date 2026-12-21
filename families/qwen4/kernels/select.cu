@@ -206,3 +206,63 @@ MP_KERNEL void __launch_bounds__(1024) qw_select(const float* __restrict__ score
     const int x = blockIdx.x;
     qsa_select(score + (size_t)x * ld_s, *posp + x0 + x, topb, bs, cells + (size_t)x * ld_c, n_cells + x, 0, wrap);
 }
+
+// Before qw_idx_store, for taking drafts back: the ring after each of the first ns tokens, slots [ns][bs][hd]. Grid
+// (ns, bs), hd threads.
+MP_KERNEL void qw_ring_slots(const float* __restrict__ kr, const float* __restrict__ kraw, float* __restrict__ slots, const int* __restrict__ posp, int bs,
+                             int hd) {
+    const int t = blockIdx.x, k = blockIdx.y, i = threadIdx.x, p0 = *posp, p = p0 + t;
+    const int q = p - ((p - k) % bs + bs) % bs;  // the last position up to p in ring slot k
+    slots[((size_t)t * bs + k) * hd + i] = q >= p0 ? kr[(size_t)(q - p0) * hd + i] : kraw[(size_t)k * hd + i];
+}
+
+// The kernels for a stream and a position per row (rt, as in delta.cu). Each stream has ctx cells, and fstride floats of
+// the rope tables.
+MP_KERNEL void qw_norm_rope_rows(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y, int hd, const int* __restrict__ rt, int n_rot,
+                                const float* __restrict__ freq, int fstride, float eps) {
+    extern __shared__ float tb[];
+    const int i = threadIdx.x, r = blockIdx.y, pos = rt[2 * r + 1];
+    const size_t o = ((size_t)r * gridDim.x + blockIdx.x) * hd;
+    const float v = x[o + i];
+    const float ss = block_sum(v * v);
+    tb[i] = v / sqrtf(ss / hd + eps) * w[i];
+    __syncthreads();
+    y[o + i] = rope_at(tb, i, pos, n_rot, freq + (size_t)rt[2 * r] * fstride);
+}
+
+// Grid T: a row pools the block that its token completes, if it does.
+MP_KERNEL void qw_idx_pool_rows(const float* __restrict__ kr, const float* __restrict__ kraw, const float* __restrict__ w, float* __restrict__ kpool,
+                               const int* __restrict__ rt, int ctx, int bs, int hd, int n_rot, const float* __restrict__ freq, int fstride, float eps) {
+    extern __shared__ float tb[];
+    const int t = blockIdx.x, s = rt[2 * t], p = rt[2 * t + 1], i = threadIdx.x;
+    if ((p + 1) % bs != 0) return;
+    const float* ring = kraw + (size_t)s * bs * hd;
+    float m = kr[(size_t)t * hd + i];
+    for (int j = 0; j + 1 < bs; ++j) m += ring[(size_t)j * hd + i];
+    m /= (float)bs;
+    const float ss = block_sum(m * m);
+    tb[i] = m / sqrtf(ss / hd + eps) * w[i];
+    __syncthreads();
+    const int b = p / bs;
+    kpool[((size_t)s * (ctx / bs) + b) * hd + i] = rope_at(tb, i, b * bs, n_rot, freq + (size_t)s * fstride);
+}
+
+// After qw_idx_pool_rows. Grid T, hd threads.
+MP_KERNEL void qw_idx_store_rows(const float* __restrict__ kr, float* __restrict__ kraw, const int* __restrict__ rt, int bs, int hd) {
+    const int t = blockIdx.x, s = rt[2 * t], p = rt[2 * t + 1];
+    kraw[((size_t)s * bs + p % bs) * hd + threadIdx.x] = kr[(size_t)t * hd + threadIdx.x];
+}
+
+// Grid (blocks / 8, T).
+MP_KERNEL void qw_idx_score_rows(const float* __restrict__ qi, const float* __restrict__ kpool, float* __restrict__ score, const int* __restrict__ rt, int ctx,
+                                int bs, int n_ih, int hd, float scale, int ld) {
+    const int y = blockIdx.y, s = rt[2 * y], pos = rt[2 * y + 1];
+    idx_score(qi + (size_t)y * n_ih * hd, kpool + (size_t)s * (ctx / bs) * hd, score + (size_t)y * ld, pos, bs, n_ih, hd, scale);
+}
+
+// The cells are numbered over all streams. Grid T.
+MP_KERNEL void __launch_bounds__(1024) qw_select_rows(const float* __restrict__ score, int ld_s, const int* __restrict__ rt, int ctx, int topb, int bs,
+                                                         int* __restrict__ cells, int ld_c, int* __restrict__ n_cells) {
+    const int x = blockIdx.x;
+    qsa_select(score + (size_t)x * ld_s, rt[2 * x + 1], topb, bs, cells + (size_t)x * ld_c, n_cells + x, rt[2 * x] * ctx);
+}

@@ -1,4 +1,4 @@
-//! What a pass reads and writes on the GPU besides the weights: the sequence's state and the scratch.
+//! What a pass reads and writes on the GPU besides the weights: the state of the streams and the scratch.
 
 use anyhow::{Result, ensure};
 use monopoly_cuda::ops::{GroupBuf, Q8Buf};
@@ -9,72 +9,171 @@ use crate::kv::KvFormats;
 
 const F32: usize = size_of::<f32>();
 
-pub enum LayerState {
-    /// The last inputs of the causal conv, and the recurrent state of each head.
-    DeltaNet { conv: DevBuf, s: DevBuf },
-    /// Keys and values per position; the indexer's raw keys of the unfinished block, and its pooled key per block.
-    Attention { k: DevBuf, v: DevBuf, idx_ring: DevBuf, idx_pool: DevBuf },
+/// A buffer with a part for each stream, one after the other.
+pub struct PerStream {
+    buf: DevBuf,
+    /// Bytes of a part.
+    pub part: usize,
 }
 
-/// The state of one sequence.
+impl PerStream {
+    fn new(gpu: &Gpu, streams: usize, part: usize) -> Result<Self> {
+        Ok(Self { buf: gpu.alloc(streams * part)?, part })
+    }
+
+    /// The address of a stream's part.
+    pub fn of(&self, stream: usize) -> u64 {
+        self.buf.at(stream * self.part)
+    }
+
+    /// The address of the first part, for the kernels that find each row's.
+    pub fn all(&self) -> u64 {
+        self.buf.ptr
+    }
+
+    /// 4-byte values of a part.
+    pub fn stride(&self) -> usize {
+        self.part / 4
+    }
+}
+
+pub enum LayerState {
+    /// The last inputs of the causal conv, and the recurrent state of each head.
+    DeltaNet { conv: PerStream, s: PerStream },
+    /// Keys and values per position; the indexer's raw keys of the unfinished block, and its pooled key per block.
+    Attention { k: PerStream, v: PerStream, idx_ring: PerStream, idx_pool: PerStream },
+}
+
+/// The state of every stream: a sequence of its own each.
 pub struct State {
+    /// The trunk's layers, then the drafting head's if there is one.
     pub layers: Vec<LayerState>,
     /// The last inputs of the engram's causal conv.
-    pub engram: Option<DevBuf>,
+    pub engram: Option<PerStream>,
+    /// With a drafting head: the hyper-connection streams after the last token, which the head reads with the next.
+    pub residual: Option<PerStream>,
     /// The rope table (`rope_table`), followed by room for a (t, h, w) position per cell for images.
-    pub rope: DevBuf,
+    pub rope: PerStream,
+    pub kv: KvFormats,
+    /// Positions of each stream.
+    pub positions: usize,
+    /// The last positions the head's cache holds, or 0 when it holds all.
+    pub window: usize,
+}
+
+/// How much state to make.
+#[derive(Clone, Copy)]
+pub struct Shape {
     pub kv: KvFormats,
     pub positions: usize,
+    pub streams: usize,
+    /// For the drafting head too.
+    pub head: bool,
+    pub window: usize,
 }
 
 impl State {
-    pub fn new(gpu: &Gpu, c: &Config, kv: KvFormats, positions: usize) -> Result<Self> {
+    pub fn new(gpu: &Gpu, c: &Config, shape: Shape) -> Result<Self> {
+        let Shape { kv, positions, streams, head, window } = shape;
+        let window = if window < positions { window } else { 0 };
+        let part = |bytes: usize| PerStream::new(gpu, streams, bytes);
         let layer = |l: usize| -> Result<LayerState> {
             Ok(if c.is_recurrent[l] {
                 LayerState::DeltaNet {
-                    conv: gpu.alloc((c.ssm_conv - 1) * c.ssm_conv_dim() * F32)?,
-                    s: gpu.alloc(c.ssm_value_dim() * c.ssm_head_dim * F32)?,
+                    conv: part((c.ssm_conv - 1) * c.ssm_conv_dim() * F32)?,
+                    s: part(c.ssm_value_dim() * c.ssm_head_dim * F32)?,
                 }
             } else {
-                let rows = positions * c.n_head_kv;
+                let cells = if l == c.n_layer && window > 0 { window } else { positions };
                 LayerState::Attention {
-                    k: gpu.alloc(rows * kv.keys.row_bytes())?,
-                    v: gpu.alloc(rows * kv.values.row_bytes())?,
-                    idx_ring: gpu.alloc(c.idx_block * c.idx_head_dim * F32)?,
-                    idx_pool: gpu.alloc(positions.div_ceil(c.idx_block) * c.idx_head_dim * F32)?,
+                    k: part(cells * c.n_head_kv * kv.keys.row_bytes())?,
+                    v: part(cells * c.n_head_kv * kv.values.row_bytes())?,
+                    idx_ring: part(c.idx_block * c.idx_head_dim * F32)?,
+                    idx_pool: part(cells / c.idx_block * c.idx_head_dim * F32)?,
                 }
             })
         };
-        let mut rope = rope_table(c.rope_base, c.n_rot, c.rope_sections)?;
-        rope.resize(rope.len() + 3 * positions, 0.0);
+        let mut table = rope_table(c.rope_base, c.n_rot, c.rope_sections)?;
+        table.resize(table.len() + 3 * positions, 0.0);
+        let rope = part(table.len() * F32)?;
+        (0..streams).try_for_each(|s| gpu.write(rope.of(s), &table))?;
         Ok(Self {
-            layers: (0..c.n_layer).map(layer).collect::<Result<_>>()?,
+            layers: (0..c.n_layer + usize::from(head)).map(layer).collect::<Result<_>>()?,
             engram: match &c.engram {
-                Some(e) => Some(gpu.alloc((e.conv_kernel - 1) * e.ngram * c.hc_dim() * F32)?),
+                Some(e) => Some(part((e.conv_kernel - 1) * e.ngram * c.hc_dim() * F32)?),
                 None => None,
             },
-            rope: gpu.upload(&rope)?,
+            residual: if head { Some(part(c.hc_dim() * F32)?) } else { None },
+            rope,
             kv,
             positions,
+            window,
         })
     }
 
-    /// Back to before the first token. The KV cache needs nothing: positions not written yet are never read.
-    pub fn reset(&self, gpu: &Gpu) -> Result<()> {
-        for layer in &self.layers {
-            if let LayerState::DeltaNet { conv, s } = layer {
-                gpu.clear(conv)?;
-                gpu.clear(s)?;
+    /// The pieces of a stream's state that every token changes, as (address, bytes). The rest is per position, and
+    /// what the first positions hold stays valid whatever follows them. `trunk`: without the drafting head's.
+    pub fn recurrent(&self, c: &Config, stream: usize, trunk: bool) -> Vec<(u64, usize)> {
+        let layers = if trunk { &self.layers[..c.n_layer] } else { &self.layers[..] };
+        let mut pieces: Vec<&PerStream> = Vec::new();
+        for layer in layers {
+            match layer {
+                LayerState::DeltaNet { conv, s } => pieces.extend([s, conv]),
+                LayerState::Attention { idx_ring, .. } => pieces.push(idx_ring),
             }
         }
-        self.engram.iter().try_for_each(|b| gpu.clear(b))
+        pieces.extend(&self.engram);
+        if !trunk {
+            pieces.extend(&self.residual);
+        }
+        pieces.iter().map(|p| (p.of(stream), p.part)).collect()
     }
 
-    /// VRAM per position, with the block scores of a step and of a slice of a chunk.
-    pub fn bytes_per_position(c: &Config, kv: KvFormats) -> usize {
-        let layers = c.n_attention_layers();
-        let per_block = layers * c.idx_head_dim * F32 + (1 + SCORE_ROWS) * F32;
-        layers * c.n_head_kv * kv.row_bytes() + per_block.div_ceil(c.idx_block) + 3 * F32
+    /// VRAM per position of a stream.
+    pub fn bytes_per_position(c: &Config, kv: KvFormats, head: bool, window: usize) -> usize {
+        let layers = c.n_attention_layers() + usize::from(head && window == 0);
+        layers * Self::layer_bytes_per_position(c, kv) + 3 * F32
+    }
+
+    fn layer_bytes_per_position(c: &Config, kv: KvFormats) -> usize {
+        c.n_head_kv * kv.row_bytes() + (c.idx_head_dim * F32).div_ceil(c.idx_block)
+    }
+
+    /// VRAM of a stream besides its positions.
+    pub fn bytes_per_stream(c: &Config, kv: KvFormats, head: bool, window: usize) -> usize {
+        let layer = |l: usize| match c.is_recurrent[l] {
+            true => (c.ssm_conv - 1) * c.ssm_conv_dim() + c.ssm_value_dim() * c.ssm_head_dim,
+            false => c.idx_block * c.idx_head_dim,
+        };
+        let engram = c.engram.as_ref().map_or(0, |e| (e.conv_kernel - 1) * e.ngram * c.hc_dim());
+        let values = (0..c.n_layer).map(layer).sum::<usize>() + engram + c.hc_dim();
+        values * F32 + if head { window * Self::layer_bytes_per_position(c, kv) } else { 0 }
+    }
+}
+
+/// The recurrent state after each token of a short pass but the last, so that drafts can be taken back.
+pub struct Slots {
+    /// For each piece of `State::recurrent` of the trunk, its states one after the other.
+    pub pieces: Vec<DevBuf>,
+    pub count: usize,
+}
+
+impl Slots {
+    pub fn new(gpu: &Gpu, c: &Config, state: &State, count: usize) -> Result<Self> {
+        let sizes = state.recurrent(c, 0, true);
+        let pieces = sizes.iter().map(|&(_, bytes)| gpu.alloc(count * bytes)).collect::<Result<_>>()?;
+        Ok(Self { pieces, count })
+    }
+
+    /// The pieces of layer `l` in the order of `State::recurrent`: the state and the conv's, or the ring.
+    pub fn layer(&self, c: &Config, l: usize) -> (u64, u64) {
+        let first = c.is_recurrent[..l].iter().map(|&r| if r { 2 } else { 1 }).sum::<usize>();
+        let second = if c.is_recurrent[l] { self.pieces[first + 1].ptr } else { 0 };
+        (self.pieces[first].ptr, second)
+    }
+
+    pub fn engram(&self) -> u64 {
+        self.pieces.last().expect("a model without layers").ptr
     }
 }
 
@@ -138,8 +237,17 @@ pub struct Scratch {
     pub delta: DeltaScratch,
     pub attention: AttentionScratch,
     pub memory: EngramScratch,
+    pub head: Option<HeadScratch>,
     /// Holds the last three, of which only one is in use at a time.
     _region: DevBuf,
+}
+
+/// For the drafting head.
+pub struct HeadScratch {
+    /// The hyper-connection streams that go with each token: those after the token before it. One row more than tokens.
+    pub residuals: DevBuf,
+    /// The input: for each stream, the embedding and the stream's values.
+    pub input: DevBuf,
 }
 
 pub struct DeltaScratch {
@@ -182,9 +290,9 @@ pub fn max_cells(c: &Config) -> usize {
 }
 
 impl Scratch {
-    /// For chunks of up to `cap` tokens of a context of `positions`. A scratch for one token is for decoding: passes
-    /// over it use the kernels that are fused for that.
-    pub fn new(gpu: &Gpu, c: &Config, positions: usize, cap: usize) -> Result<Self> {
+    /// For chunks of up to `cap` tokens of a context of `positions`, with `head` of the drafting head too. A scratch
+    /// for one token is for decoding: passes over it use the kernels that are fused for that.
+    pub fn new(gpu: &Gpu, c: &Config, positions: usize, cap: usize, head: bool) -> Result<Self> {
         let (d, hcd, ff, slots) = (c.n_embd, c.hc_dim(), c.n_ff_exp, c.n_expert_used + 1);
         let f = |per_token: usize| gpu.alloc(cap * per_token * F32);
         // for one token, two blocks per SM over the KV heads
@@ -201,7 +309,7 @@ impl Scratch {
         let region = gpu.alloc(total(&delta).max(total(&attention)).max(total(&memory)))?;
         let at = |parts: &[usize], i: usize| region.at(total(&parts[..i]));
 
-        let widest = hcd.max(slots * ff).max(q).max(c.ssm_value_dim());
+        let widest = (if head { 2 * hcd } else { hcd }).max(slots * ff).max(q).max(c.ssm_value_dim());
         Ok(Self {
             cap,
             tokens: f(1)?,
@@ -253,6 +361,10 @@ impl Scratch {
                 gated: at(&memory, 5),
                 conv_in: at(&memory, 6),
                 conv_out: at(&memory, 7),
+            },
+            head: match head {
+                true => Some(HeadScratch { residuals: gpu.alloc((cap + 1) * hcd * F32)?, input: f(2 * hcd)? }),
+                false => None,
             },
             _region: region,
         })

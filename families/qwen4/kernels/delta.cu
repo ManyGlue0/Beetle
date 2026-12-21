@@ -114,3 +114,43 @@ MP_KERNEL void __launch_bounds__(128) qw_delta_out(const float* __restrict__ o, 
     xq[i] = amax == 0.0f ? 0 : (int8_t)roundf(r / d);
     if ((threadIdx.x & 31) == 0) xd[i >> 5] = d;
 }
+
+// Before qw_conv_state, for taking drafts back: the state after each of the first ns tokens, slots [ns][hist][C].
+MP_KERNEL void qw_conv_slots(const float* __restrict__ in, int ld_in, const float* __restrict__ state, float* __restrict__ slots, int C, int K, int dil,
+                             int ns) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const int hist = (K - 1) * dil;
+    for (int t = 0; t < ns; ++t)
+        for (int j = 0; j < hist; ++j) {
+            const int src = t + 1 - hist + j;
+            slots[((size_t)t * hist + j) * C + c] = src >= 0 ? in[(size_t)src * ld_in + c] : state[(size_t)(hist + src) * C + c];
+        }
+}
+
+// A pass over several streams: row t is the next token of stream rt[2 t], at position rt[2 t + 1]. A buffer of the
+// streams' state holds one stream after the other, here sstride floats each. qw_conv, then qw_conv_state, with one
+// token per row. Grid (C / 256, T).
+MP_KERNEL void qw_conv_rows(const float* __restrict__ in, int ld_in, float* __restrict__ state, int sstride, const float* __restrict__ w,
+                           float* __restrict__ out, int ld_out, int C, int K, int dil, const int* __restrict__ rt) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (c >= C) return;
+    float* st = state + (size_t)rt[2 * t] * sstride;
+    const int hist = (K - 1) * dil;
+    const float x = in[(size_t)t * ld_in + c];
+    float acc = w[c * K + K - 1] * x;
+    for (int k = 0; k < K - 1; ++k) acc += w[c * K + k] * st[(size_t)(hist - (K - 1 - k) * dil) * C + c];
+    out[(size_t)t * ld_out + c] = siluf(acc);
+    // the state after the token: the inputs one later (each slot read before it is overwritten)
+    for (int j = 0; j + 1 < hist; ++j) st[(size_t)j * C + c] = st[(size_t)(j + 1) * C + c];
+    if (hist > 0) st[(size_t)(hist - 1) * C + c] = x;
+}
+
+// qw_deltanet_seq with one token per row. Grid (nv, 4, T).
+MP_KERNEL void __launch_bounds__(128) qw_deltanet_rows(const float* __restrict__ conv, int ldc, const float* __restrict__ ba, int ldba,
+                                                      const float* __restrict__ dt_bias, const float* __restrict__ ssm_a, float* __restrict__ S,
+                                                      long long sstride, float* __restrict__ o, int nk, int nv, const int* __restrict__ rt) {
+    const int t = blockIdx.z;
+    deltanet_run(conv + (size_t)t * ldc, ldc, ba + (size_t)t * ldba, ldba, dt_bias, ssm_a, S + (size_t)rt[2 * t] * sstride, o + (size_t)t * nv * 128, nk,
+                 nv, 1, nullptr, 0);
+}

@@ -3,7 +3,7 @@
 One inference engine for many model families. It replaces FlashQwen, InklingEngine, GLM-SSD and DeepSeek-SSD, and
 makes adding a family a matter of writing one crate instead of one engine.
 
-Status: milestone 2 in progress. Sections marked **open** are not decided yet.
+Status: milestone 3 in progress; the speed gate of milestone 2 is still open. Sections marked **open** are not decided yet.
 
 ## Decisions
 

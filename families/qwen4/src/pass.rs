@@ -5,14 +5,16 @@
 //! A block's output is not added to the streams by itself: it stays pending until the next mix, whose first kernel
 //! reads and writes the streams anyway.
 
+use std::ops::Range;
+
 use anyhow::Result;
 use monopoly_core::codecs::{self, Q8_0R};
 use monopoly_cuda::ops::{self, Matrix, Q8, Routed, Rows, SharedExpert, Weights as Rowset};
 use monopoly_cuda::{DevBuf, Gpu, args};
 
 use crate::config::Config;
-use crate::state::{LayerState, SCORE_ROWS, Scratch, State, max_cells};
-use crate::weights::{Attention, DeltaNet, EngramWeights, Mix, Mixer, Moe, Weights};
+use crate::state::{HeadScratch, LayerState, PerStream, SCORE_ROWS, Scratch, Slots, State, max_cells};
+use crate::weights::{Attention, DeltaNet, EngramWeights, Head, Layer, Mix, Mixer, Moe, Weights};
 
 /// Formats that have the fused mix kernels and the fused projection of the DeltaNet.
 const FUSED: [u32; 6] = [8, 12, 13, 14, 23, Q8_0R];
@@ -36,8 +38,33 @@ pub struct Pass<'a> {
     pub b: &'a Scratch,
     /// Tokens.
     pub t: usize,
-    /// The first token's position, unless the pass is recorded to be replayed at any position.
-    pub first: Option<usize>,
+    pub rows: Tokens<'a>,
+}
+
+/// Which tokens a pass is over.
+#[derive(Clone, Copy)]
+pub enum Tokens<'a> {
+    /// The next ones of a stream.
+    Next {
+        stream: usize,
+        /// The first one's position, unless the pass is recorded to be replayed at any position.
+        first: Option<usize>,
+        /// Where to keep the state after each token but the last.
+        slots: Option<&'a Slots>,
+    },
+    /// The next one of several streams each. On the device, for each: its stream and its position (i32).
+    OfStreams(&'a DevBuf),
+}
+
+/// What an attention layer remembers.
+#[derive(Clone, Copy)]
+struct Cache<'a> {
+    k: &'a PerStream,
+    v: &'a PerStream,
+    ring: &'a PerStream,
+    pool: &'a PerStream,
+    /// The last positions it holds, or 0 for all.
+    window: i32,
 }
 
 /// Address of value `i` of a buffer of 4-byte values.
@@ -46,6 +73,29 @@ fn at(buf: &DevBuf, i: usize) -> u64 {
 }
 
 impl Pass<'_> {
+    fn row_table(&self) -> Option<u64> {
+        match self.rows {
+            Tokens::OfStreams(table) => Some(table.ptr),
+            Tokens::Next { .. } => None,
+        }
+    }
+
+    /// The stream of all tokens; with a row table, the one the kernels count from.
+    fn stream(&self) -> usize {
+        match self.rows {
+            Tokens::Next { stream, .. } => stream,
+            Tokens::OfStreams(_) => 0,
+        }
+    }
+
+    /// Where the states after each token but the last go, and how many those are.
+    fn slots(&self) -> Option<(&Slots, i32)> {
+        match self.rows {
+            Tokens::Next { slots: Some(slots), .. } if self.t > 1 => Some((slots, self.t as i32 - 1)),
+            _ => None,
+        }
+    }
+
     /// Decoding, with the fused kernels.
     fn single(&self) -> bool {
         self.b.cap == 1
@@ -58,35 +108,77 @@ impl Pass<'_> {
     }
 
     /// The embeddings of `b.tokens` and the layers before the engram's.
-    pub fn head(&self) -> Result<Pending> {
+    pub fn before_engram(&self) -> Result<()> {
         let (b, c) = (self.b, self.cfg);
         ops::gather_rows(self.gpu, &self.weights.embeddings, b.tokens.ptr, self.t, b.x.ptr)?;
         let n = self.t * c.hc_dim();
         self.gpu.launch("qw_hc_init", n.div_ceil(256), 256, args![
             b.x.ptr, b.h.ptr, c.n_embd as i32, c.hc as i32, n as i32,
         ])?;
-        (0..self.cut()).try_fold(Pending::None, |pending, l| self.layer(l, pending))
+        self.layers(0..self.cut())
     }
 
-    /// The other layers, with the engram rows in `b.engram`.
-    pub fn tail(&self, pending: Pending) -> Result<Pending> {
-        (self.cut()..self.cfg.n_layer).try_fold(pending, |pending, l| self.layer(l, pending))
+    /// The other layers, with the engram rows in `b.engram`. The last one's output is then pending.
+    pub fn after_engram(&self) -> Result<()> {
+        self.layers(self.cut()..self.cfg.n_layer)
+    }
+
+    fn layers(&self, mut layers: Range<usize>) -> Result<()> {
+        layers.try_for_each(|l| {
+            let pending = if l == 0 { Pending::None } else { Pending::Experts };
+            self.layer(l, &self.weights.layers[l], pending)
+        })
     }
 
     /// The logits of the last token.
-    pub fn last_logits(&self, pending: Pending, logits: u64) -> Result<()> {
-        self.mix(&self.weights.mix_out, self.t - 1, 1, pending, true)?;
+    pub fn last_logits(&self, logits: u64) -> Result<()> {
+        self.mix(&self.weights.mix_out, self.t - 1, 1, Pending::Experts, true)?;
         ops::matvec(self.gpu, &self.weights.output, self.b.x.ptr, self.b.q8.q8(), logits, false)
     }
 
     /// The logits of every token.
-    pub fn all_logits(&self, pending: Pending, logits: u64) -> Result<()> {
-        self.mix(&self.weights.mix_out, 0, self.t, pending, true)?;
+    pub fn all_logits(&self, logits: u64) -> Result<()> {
+        self.finish_streams()?;
         self.product(&self.weights.output, logits)
     }
 
-    fn layer(&self, l: usize, mut pending: Pending) -> Result<Pending> {
-        let layer = &self.weights.layers[l];
+    /// Bring the streams of every token up to date: they are then `b.h`, and `b.q8` is the input of the output matrix.
+    pub fn finish_streams(&self) -> Result<()> {
+        self.mix(&self.weights.mix_out, 0, self.t, Pending::Experts, true)
+    }
+
+    /// The logits of token `i` after `finish_streams`.
+    pub fn logits_of(&self, i: usize, logits: u64) -> Result<()> {
+        let d = self.cfg.n_embd;
+        ops::matvec(self.gpu, &self.weights.output, at(&self.b.x, i * d), self.b.q8.q8().at(i * d), logits, false)
+    }
+
+    /// The drafting head's layer over the tokens, in a pass without slots. `residuals`: for each, the streams
+    /// after the token before it. The output is then pending.
+    pub fn head(&self, head: &Head, residuals: u64) -> Result<()> {
+        let (b, c) = (self.b, self.cfg);
+        let HeadScratch { input, .. } = b.head.as_ref().expect("the scratch has no room for the drafting head");
+        ops::gather_rows(self.gpu, &self.weights.embeddings, b.tokens.ptr, self.t, b.x.ptr)?;
+        self.gpu.launch("qw_head_input", self.t, 1024, args![
+            b.x.ptr, residuals, head.norm_embedding.ptr, head.norm_streams.ptr, input.ptr, c.n_embd as i32,
+            c.hc as i32, c.rms_eps,
+        ])?;
+        let rows = self.t * c.hc;
+        b.q8.q8().quantize(self.gpu, input.ptr, rows * head.project.k)?;
+        let streams = Rows { ptr: b.h.ptr, stride: c.n_embd };
+        ops::matmul(self.gpu, &head.project, b.q8.q8(), streams, rows, Some(&b.parts))?;
+        self.layer(c.n_layer, &head.layer, Pending::None)
+    }
+
+    /// After `head`: the logits of the first `vocabulary` tokens after the last one.
+    pub fn head_logits(&self, head: &Head, vocabulary: usize, logits: u64) -> Result<()> {
+        self.mix(&head.mix_out, self.t - 1, 1, Pending::Experts, true)?;
+        let output = self.weights.output.rows(0, vocabulary);
+        ops::matvec(self.gpu, &output, self.b.x.ptr, self.b.q8.q8(), logits, false)
+    }
+
+    /// One layer; its output is then pending.
+    fn layer(&self, l: usize, layer: &Layer, mut pending: Pending) -> Result<()> {
         if let Some(w) = &layer.engram {
             self.combine(pending)?;
             pending = Pending::None;
@@ -94,16 +186,20 @@ impl Pass<'_> {
         }
         self.mix(&layer.mix_mixer, 0, self.t, pending, true)?;
         match (&layer.mixer, &self.state.layers[l]) {
-            (Mixer::DeltaNet(w), LayerState::DeltaNet { conv, s }) => self.delta_net(w, conv, s)?,
+            (Mixer::DeltaNet(w), LayerState::DeltaNet { conv, s }) => {
+                let slots = self.slots().map(|(slots, n)| (slots.layer(self.cfg, l), n));
+                self.delta_net(w, conv, s, slots)?
+            }
             (Mixer::Attention(w), LayerState::Attention { k, v, idx_ring, idx_pool }) => {
-                self.attention(w, k, v, idx_ring, idx_pool)?
+                let slots = self.slots().map(|(slots, n)| (slots.layer(self.cfg, l).0, n));
+                let window = if l == self.cfg.n_layer { self.state.window as i32 } else { 0 };
+                self.attention(w, Cache { k, v, ring: idx_ring, pool: idx_pool, window }, slots)?
             }
             _ => unreachable!("layer {l} has the state of another kind of layer"),
         }
         // the router quantizes for itself when decoding
         self.mix(&layer.mix_moe, 0, self.t, Pending::Output, !self.single())?;
-        self.moe(&layer.moe)?;
-        Ok(Pending::Experts)
+        self.moe(&layer.moe)
     }
 
     /// y = W x of every token for a quantized W, from the activations in `b.q8`.
@@ -212,27 +308,45 @@ impl Pass<'_> {
 
     // ---- token mixers
 
-    /// The causal conv of the first `channels` values of the rows of `x`, and its state after them.
+    /// The causal conv of the first `channels` values of the rows of `x`, and its state after them. `slots`: where the
+    /// states after the first tokens go, and how many.
     #[allow(clippy::too_many_arguments)]
     fn conv(
         &self,
         x: u64,
         stride: usize,
-        state: &DevBuf,
+        state: &PerStream,
         w: &DevBuf,
         y: u64,
         channels: usize,
         kernel: usize,
         dilation: usize,
+        slots: Option<(u64, i32)>,
     ) -> Result<()> {
         let (c, k, dil) = (channels as i32, kernel as i32, dilation as i32);
         let blocks = channels.div_ceil(256);
-        let args = args![x, stride as i32, state.ptr, w.ptr, y, c, c, k, dil];
+        if let Some(rows) = self.row_table() {
+            return self.gpu.launch("qw_conv_rows", (blocks, self.t), 256, args![
+                x, stride as i32, state.all(), state.stride() as i32, w.ptr, y, c, c, k, dil, rows,
+            ]);
+        }
+        let state = state.of(self.stream());
+        let args = args![x, stride as i32, state, w.ptr, y, c, c, k, dil];
         self.gpu.launch("qw_conv", (blocks, self.t), 256, args)?;
-        self.gpu.launch("qw_conv_state", blocks, 256, args![x, stride as i32, state.ptr, c, k, dil, self.t as i32])
+        if let Some((slots, n)) = slots {
+            self.gpu.launch("qw_conv_slots", blocks, 256, args![x, stride as i32, state, slots, c, k, dil, n])?;
+        }
+        self.gpu.launch("qw_conv_state", blocks, 256, args![x, stride as i32, state, c, k, dil, self.t as i32])
     }
 
-    fn delta_net(&self, w: &DeltaNet, conv: &DevBuf, s: &DevBuf) -> Result<()> {
+    /// `slots`: where the states after the first tokens go (of the heads, of the conv), and how many.
+    fn delta_net(
+        &self,
+        w: &DeltaNet,
+        conv: &PerStream,
+        s: &PerStream,
+        slots: Option<((u64, u64), i32)>,
+    ) -> Result<()> {
         let (b, c, gpu, q) = (self.b, self.cfg, self.gpu, self.b.q8.q8());
         let m = &b.delta;
         let (channels, k_heads, v_heads) = (c.ssm_conv_dim(), c.ssm_k_heads as i32, c.ssm_v_heads);
@@ -244,25 +358,36 @@ impl Pass<'_> {
             let n_ba = if together { w.beta_alpha.n } else { 0 };
             let blocks = (n * threads).div_ceil(256) + (n_ba * threads).div_ceil(256);
             gpu.launch(&format!("qw_mv_conv_{}", w.qkvz.fmt), blocks, 256, args![
-                w.qkvz.ptr, q.values, q.scales, m.qkvz, n as i32, k as i32, channels as i32, conv.ptr, w.conv.ptr,
-                m.conv, c.ssm_conv as i32, threads as i32, w.beta_alpha.ptr, m.beta_alpha, n_ba as i32,
+                w.qkvz.ptr, q.values, q.scales, m.qkvz, n as i32, k as i32, channels as i32,
+                conv.of(self.stream()), w.conv.ptr, m.conv, c.ssm_conv as i32, threads as i32, w.beta_alpha.ptr,
+                m.beta_alpha, n_ba as i32,
             ])?;
             if !together {
                 ops::matvec(gpu, &w.beta_alpha, b.x.ptr, q, m.beta_alpha, false)?;
             }
             gpu.launch("qw_deltanet", (v_heads, 4), 128, args![
-                m.conv, m.beta_alpha, w.dt_bias.ptr, w.a.ptr, s.ptr, m.out, k_heads, v_heads as i32, c.rms_eps,
+                m.conv, m.beta_alpha, w.dt_bias.ptr, w.a.ptr, s.of(self.stream()), m.out, k_heads, v_heads as i32,
+                c.rms_eps,
             ])?;
         } else {
             self.products(b.x.ptr, &[(&w.qkvz, m.qkvz), (&w.beta_alpha, m.beta_alpha)])?;
-            self.conv(m.qkvz, w.qkvz.n, conv, &w.conv, m.conv, channels, c.ssm_conv, 1)?;
+            let conv_slots = slots.map(|((_, conv), n)| (conv, n));
+            self.conv(m.qkvz, w.qkvz.n, conv, &w.conv, m.conv, channels, c.ssm_conv, 1, conv_slots)?;
             gpu.launch("qw_l2norm_qk", (2 * c.ssm_k_heads, self.t), 128, args![
                 m.conv, channels as i32, k_heads, c.rms_eps,
             ])?;
-            gpu.launch("qw_deltanet_seq", (v_heads, 4), 128, args![
-                m.conv, channels as i32, m.beta_alpha, w.beta_alpha.n as i32, w.dt_bias.ptr, w.a.ptr, s.ptr, m.out,
-                k_heads, v_heads as i32, self.t as i32, 0u64, 0i32,
-            ])?;
+            if let Some(rows) = self.row_table() {
+                gpu.launch("qw_deltanet_rows", (v_heads, 4, self.t), 128, args![
+                    m.conv, channels as i32, m.beta_alpha, w.beta_alpha.n as i32, w.dt_bias.ptr, w.a.ptr, s.all(),
+                    s.stride() as i64, m.out, k_heads, v_heads as i32, rows,
+                ])?;
+            } else {
+                let (slots, n) = slots.map_or((0, 0), |((heads, _), n)| (heads, n));
+                gpu.launch("qw_deltanet_seq", (v_heads, 4), 128, args![
+                    m.conv, channels as i32, m.beta_alpha, w.beta_alpha.n as i32, w.dt_bias.ptr, w.a.ptr,
+                    s.of(self.stream()), m.out, k_heads, v_heads as i32, self.t as i32, slots, n,
+                ])?;
+            }
         }
         // the output's norm and gate, quantized for the output projection
         gpu.launch("qw_delta_out", (v_heads, self.t), 128, args![
@@ -271,18 +396,25 @@ impl Pass<'_> {
         self.product(&w.out, b.y.ptr)
     }
 
-    fn attention(&self, w: &Attention, k: &DevBuf, v: &DevBuf, ring: &DevBuf, pool: &DevBuf) -> Result<()> {
+    /// `slots`: where the rings after the first tokens go, and how many.
+    fn attention(&self, w: &Attention, cache: Cache, slots: Option<(u64, i32)>) -> Result<()> {
         let (b, c, gpu, t) = (self.b, self.cfg, self.gpu, self.t);
         let (m, hd, idx, block) = (&b.attention, c.head_dim, c.idx_head_dim, c.idx_block);
-        let (position, rope) = (b.position.ptr, self.state.rope.ptr);
+        let (stream, window) = (self.stream(), cache.window);
+        let (position, rope) = (b.position.ptr, self.state.rope.of(stream));
+        // with a row table the kernels number the cells over all streams
+        let (k, v) = (cache.k.of(stream), cache.v.of(stream));
+        let (ring, pool) = (cache.ring.of(stream), cache.pool.of(stream));
         let (n_head, n_kv, n_rot, eps) = (c.n_head, c.n_head_kv, c.n_rot as i32, c.rms_eps);
-        // the kernels can keep a cache of only the last positions, which is for the drafting head
-        let window = 0i32;
 
         // Up to the indexer's budget a token attends to everything before it. The tensor cores then do the whole chunk
         // without a selection.
         let group = n_head / n_kv;
-        let everything = self.first.map(|first| first + t).filter(|end| {
+        let end = match self.rows {
+            Tokens::Next { first, .. } => first.map(|first| first + t),
+            Tokens::OfStreams(_) => None,
+        };
+        let everything = end.filter(|end| {
             !self.single() && end / block <= c.idx_top_k / block && gpu.info.compute_capability.0 >= 8
         });
 
@@ -292,18 +424,25 @@ impl Pass<'_> {
         }
         self.products(b.x.ptr, &products)?;
 
+        if let Some(rows) = self.row_table() {
+            return self.attend_rows(w, cache, rows);
+        }
+
         // pool the indexer keys of the blocks that are complete now, and keep those of the unfinished one
         if self.single() {
             gpu.launch_shared("qw_idx_step", 1, idx, idx * 4, args![
-                m.idx_k, ring.ptr, w.idx_k_norm.ptr, pool.ptr, position, block as i32, idx as i32, n_rot, rope, eps,
-                window,
+                m.idx_k, ring, w.idx_k_norm.ptr, pool, position, block as i32, idx as i32, n_rot, rope, eps, window,
             ])?;
         } else {
             gpu.launch_shared("qw_idx_pool", t / block + 1, idx, idx * 4, args![
-                m.idx_k, ring.ptr, w.idx_k_norm.ptr, pool.ptr, position, t as i32, block as i32, idx as i32, n_rot,
-                rope, eps, window,
+                m.idx_k, ring, w.idx_k_norm.ptr, pool, position, t as i32, block as i32, idx as i32, n_rot, rope, eps,
+                window,
             ])?;
-            gpu.launch("qw_idx_store", t, idx, args![m.idx_k, ring.ptr, position, t as i32, block as i32, idx as i32])?;
+            if let Some((slots, n)) = slots {
+                let args = args![m.idx_k, ring, slots, position, block as i32, idx as i32];
+                gpu.launch("qw_ring_slots", (n as usize, block), idx, args)?;
+            }
+            gpu.launch("qw_idx_store", t, idx, args![m.idx_k, ring, position, t as i32, block as i32, idx as i32])?;
         }
         if everything.is_none() {
             self.select(w, pool, window)?;
@@ -311,52 +450,96 @@ impl Pass<'_> {
 
         let (kf, vf) = (self.state.kv.keys as i32, self.state.kv.values as i32);
         gpu.launch_shared("qw_attn_prep", (n_head + n_kv, t), hd, hd * 4, args![
-            m.q_gate, m.k, m.v, w.q_norm.ptr, w.k_norm.ptr, m.q, k.ptr, v.ptr, kf, vf, position, n_head as i32,
-            n_kv as i32, hd as i32, n_rot, rope, eps, window,
+            m.q_gate, m.k, m.v, w.q_norm.ptr, w.k_norm.ptr, m.q, k, v, kf, vf, position, n_head as i32, n_kv as i32,
+            hd as i32, n_rot, rope, eps, window,
         ])?;
-        let scale = 1.0 / (hd as f32).sqrt();
-        let chunks = b.cell_chunks;
-        if let Some(cells) = everything {
-            let width = cells.div_ceil(chunks).next_multiple_of(16).max(128);
-            let grid = (t.div_ceil(64 / group), n_kv, cells.div_ceil(width));
-            gpu.launch(&format!("qw_attn_prefix_{group}"), grid, 128, args![
-                m.q, k.ptr, v.ptr, kf, vf, position, m.partial, m.partial_sums, t as i32, n_kv as i32, chunks as i32,
-                width as i32, scale,
-            ])?;
-            gpu.launch("qw_attn_prefix_combine", (n_head, t), hd, args![
-                m.partial, m.partial_sums, m.q_gate, m.out, position, n_head as i32, chunks as i32, width as i32,
-                hd as i32,
-            ])?;
-        } else {
-            let stride = max_cells(c) as i32;
-            gpu.launch(&format!("qw_attn_split_{group}"), (n_kv, chunks, t), 256, args![
-                m.q, k.ptr, v.ptr, kf, vf, m.cells, m.n_cells, m.partial, m.partial_sums, 0i32, n_kv as i32, scale,
-                stride,
-            ])?;
-            gpu.launch("qw_attn_combine", (n_head, t), hd, args![
-                m.partial, m.partial_sums, m.q_gate, m.out, n_head as i32, n_kv as i32, chunks as i32, hd as i32,
-                m.cells, m.n_cells, 0i32, stride,
-            ])?;
-        }
+        let Some(cells) = everything else { return self.attend(w, k, v) };
+        let (chunks, scale) = (b.cell_chunks, 1.0 / (hd as f32).sqrt());
+        let width = cells.div_ceil(chunks).next_multiple_of(16).max(128);
+        let grid = (t.div_ceil(64 / group), n_kv, cells.div_ceil(width));
+        gpu.launch(&format!("qw_attn_prefix_{group}"), grid, 128, args![
+            m.q, k, v, kf, vf, position, m.partial, m.partial_sums, t as i32, n_kv as i32, chunks as i32,
+            width as i32, scale,
+        ])?;
+        gpu.launch("qw_attn_prefix_combine", (n_head, t), hd, args![
+            m.partial, m.partial_sums, m.q_gate, m.out, position, n_head as i32, chunks as i32, width as i32,
+            hd as i32,
+        ])?;
+        self.attention_out(w)
+    }
+
+    /// Attention over each token's cells.
+    fn attend(&self, w: &Attention, k: u64, v: u64) -> Result<()> {
+        let (b, c, t) = (self.b, self.cfg, self.t);
+        let (m, hd, chunks) = (&b.attention, c.head_dim, b.cell_chunks);
+        let (n_head, n_kv, stride) = (c.n_head, c.n_head_kv, max_cells(c) as i32);
+        let (kf, vf) = (self.state.kv.keys as i32, self.state.kv.values as i32);
+        self.gpu.launch(&format!("qw_attn_split_{}", n_head / n_kv), (n_kv, chunks, t), 256, args![
+            m.q, k, v, kf, vf, m.cells, m.n_cells, m.partial, m.partial_sums, 0i32, n_kv as i32,
+            1.0 / (hd as f32).sqrt(), stride,
+        ])?;
+        self.gpu.launch("qw_attn_combine", (n_head, t), hd, args![
+            m.partial, m.partial_sums, m.q_gate, m.out, n_head as i32, n_kv as i32, chunks as i32, hd as i32,
+            m.cells, m.n_cells, 0i32, stride,
+        ])?;
+        self.attention_out(w)
+    }
+
+    fn attention_out(&self, w: &Attention) -> Result<()> {
+        let (b, out) = (self.b, self.b.attention.out);
         if !codecs::is_float(w.out.fmt) {
-            b.q8.q8().quantize(gpu, m.out, t * w.out.k)?;
+            b.q8.q8().quantize(self.gpu, out, self.t * w.out.k)?;
         }
-        self.products(m.out, &[(&w.out, b.y.ptr)])
+        self.products(out, &[(&w.out, b.y.ptr)])
+    }
+
+    /// The rest of `attention` for one token of each stream in the table `rows`.
+    fn attend_rows(&self, w: &Attention, cache: Cache, rows: u64) -> Result<()> {
+        let (b, c, gpu, t) = (self.b, self.cfg, self.gpu, self.t);
+        let (m, hd, idx, block) = (&b.attention, c.head_dim, c.idx_head_dim, c.idx_block as i32);
+        let (ring, pool, k, v) = (cache.ring.all(), cache.pool.all(), cache.k.all(), cache.v.all());
+        let (rope, rope_stride) = (self.state.rope.all(), self.state.rope.stride() as i32);
+        let (positions, n_rot, eps) = (self.state.positions, c.n_rot as i32, c.rms_eps);
+        let (n_head, n_kv, heads) = (c.n_head, c.n_head_kv, c.idx_n_head);
+        let blocks = positions / c.idx_block;
+        gpu.launch_shared("qw_idx_pool_rows", t, idx, idx * 4, args![
+            m.idx_k, ring, w.idx_k_norm.ptr, pool, rows, positions as i32, block, idx as i32, n_rot, rope,
+            rope_stride, eps,
+        ])?;
+        gpu.launch("qw_idx_store_rows", t, idx, args![m.idx_k, ring, rows, block, idx as i32])?;
+        gpu.launch_shared("qw_norm_rope_rows", (heads, t), idx, idx * 4, args![
+            m.idx_q, w.idx_q_norm.ptr, m.idx_q, idx as i32, rows, n_rot, rope, rope_stride, eps,
+        ])?;
+        gpu.launch("qw_idx_score_rows", (blocks.div_ceil(8), t), 256, args![
+            m.idx_q, pool, b.scores.ptr, rows, positions as i32, block, heads as i32, idx as i32,
+            1.0 / (idx as f32).sqrt(), blocks as i32,
+        ])?;
+        gpu.launch("qw_select_rows", t, 1024, args![
+            b.scores.ptr, blocks as i32, rows, positions as i32, c.idx_top_k as i32 / block, block, m.cells,
+            max_cells(c) as i32, m.n_cells,
+        ])?;
+        gpu.launch_shared("qw_attn_prep_rows", (n_head + n_kv, t), hd, hd * 4, args![
+            m.q_gate, m.k, m.v, w.q_norm.ptr, w.k_norm.ptr, m.q, k, v, self.state.kv.keys as i32,
+            self.state.kv.values as i32, rows, positions as i32, n_head as i32, n_kv as i32, hd as i32, n_rot, rope,
+            rope_stride, eps,
+        ])?;
+        self.attend(w, k, v)
     }
 
     /// The cells each token attends to: score the blocks before it and take the best.
-    fn select(&self, w: &Attention, pool: &DevBuf, window: i32) -> Result<()> {
+    fn select(&self, w: &Attention, pool: u64, window: i32) -> Result<()> {
         let (b, c, gpu) = (self.b, self.cfg, self.gpu);
         let (m, position) = (&b.attention, b.position.ptr);
         let (idx, heads, block) = (c.idx_head_dim, c.idx_n_head, c.idx_block);
         gpu.launch_shared("qw_norm_rope", (heads, self.t), idx, idx * 4, args![
-            m.idx_q, w.idx_q_norm.ptr, m.idx_q, idx as i32, position, c.n_rot as i32, self.state.rope.ptr, c.rms_eps,
+            m.idx_q, w.idx_q_norm.ptr, m.idx_q, idx as i32, position, c.n_rot as i32,
+            self.state.rope.of(self.stream()), c.rms_eps,
         ])?;
         let blocks = self.state.positions.div_ceil(block);
         for row in (0..self.t).step_by(SCORE_ROWS) {
             let n = SCORE_ROWS.min(self.t - row);
             gpu.launch("qw_idx_score", ((self.state.positions / block).div_ceil(8), n), 256, args![
-                m.idx_q + (row * heads * idx * 4) as u64, pool.ptr, b.scores.ptr, position, block as i32, heads as i32,
+                m.idx_q + (row * heads * idx * 4) as u64, pool, b.scores.ptr, position, block as i32, heads as i32,
                 idx as i32, 1.0 / (idx as f32).sqrt(), blocks as i32, row as i32, window,
             ])?;
             let cells = m.cells + (row * max_cells(c) * 4) as u64;
@@ -444,7 +627,8 @@ impl Pass<'_> {
         let args = args![m.value, m.gate, m.gated, d as i32, hc, n as i32];
         gpu.launch("qw_engram_value", n.div_ceil(256), 256, args)?;
         norm(m.gated, &w.norm_conv, m.conv_in)?;
-        self.conv(m.conv_in, c.hc_dim(), state, &w.conv, m.conv_out, c.hc_dim(), e.conv_kernel, e.ngram)?;
+        let slots = self.slots().map(|(slots, n)| (slots.engram(), n));
+        self.conv(m.conv_in, c.hc_dim(), state, &w.conv, m.conv_out, c.hc_dim(), e.conv_kernel, e.ngram, slots)?;
         gpu.launch("qw_add2", n.div_ceil(256), 256, args![b.h.ptr, m.gated, m.conv_out, n as i32])
     }
 }

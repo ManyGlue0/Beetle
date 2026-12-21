@@ -74,28 +74,48 @@ pub struct Layer {
     pub moe: Moe,
 }
 
+/// The drafting head (multi-token prediction): from the streams after a token and the token after it, one more layer
+/// predicts the token after that.
+pub struct Head {
+    pub norm_embedding: DevBuf,
+    pub norm_streams: DevBuf,
+    /// From an embedding and a stream to the stream the layer reads.
+    pub project: Matrix,
+    pub layer: Layer,
+    pub mix_out: Mix,
+}
+
 pub struct Weights {
     /// In pinned RAM: a step reads one row.
     pub embeddings: Matrix,
     pub layers: Vec<Layer>,
     pub mix_out: Mix,
     pub output: Matrix,
+    pub head: Option<Head>,
 }
 
 /// Tensors that stay in RAM.
 pub const EMBEDDINGS: &str = "token_embd.weight";
 pub const ENGRAM_TABLE: &str = "per_layer_token_embd.weight";
 
-/// Bytes of the tensors that go to VRAM.
-pub fn vram_bytes(model: &Gguf, cfg: &Config) -> usize {
-    let first_mtp = format!("blk.{}.", cfg.n_layer);
-    let on_gpu = |t: &&TensorInfo| t.name != EMBEDDINGS && t.name != ENGRAM_TABLE && !t.name.starts_with(&first_mtp);
+/// Bytes of the tensors that go to VRAM, with or without the drafting head's.
+pub fn vram_bytes(model: &Gguf, cfg: &Config, head: bool) -> usize {
+    let of_head = format!("blk.{}.", cfg.n_layer);
+    let on_gpu = |t: &&TensorInfo| {
+        t.name != EMBEDDINGS && t.name != ENGRAM_TABLE && (head || !t.name.starts_with(&of_head))
+    };
     model.tensors.iter().filter(on_gpu).map(|t| t.n_bytes as usize).sum()
 }
 
 impl Weights {
-    /// `progress` is called with the number of layers done.
-    pub fn load(gpu: &Gpu, model: &Gguf, cfg: &Config, progress: &mut dyn FnMut(usize)) -> Result<Self> {
+    /// `head`: the drafting head too. `progress` is called with the number of layers done.
+    pub fn load(
+        gpu: &Gpu,
+        model: &Gguf,
+        cfg: &Config,
+        head: bool,
+        progress: &mut dyn FnMut(usize),
+    ) -> Result<Self> {
         let loader = Loader { gpu, model, cfg };
         let embeddings = loader.pinned(EMBEDDINGS)?;
         let mix_out = loader.mix("output_hc", false)?;
@@ -106,7 +126,18 @@ impl Weights {
             layers.push(loader.layer(l)?);
             progress(l + 1);
         }
-        Ok(Self { embeddings, layers, mix_out, output })
+        let head = if head { Some(loader.head()?) } else { None };
+        Ok(Self { embeddings, layers, mix_out, output, head })
+    }
+
+    /// Whether all experts have kernels for batches: the matmuls have none for Q2_K, or for rows that are not a
+    /// multiple of 128 values.
+    pub fn batches(&self) -> bool {
+        let q2_k = 10;
+        self.layers.iter().chain(self.head.iter().map(|h| &h.layer)).all(|l| {
+            let mut experts = l.moe.gate_up.iter().map(|(routed, _)| routed).chain([&l.moe.down]);
+            experts.all(|m| m.fmt != q2_k && m.k % 128 == 0)
+        })
     }
 }
 
@@ -222,6 +253,21 @@ impl Loader<'_> {
         };
         let (mix_mixer, mix_moe) = (self.mix(&name("hc_attn"), true)?, self.mix(&name("hc_ffn"), true)?);
         Ok(Layer { engram, mix_mixer, mixer, mix_moe, moe: self.moe(l)? })
+    }
+
+    fn head(&self) -> Result<Head> {
+        let (c, l) = (self.cfg, self.cfg.n_layer);
+        let name = |s: &str| format!("blk.{l}.nextn.{s}");
+        let project = self.matrix(&name("eh_proj.weight"))?;
+        check(&project, c.n_embd, 2 * c.n_embd, || name("eh_proj"))?;
+        ensure!(!codecs::is_float(project.fmt), "{} is not quantized", name("eh_proj"));
+        Ok(Head {
+            norm_embedding: self.vector(&name("enorm.weight"), c.n_embd)?,
+            norm_streams: self.vector(&name("hnorm.weight"), c.hc_dim())?,
+            project,
+            layer: self.layer(l)?,
+            mix_out: self.mix(&name("hc_head"), false)?,
+        })
     }
 
     fn moe(&self, l: usize) -> Result<Moe> {

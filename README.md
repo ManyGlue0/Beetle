@@ -3,7 +3,8 @@
 One inference engine for many model families, on a single NVIDIA GPU. Models that don't fit in VRAM run their experts
 on the CPU or stream them from an SSD.
 
-**Status: early development.** Qwen4 runs when it fits in VRAM, in the terminal only. For the other families the base is
+**Status: early development.** Qwen4 runs when it fits in VRAM, in the terminal only, with
+speculative decoding by its drafting head. For the other families the base is
 there: GGUF files, tokenizers, and weight formats on CPU and GPU. The plan is in [docs/DESIGN.md](docs/DESIGN.md).
 
 Monopoly will bring these engines together:

@@ -18,4 +18,5 @@ ctrlc.workspace = true
 monopoly-core.workspace = true
 monopoly-cuda.workspace = true
 monopoly-qwen4.workspace = true
+monopoly-runtime.workspace = true
 serde_json.workspace = true

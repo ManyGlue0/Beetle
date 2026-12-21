@@ -1,0 +1,69 @@
+//! A loaded model, as the server and the terminal use it.
+
+use anyhow::Result;
+use monopoly_core::Sampling;
+
+/// A stream that writes, and how its next tokens are chosen.
+#[derive(Clone, Copy, Debug)]
+pub struct Row<'a> {
+    pub stream: usize,
+    pub sampling: &'a Sampling,
+    /// The only tokens allowed next, a bit each.
+    pub allowed: Option<&'a [u32]>,
+    /// Tokens still wanted, at least 1.
+    pub most: usize,
+}
+
+/// A prompt that has been read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Begun {
+    /// How many of its tokens the stream still knew.
+    pub reused: usize,
+    /// The token after it.
+    pub token: u32,
+}
+
+/// How drafting went.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Drafted {
+    /// Passes that checked drafts.
+    pub passes: usize,
+    pub drafts: usize,
+    pub accepted: usize,
+}
+
+/// A loaded model with one or more streams: independent sequences of tokens, each with a context of its own.
+///
+/// The calls are per pass, not per layer, so that a family can run a pass however it is fastest, with drafts for
+/// instance. A token that a call gives is not read yet: the next `decode` of its stream reads it.
+pub trait Model {
+    fn streams(&self) -> usize;
+
+    /// Tokens each stream has room for.
+    fn context(&self) -> usize;
+
+    /// The tokens a stream has read.
+    fn tokens(&self, stream: usize) -> &[u32];
+
+    /// How many tokens of `prompt` a stream would not have to read again.
+    fn reusable(&self, stream: usize, prompt: &[u32]) -> usize;
+
+    /// Make `prompt` the sequence of a stream, reading only what it does not know yet, and choose the token after it.
+    /// With `keep` the stream can come back to this prompt when a later one goes on differently. `reading` is called
+    /// with the tokens read so far; if it returns false, reading stops and there is no result.
+    fn begin(
+        &mut self,
+        row: Row,
+        prompt: &[u32],
+        keep: bool,
+        reading: &mut dyn FnMut(usize) -> bool,
+    ) -> Result<Option<Begun>>;
+
+    /// One pass: read the last chosen token of the streams in `rows`, all different, and choose the next ones. `each`
+    /// gets the index of the row and the token. There can be several for a row, until it returns false for one, and
+    /// none if other rows had to go first. A stream that is left out has to `begin` again before it can go on.
+    fn decode(&mut self, rows: &[Row], each: &mut dyn FnMut(usize, u32) -> bool) -> Result<()>;
+
+    /// How drafting went on a stream since this was last asked.
+    fn drafted(&mut self, stream: usize) -> Drafted;
+}
