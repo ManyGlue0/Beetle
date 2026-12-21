@@ -1,0 +1,199 @@
+# Monopoly: design
+
+One inference engine for many model families. It replaces FlashQwen, InklingEngine, GLM-SSD and DeepSeek-SSD, and
+makes adding a family a matter of writing one crate instead of one engine.
+
+Status: draft, before any code. Sections marked **open** are not decided yet.
+
+## Decisions
+
+| | |
+|---|---|
+| Adding a model | a shared core plus one crate per family, with its own fused kernels where speed needs them |
+| Speed | a family counts as ported when it is within 2-3% of the original engine's speed and memory use |
+| Correctness | same greedy tokens as the original on a fixed prompt set (near-ties excepted); logits within the original's own margin against llama.cpp |
+| Language | Rust host, CUDA kernels |
+| Placement | GPU, CPU and SSD for every MoE family, chosen by one automatic planner |
+| Platforms | Windows and Linux, NVIDIA |
+| Port order | Qwen4, GLM-5.3-Flash, Inkling 2, DeepSeek V4 Flash |
+| Features | OpenAI-compatible server, reasoning, tool calls, prompt cache, speculative decoding, images, parallel requests, LoRA, training |
+| Later models | new versions of these families, other large MoE models, small dense models |
+| Old engines | archived with a link here, each once its family has matched it |
+| Release | no target; the repo is worked on in milestones |
+
+## What the four engines have in common
+
+| | FlashQwen | InklingEngine | GLM-SSD | DeepSeek-SSD |
+|---|---|---|---|---|
+| Host | Rust | Rust | Rust | C++17 |
+| Kernel launch | driver API, embedded fatbin, CUDA graphs | same | CUDA runtime, statically linked | CUDA runtime |
+| Experts live in | VRAM, some layers in RAM | VRAM, some layers in RAM | SSD, cached in RAM and VRAM | SSD, cached in VRAM (RAM optional) |
+| Experts run on | GPU, or CPU per layer | GPU, or CPU per layer | GPU | GPU |
+| Routing decided by | GPU | GPU | CPU, one sync per layer | CPU |
+| Token mixers | Gated DeltaNet, sparse attention | relative-bias attention with short convs | KDA, sparse MLA | compressed KV plus a sliding window |
+| Residual | 4 hyper-connection streams | depth attention, looped layers | hyper-connections | hyper-connections |
+| Drafting | MTP | DFlash2, DSpark | MTP | none |
+| Parallel requests | 8 | 8 | 1 | 1 |
+
+FlashQwen started from InklingEngine, and it shows: the codebook tables are identical, and the tokenizer, GGUF reader,
+codecs and build script are 85-96% the same. Everything below the model is therefore shareable. The forward passes
+have almost nothing in common, and that is where the speed comes from.
+
+So the line is drawn there: **the core owns everything around the forward pass, a family owns the forward pass.**
+There is no graph of generic layers, because the fast paths fuse across layer boundaries (FlashQwen folds the MoE sum
+and the pending residual into the next layer's norm).
+
+## Crates
+
+```
+crates/
+  monopoly-core      GGUF, tokenizer, quant codecs and tables, chat types, sampling rules. No GPU.
+  monopoly-cuda      driver API wrapper: buffers, streams, events, graphs, memory budgets, profiling.
+                     The shared kernels: codecs, matvec, matmul, norms, sampling, KV formats.
+  monopoly-runtime   planner, expert store (VRAM / RAM / SSD), CPU experts, generation loop, prompt cache,
+                     parallel streams, speculative decoding, the Family and Model traits.
+  monopoly-server    the OpenAI-compatible API, structured output, access rules.
+  monopoly-hub       model catalogue, downloads, local model lookup.
+  monopoly-cli       the `monopoly` program.
+families/
+  qwen4  glm5  inkling2  deepseek4      one crate each: config, weights, forward pass, kernels, chat format.
+```
+
+A family depends on `core`, `cuda` and `runtime`, never on another family. Code two families need moves down into the
+core when the second one needs it, not before.
+
+**Kernels.** One launch path for all: the driver API with an embedded fatbin, since CUDA graphs and per-format kernel
+lookup already work that way in the two fastest engines. GLM's and DeepSeek's kernels keep their bodies and lose their
+runtime-API launchers. Each family compiles to its own fatbin, with the shared `.cuh` files on the include path, so
+names cannot clash and editing one family does not rebuild the rest. Only the running family's fatbin is loaded.
+
+**Options.** The current engines are configured partly through environment variables (39 names in FlashQwen, 61 in
+InklingEngine) and process-wide flags. Monopoly passes one typed `Options` value down instead. Environment variables
+stay for developer diagnostics only.
+
+## The family interface
+
+A first sketch. It will change while porting Qwen4 and is fixed only after GLM fits it too.
+
+```rust
+/// What the registry knows about a family before anything is loaded.
+pub trait Family: Sync {
+    /// GGUF `general.architecture` values it runs, e.g. ["qwen4exp"].
+    fn architectures(&self) -> &[&str];
+    /// Reads the metadata and tensor list and says what must live where. Loads nothing.
+    fn describe(&self, gguf: &Gguf, opts: &Options) -> Result<Footprint>;
+    fn load(&self, gpu: Gpu, gguf: Gguf, plan: Plan, opts: &Options) -> Result<Box<dyn Model>>;
+    /// Prompt rendering, reasoning markers and the tool-call format.
+    fn chat(&self, gguf: &Gguf) -> Result<Box<dyn ChatFormat>>;
+}
+
+/// A loaded model. The runtime's generation loop is written against this only.
+pub trait Model {
+    /// Processes a chunk of one stream's prompt.
+    fn prefill(&mut self, stream: StreamId, input: &Input) -> Result<()>;
+    /// One decode pass over several rows: parallel streams, drafts to verify, or both.
+    fn decode(&mut self, rows: &[Row], sampling: &[Sampling]) -> Result<Vec<Token>>;
+    /// Keeps the first `n` rows of the last pass and undoes the rest (rejected drafts).
+    fn accept(&mut self, stream: StreamId, n: usize) -> Result<()>;
+    /// Recurrent state that cannot be rewound. KV entries stay valid by position.
+    fn snapshot(&mut self, stream: StreamId) -> Result<Snapshot>;
+    fn restore(&mut self, stream: StreamId, snap: &Snapshot) -> Result<()>;
+    fn drafter(&mut self) -> Option<&mut dyn Drafter> { None }
+    fn vision(&mut self) -> Option<&mut dyn VisionEncoder> { None }
+}
+```
+
+Calls are per pass, not per layer, so the indirection costs nothing measurable and a family is free to run a whole
+step as one CUDA graph. The prompt cache relies on `snapshot`, because all but the simplest of these models carry
+recurrent state.
+
+A dense model is a family whose `Footprint` has no experts. Its unit of offload is a whole layer.
+
+## Placement
+
+`describe` returns a `Footprint`: resident bytes, bytes per context token, fixed state, scratch as a function of chunk
+size, host tables (Qwen4's n-gram table), and for each MoE layer the number of experts, how many a token uses and
+their size.
+
+Each MoE layer gets one of three modes:
+
+| mode | experts are | a token costs | comes from |
+|---|---|---|---|
+| `Gpu` | all in VRAM | nothing extra; the step stays one CUDA graph | FlashQwen, InklingEngine |
+| `Cpu` | all in RAM, computed by the CPU | one pass over the used experts in RAM | FlashQwen, InklingEngine |
+| `Stream` | on the SSD, cached in RAM and VRAM, computed by the GPU | a router sync, plus reads for the misses | GLM-SSD, DeepSeek-SSD |
+
+The planner measures free VRAM, free RAM and the model drive's read speed, reserves the context, and then:
+
+1. If everything fits in VRAM, every layer is `Gpu`.
+2. If the rest fits in RAM, the fewest layers that make it fit become `Cpu`, spread over the depth as today.
+3. Otherwise the layers stream, and the caches take what is left of both budgets.
+
+`monopoly plan <model>` prints the result without loading anything, and flags override each choice.
+
+**Open: mixing `Cpu` and `Stream`.** When an expert is already in RAM, running it on the CPU may beat copying it to the
+GPU. No engine does this today. Whether it helps must be measured on GLM before the planner is allowed to choose it.
+
+**Expert store.** GLM-SSD's two-tier cache is the base: frequency-based eviction, a learned profile of hot experts,
+prefetch of the next layer's likely experts, demand reads ahead of prefetches, and an optional repacked file with one
+read per expert. It is already independent of the model apart from three tensor names. Reads go through one interface
+with two backends: unbuffered overlapped reads on Windows (exists), `O_DIRECT` with io_uring on Linux (new).
+
+**Budgets.** Every device and pinned allocation is charged to a budget and refused beyond it, as in the newest
+GLM-SSD. Its hard cap on resident RAM is a Windows call, and Linux needs an equivalent (**open**).
+
+## Command line
+
+```
+monopoly pull  qwen4-35b            # picks the largest quant that suits this PC; qwen4-35b:UD-Q4_K_XL to choose
+monopoly chat  qwen4-35b
+monopoly serve qwen4-35b --parallel 4
+monopoly run   qwen4-35b "The three largest moons of Jupiter are" -n 64
+monopoly bench qwen4-35b
+monopoly train inkling-2-mini data.jsonl
+monopoly list | plan <model> | inspect <model> | repack <model>
+```
+
+- `<model>` is a catalogue name, a folder or a `.gguf` file. The family always comes from the file's metadata, so an
+  uncatalogued fine-tune works by path.
+- The same flag means the same thing for every family: `--ctx`, `--kv`, `--vram`, `--ram`, `--draft`, `--parallel`,
+  `--mmproj`, `--lora`, `--host`, `--port`, `--api-key`.
+- A flag a family cannot honour is an error naming the family, never silently ignored.
+- Developer tools (`selftest`, `validate`, kernel benchmarks) sit under `monopoly dev`.
+
+## Checking a port
+
+Before a family is ported, its original engine is run once and recorded: greedy tokens and top logits for a fixed
+prompt set, and prefill and decode speed, VRAM and RAM for a fixed set of cases. Then each port must pass:
+
+1. **Kernels:** every GPU codec and kernel against its CPU reference.
+2. **Tokens:** the same greedy tokens as the recording. A difference is allowed only where the top two logits were
+   within the original's own noise.
+3. **Logits:** no further from llama.cpp than the original engine.
+4. **Self-consistency:** chunked prefill against single steps, parallel streams against single ones, drafting on
+   against off.
+5. **Speed and memory:** within 2-3% of the recording, measured back to back on the same machine.
+
+GLM-SSD's benchmark suite, which locks budgets and requires identical tokens between repeats, is the model for step 5.
+
+## Milestones
+
+1. **Foundation.** Workspace, `core`, `cuda`, the recordings of FlashQwen and GLM-SSD.
+2. **Qwen4 on the GPU.** Prefill, decode, sampling, `run`, `bench`, `chat`. Speed gate at full VRAM.
+3. **Qwen4 complete.** Server, CPU experts, prompt cache, MTP, parallel requests, images. FlashQwen can be archived.
+4. **GLM-5.3-Flash.** Expert store on Windows, then the port with MTP. The family interface settles here. GLM-SSD can
+   be archived.
+5. **One planner.** Linux SSD reads, all three modes for both families, `pull` and the catalogue.
+6. **Inkling 2.** With the DFlash2 and DSpark drafters, LoRA and training. InklingEngine can be archived.
+7. **DeepSeek V4 Flash.** Host side rewritten in Rust. DeepSeek-SSD can be archived.
+8. **A small dense model**, written from the "adding a family" guide alone, to test that the guide and the core hold up.
+
+## Risks
+
+- **The interface is shaped by Qwen4 alone.** GLM comes second because it is the most different; no interface is
+  treated as final before it runs.
+- **Sharing kernels costs speed.** A shared kernel replaces a family's own only when the benchmark shows no loss.
+- **Streaming with parallel requests or images** does not exist in any engine yet. Both work in `Gpu` and `Cpu` modes
+  first.
+- **Turing cards (RTX 20xx).** Qwen4 and Inkling run on them, while GLM's attention kernel needs Ampere's larger shared
+  memory. Minimum GPU is therefore per family until that kernel has a second version.
