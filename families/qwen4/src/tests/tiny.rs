@@ -1,0 +1,241 @@
+//! A tiny model with random weights, as a GGUF file.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use monopoly_core::codecs::{BF16, F32, random_rows};
+use monopoly_core::Gguf;
+
+const Q8_0: u32 = 8;
+
+/// Formats of the parts whose kernels depend on it.
+#[derive(Clone, Copy)]
+pub struct Formats {
+    pub mix: u32,
+    pub mixer: u32,
+    pub gate: u32,
+    pub up: u32,
+    pub down: u32,
+}
+
+/// Formats with the fused kernels everywhere.
+pub const FUSED: Formats = Formats { mix: Q8_0, mixer: 12, gate: 23, up: 23, down: 23 };
+/// Formats without: Q4_0 has no fused mix or DeltaNet projection, and gate and up differ.
+pub const PLAIN: Formats = Formats { mix: 2, mixer: 2, gate: 23, up: 12, down: 14 };
+
+enum Value<'a> {
+    U32(u32),
+    F32(f32),
+    Str(&'a str),
+    U32s(&'a [u32]),
+}
+
+struct Writer {
+    kv: Vec<u8>,
+    n_kv: u64,
+    infos: Vec<u8>,
+    n_tensors: u64,
+    data: Vec<u8>,
+}
+
+fn string(out: &mut Vec<u8>, s: &str) {
+    out.extend((s.len() as u64).to_le_bytes());
+    out.extend(s.as_bytes());
+}
+
+impl Writer {
+    fn kv(&mut self, key: &str, value: Value) {
+        string(&mut self.kv, key);
+        self.n_kv += 1;
+        let mut put = |ty: u32, bytes: &[u8]| {
+            self.kv.extend(ty.to_le_bytes());
+            self.kv.extend(bytes);
+        };
+        match value {
+            Value::U32(v) => put(4, &v.to_le_bytes()),
+            Value::F32(v) => put(6, &v.to_le_bytes()),
+            Value::Str(s) => {
+                let mut bytes = Vec::new();
+                string(&mut bytes, s);
+                put(8, &bytes);
+            }
+            Value::U32s(v) => {
+                let mut bytes = 4u32.to_le_bytes().to_vec();
+                bytes.extend((v.len() as u64).to_le_bytes());
+                v.iter().for_each(|x| bytes.extend(x.to_le_bytes()));
+                put(9, &bytes);
+            }
+        }
+    }
+
+    fn tensor(&mut self, name: &str, fmt: u32, k: usize, n: usize, data: &[u8]) {
+        string(&mut self.infos, name);
+        self.infos.extend(2u32.to_le_bytes());
+        self.infos.extend((k as u64).to_le_bytes());
+        self.infos.extend((n as u64).to_le_bytes());
+        self.infos.extend(fmt.to_le_bytes());
+        self.infos.extend((self.data.len() as u64).to_le_bytes());
+        self.data.extend(data);
+        self.data.resize(self.data.len().next_multiple_of(32), 0);
+        self.n_tensors += 1;
+    }
+
+    fn random(&mut self, name: &str, fmt: u32, k: usize, n: usize) {
+        self.tensor(name, fmt, k, n, &random_rows(fmt, k, n, self.n_tensors + 1));
+    }
+
+    /// `n` values around `mean`.
+    fn vector(&mut self, name: &str, n: usize, mean: f32) {
+        self.spread(name, n, mean, 0.3);
+    }
+
+    fn spread(&mut self, name: &str, n: usize, mean: f32, spread: f32) {
+        let data: Vec<u8> =
+            super::noise(n, self.n_tensors + 1).iter().flat_map(|v| (mean + spread * v).to_le_bytes()).collect();
+        self.tensor(name, F32, n, 1, &data);
+    }
+
+    fn mix(&mut self, prefix: &str, fmt: u32, inject: bool) {
+        // small, or the gates of random weights are all 0 or 1 and a rounding difference can flip them
+        self.spread(&format!("{prefix}_norm.weight"), HC * D, 0.002, 0.0006);
+        let (name, rows) = if inject { ("down_inject", RANK + HC) } else { ("down", RANK) };
+        self.random(&format!("{prefix}_{name}.weight"), fmt, HC * D, rows);
+        self.random(&format!("{prefix}_up.weight"), fmt, RANK, HC * D);
+    }
+}
+
+pub const D: usize = 256;
+pub const HC: usize = 4;
+pub const RANK: usize = 256;
+pub const VOCAB: usize = 512;
+const FF: usize = 256;
+const EXPERTS: usize = 8;
+
+/// Layer 0 and 3: DeltaNet; 1: DeltaNet with the engram; 2: attention, which chooses its cells after 16 positions.
+fn write(f: Formats) -> Vec<u8> {
+    let mut w = Writer { kv: vec![], n_kv: 0, infos: vec![], n_tensors: 0, data: vec![] };
+    w.kv("general.architecture", Value::Str("qwen4exp"));
+    let numbers = [
+        ("block_count", 4),
+        ("context_length", 4096),
+        ("embedding_length", D),
+        ("hyper_connection.count", HC),
+        ("hyper_connection.low_rank", RANK),
+        ("expert_count", EXPERTS),
+        ("expert_used_count", 2),
+        ("expert_feed_forward_length", FF),
+        ("expert_shared_feed_forward_length", FF),
+        ("attention.head_count", 4),
+        ("attention.head_count_kv", 2),
+        ("attention.key_length", 256),
+        ("attention.value_length", 256),
+        ("attention.indexer.head_count", 2),
+        ("attention.indexer.key_length", 64),
+        ("attention.indexer.top_k", 16),
+        ("rope.dimension_count", 64),
+        ("ssm.conv_kernel", 4),
+        ("ssm.group_count", 2),
+        ("ssm.time_step_rank", 4),
+        ("ssm.state_size", 128),
+        ("ssm.inner_size", 4 * 128),
+        ("ple.ngram_size", 3),
+        ("ple.heads_per_ngram", 2),
+        ("ple.conv_kernel", 4),
+        ("ple.eos_token_id", 0),
+        ("embedding_length_per_layer_input", 64),
+    ];
+    for (key, value) in numbers {
+        w.kv(&format!("qwen4exp.{key}"), Value::U32(value as u32));
+    }
+    w.kv("qwen4exp.attention.layer_norm_rms_epsilon", Value::F32(1e-6));
+    w.kv("qwen4exp.rope.freq_base", Value::F32(1e6));
+    let lists: [(&str, &[u32]); 7] = [
+        ("attention.recurrent_layers", &[1, 1, 0, 1]),
+        ("attention.compress_ratios", &[0, 0, 4, 0]),
+        ("rope.dimension_sections", &[11, 11, 10, 0]),
+        ("ple.layers", &[1]),
+        ("ple.layer_multipliers", &[3, 5, 7]),
+        ("ple.head_offsets", &[0, 50, 100, 150]),
+        ("ple.head_vocab_sizes", &[47, 43, 41, 37]),
+    ];
+    for (key, values) in lists {
+        w.kv(&format!("qwen4exp.{key}"), Value::U32s(values));
+    }
+
+    w.random("token_embd.weight", Q8_0, D, VOCAB);
+    w.random("output.weight", 14, D, VOCAB);
+    w.mix("output_hc", f.mix, false);
+    w.random("per_layer_token_embd.weight", Q8_0, 64, 200);
+    for l in 0..4 {
+        let name = |s: &str| format!("blk.{l}.{s}");
+        w.mix(&name("hc_attn"), f.mix, true);
+        w.mix(&name("hc_ffn"), f.mix, true);
+        if l == 2 {
+            w.random(&name("attn_q.weight"), f.mixer, D, 2 * 4 * 256);
+            w.random(&name("attn_k.weight"), f.mixer, D, 2 * 256);
+            w.random(&name("attn_v.weight"), 14, D, 2 * 256);
+            w.random(&name("attn_output.weight"), f.mixer, 4 * 256, D);
+            w.random(&name("indexer.k_proj.weight"), BF16, D, 64);
+            w.random(&name("indexer.q_proj.weight"), BF16, D, 2 * 64);
+            for (norm, n) in [("attn_q", 256), ("attn_k", 256), ("indexer.k", 64), ("indexer.q", 64)] {
+                w.vector(&name(&format!("{norm}_norm.weight")), n, 1.0);
+            }
+        } else {
+            w.random(&name("attn_qkv_gate.weight"), f.mixer, D, 12 * 128);
+            w.random(&name("ssm_beta_alpha.weight"), Q8_0, D, 2 * 4);
+            w.random(&name("ssm_out.weight"), f.mixer, 4 * 128, D);
+            w.vector(&name("ssm_conv1d.weight"), 8 * 128 * 4, 0.25);
+            w.vector(&name("ssm_dt.bias"), 4, 0.0);
+            w.vector(&name("ssm_a"), 4, -1.0);
+            w.vector(&name("ssm_norm.weight"), 128, 1.0);
+        }
+        if l == 1 {
+            w.random(&name("ple_key.weight"), BF16, D, HC * D);
+            w.random(&name("ple_value.weight"), 14, D, D);
+            for norm in ["key", "query", "conv"] {
+                w.vector(&name(&format!("ple_norm_{norm}.weight")), HC * D, 1.0);
+            }
+            w.vector(&name("ple_conv1d.weight"), HC * D * 4, 0.25);
+        }
+        w.random(&name("ffn_gate_inp.weight"), F32, D, EXPERTS);
+        w.random(&name("ffn_gate_inp_shexp.weight"), F32, D, 1);
+        w.random(&name("ffn_gate_exps.weight"), f.gate, D, FF * EXPERTS);
+        w.random(&name("ffn_up_exps.weight"), f.up, D, FF * EXPERTS);
+        w.random(&name("ffn_down_exps.weight"), f.down, FF, D * EXPERTS);
+        w.random(&name("ffn_gate_shexp.weight"), 14, D, FF);
+        w.random(&name("ffn_up_shexp.weight"), 14, D, FF);
+        w.random(&name("ffn_down_shexp.weight"), Q8_0, FF, D);
+    }
+
+    let mut file = b"GGUF\x03\0\0\0".to_vec();
+    file.extend(w.n_tensors.to_le_bytes());
+    file.extend(w.n_kv.to_le_bytes());
+    file.extend(w.kv);
+    file.extend(w.infos);
+    file.resize(file.len().next_multiple_of(32), 0);
+    file.extend(w.data);
+    file
+}
+
+/// The file of a tiny model, deleted when dropped (after the engine that maps it).
+pub struct TinyFile(PathBuf);
+
+impl TinyFile {
+    pub fn new(formats: Formats) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("monopoly-tiny-qwen4-{}-{n}.gguf", std::process::id()));
+        std::fs::write(&path, write(formats)).unwrap();
+        Self(path)
+    }
+
+    pub fn open(&self) -> Gguf {
+        Gguf::open(&self.0).unwrap()
+    }
+}
+
+impl Drop for TinyFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}

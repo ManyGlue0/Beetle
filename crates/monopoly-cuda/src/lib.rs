@@ -212,8 +212,14 @@ impl Gpu {
     pub fn alloc(&self, bytes: usize) -> Result<DevBuf> {
         self.not_recording()?;
         let buf = DevBuf::new(&self.stream, &self.vram, bytes)?;
-        unsafe { result::memset_d8_async(buf.ptr, 0, bytes, self.stream.cu_stream()) }?;
+        self.clear(&buf)?;
         Ok(buf)
+    }
+
+    /// Set a buffer to zero, in order with the launches.
+    pub fn clear(&self, buf: &DevBuf) -> Result<()> {
+        self.not_recording()?;
+        Ok(unsafe { result::memset_d8_async(buf.ptr, 0, buf.bytes, self.stream.cu_stream()) }?)
     }
 
     pub fn alloc_pinned(&self, bytes: usize) -> Result<HostBuf> {

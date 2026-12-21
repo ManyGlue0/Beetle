@@ -1,0 +1,116 @@
+// The causal convs and Gated DeltaNet over the tokens of a chunk.
+#include "activations.cuh"
+
+// qw_conv: the causal conv over T tokens: in[t][c] (rows ld_in apart), out[t][c] (rows ld_out apart); the state (the
+// last (K-1) dil inputs, oldest first, [hist][C]) supplies the inputs before token 0. Grid (C / 256, T): a thread
+// per (channel, token); qw_conv_state then moves the state on.
+MP_KERNEL void qw_conv(const float* __restrict__ in, int ld_in, const float* __restrict__ state, const float* __restrict__ w, float* __restrict__ out,
+                         int ld_out, int C, int K, int dil) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (c >= C) return;
+    const int hist = (K - 1) * dil;
+    float acc = w[c * K + K - 1] * in[(size_t)t * ld_in + c];
+    for (int k = 0; k < K - 1; ++k) {
+        const int src = t - (K - 1 - k) * dil;
+        acc += w[c * K + k] * (src >= 0 ? in[(size_t)src * ld_in + c] : state[(size_t)(hist + src) * C + c]);
+    }
+    out[(size_t)t * ld_out + c] = siluf(acc);
+}
+
+// The conv state after T tokens: the last hist inputs (thread per channel).
+MP_KERNEL void qw_conv_state(const float* __restrict__ in, int ld_in, float* __restrict__ state, int C, int K, int dil, int T) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const int hist = (K - 1) * dil;
+    // input T - hist + j: from the batch, or from the old state (index T + j > j, not yet overwritten)
+    for (int j = 0; j < hist; ++j) {
+        const int src = T - hist + j;
+        state[(size_t)j * C + c] = src >= 0 ? in[(size_t)src * ld_in + c] : state[(size_t)(T + j) * C + c];
+    }
+}
+
+// l2 norm of every q and k head of the conv output conv [T][ld] = [q (nk heads) | k (nk) | v]: x / sqrt(sum x^2 +
+// eps), q also times 1/sqrt(128) (as qw_deltanet). Grid (2 nk, T), 128 threads; in place.
+MP_KERNEL void __launch_bounds__(128) qw_l2norm_qk(float* __restrict__ conv, int ld, int nk, float eps) {
+    float* p = conv + (size_t)blockIdx.y * ld + blockIdx.x * 128;
+    const float v = p[threadIdx.x];
+    const float ss = block_sum(v * v);
+    p[threadIdx.x] = v / sqrtf(ss + eps) * ((int)blockIdx.x < nk ? rsqrtf(128.0f) : 1.0f);
+}
+
+// The recurrence of qw_deltanet over T tokens (q, k already normalized by qw_l2norm_qk): grid (nv, 4), 128
+// threads, the block's 128 x 32 slice of the state in registers throughout. conv [T][ldc], ba [T][ldba] =
+// [beta (nv) | alpha (nv)], o [T][nv 128]. Two barriers per token: q / k of the next token are staged in the other
+// half of the double buffers before the first.
+__device__ __forceinline__ void deltanet_run(const float* __restrict__ conv, int ldc, const float* __restrict__ ba, int ldba,
+                                             const float* __restrict__ dt_bias, const float* __restrict__ ssm_a, float* __restrict__ S,
+                                             float* __restrict__ o, int nk, int nv, int T, float* __restrict__ slots, int ns) {
+    constexpr int DH = 128;
+    const int h = blockIdx.x, kh = h % nk, t = threadIdx.x, lane = t & 31, w = t >> 5, j = 32 * blockIdx.y + lane;
+    __shared__ float qs[2][DH], ks[2][DH], red[2][4][32], red2[2][4][32];
+    float* Sh = S + (size_t)h * DH * DH + (size_t)(32 * w) * DH + j;
+    float s[32];
+#pragma unroll
+    for (int i = 0; i < 32; ++i) s[i] = Sh[i * DH];
+    const float A = ssm_a[h], db = dt_bias[h];
+    qs[0][t] = conv[kh * DH + t];
+    ks[0][t] = conv[(nk + kh) * DH + t];
+    __syncthreads();
+    for (int tk = 0; tk < T; ++tk) {
+        const int b = tk & 1;
+        const float* ct = conv + (size_t)tk * ldc;
+        const float v = ct[2 * nk * DH + h * DH + j];
+        const float beta = sigm(ba[(size_t)tk * ldba + h]);
+        const float a = ba[(size_t)tk * ldba + nv + h] + db;
+        const float sp = a > 20.0f ? a : log1pf(expf(a));
+        const float decay = expf(sp * A);
+        float kv = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) kv += s[i] * ks[b][32 * w + i];
+        red[b][w][lane] = kv;
+        if (tk + 1 < T) {
+            qs[b ^ 1][t] = ct[ldc + kh * DH + t];
+            ks[b ^ 1][t] = ct[ldc + (nk + kh) * DH + t];
+        }
+        __syncthreads();
+        kv = red[b][0][lane] + red[b][1][lane] + red[b][2][lane] + red[b][3][lane];
+        const float delta = (v - decay * kv) * beta;
+        float acc = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            s[i] = s[i] * decay + ks[b][32 * w + i] * delta;
+            acc += s[i] * qs[b][32 * w + i];
+        }
+        red2[b][w][lane] = acc;
+        __syncthreads();
+        if (w == 0) o[(size_t)tk * nv * DH + h * DH + j] = red2[b][0][lane] + red2[b][1][lane] + red2[b][2][lane] + red2[b][3][lane];
+        if (tk < ns) {
+            // the state after this token, for a speculative rollback (slots [ns][nv][128][128])
+            float* St = slots + (size_t)tk * nv * DH * DH + (Sh - S);
+#pragma unroll
+            for (int i = 0; i < 32; ++i) St[i * DH] = s[i];
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 32; ++i) Sh[i * DH] = s[i];
+}
+
+MP_KERNEL void __launch_bounds__(128) qw_deltanet_seq(const float* __restrict__ conv, int ldc, const float* __restrict__ ba, int ldba,
+                                                      const float* __restrict__ dt_bias, const float* __restrict__ ssm_a, float* __restrict__ S,
+                                                      float* __restrict__ o, int nk, int nv, int T, float* __restrict__ slots, int ns) {
+    deltanet_run(conv, ldc, ba, ldba, dt_bias, ssm_a, S, o, nk, nv, T, slots, ns);
+}
+
+// qw_delta_out over T tokens: grid (nv, T), 128 threads. o [T][nv 128], z rows ldz apart; q8_1 out [T][nv 128].
+MP_KERNEL void __launch_bounds__(128) qw_delta_out(const float* __restrict__ o, const float* __restrict__ z, int ldz, const float* __restrict__ norm_w,
+                                                     int8_t* __restrict__ xq, float* __restrict__ xd, float eps) {
+    constexpr int DH = 128;
+    const size_t i = ((size_t)blockIdx.y * gridDim.x + blockIdx.x) * DH + threadIdx.x;
+    const float v = o[i];
+    const float so = block_sum(v * v);
+    const float r = v / sqrtf(so / DH + eps) * norm_w[threadIdx.x] * sigm(z[(size_t)blockIdx.y * ldz + blockIdx.x * DH + threadIdx.x]);
+    const float amax = warp_max(fabsf(r));
+    const float d = amax / 127.0f;
+    xq[i] = amax == 0.0f ? 0 : (int8_t)roundf(r / d);
+    if ((threadIdx.x & 31) == 0) xd[i >> 5] = d;
+}

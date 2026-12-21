@@ -1,0 +1,263 @@
+//! The model's tensors on the GPU.
+
+use anyhow::{Result, ensure};
+use monopoly_core::{Gguf, TensorInfo, codecs};
+use monopoly_cuda::ops::Matrix;
+use monopoly_cuda::{DevBuf, Gpu};
+
+use crate::config::Config;
+
+/// A hyper-connection mix: the streams are normed, projected down to a low rank and back up to a gate per value.
+pub struct Mix {
+    pub norm: DevBuf,
+    /// With `inject`, the rows after the low-rank ones give each stream's weight for the block's output.
+    pub down: Matrix,
+    pub up: Matrix,
+    pub inject: bool,
+}
+
+pub struct Moe {
+    /// F32: a row per expert, then the shared expert's gate.
+    pub router: Matrix,
+    /// The gate and up projections, of the routed experts and of the shared one. When their formats allow it there is
+    /// one pair, with each expert's gate rows followed by its up rows, so that one launch computes both.
+    pub gate_up: Vec<(Matrix, Matrix)>,
+    pub down: Matrix,
+    pub shared_down: Matrix,
+}
+
+pub struct DeltaNet {
+    /// Queries, keys, values and the output gate.
+    pub qkvz: Matrix,
+    pub beta_alpha: Matrix,
+    pub conv: DevBuf,
+    pub dt_bias: DevBuf,
+    pub a: DevBuf,
+    pub norm: DevBuf,
+    pub out: Matrix,
+}
+
+pub struct Attention {
+    /// Queries and the output gate.
+    pub q: Matrix,
+    pub k: Matrix,
+    pub v: Matrix,
+    pub q_norm: DevBuf,
+    pub k_norm: DevBuf,
+    pub out: Matrix,
+    /// The indexer, which chooses the cells to attend to.
+    pub idx_k: Matrix,
+    pub idx_q: Matrix,
+    pub idx_k_norm: DevBuf,
+    pub idx_q_norm: DevBuf,
+}
+
+pub enum Mixer {
+    DeltaNet(DeltaNet),
+    Attention(Attention),
+}
+
+pub struct EngramWeights {
+    pub key: Matrix,
+    pub value: Matrix,
+    pub norm_key: DevBuf,
+    pub norm_query: DevBuf,
+    pub norm_conv: DevBuf,
+    pub conv: DevBuf,
+}
+
+pub struct Layer {
+    pub engram: Option<EngramWeights>,
+    pub mix_mixer: Mix,
+    pub mixer: Mixer,
+    pub mix_moe: Mix,
+    pub moe: Moe,
+}
+
+pub struct Weights {
+    /// In pinned RAM: a step reads one row.
+    pub embeddings: Matrix,
+    pub layers: Vec<Layer>,
+    pub mix_out: Mix,
+    pub output: Matrix,
+}
+
+/// Tensors that stay in RAM.
+pub const EMBEDDINGS: &str = "token_embd.weight";
+pub const ENGRAM_TABLE: &str = "per_layer_token_embd.weight";
+
+/// Bytes of the tensors that go to VRAM.
+pub fn vram_bytes(model: &Gguf, cfg: &Config) -> usize {
+    let first_mtp = format!("blk.{}.", cfg.n_layer);
+    let on_gpu = |t: &&TensorInfo| t.name != EMBEDDINGS && t.name != ENGRAM_TABLE && !t.name.starts_with(&first_mtp);
+    model.tensors.iter().filter(on_gpu).map(|t| t.n_bytes as usize).sum()
+}
+
+impl Weights {
+    /// `progress` is called with the number of layers done.
+    pub fn load(gpu: &Gpu, model: &Gguf, cfg: &Config, progress: &mut dyn FnMut(usize)) -> Result<Self> {
+        let loader = Loader { gpu, model, cfg };
+        let embeddings = loader.pinned(EMBEDDINGS)?;
+        let mix_out = loader.mix("output_hc", false)?;
+        let output = loader.matrix("output.weight")?;
+        ensure!(!codecs::is_float(output.fmt), "output.weight is not quantized");
+        let mut layers = Vec::with_capacity(cfg.n_layer);
+        for l in 0..cfg.n_layer {
+            layers.push(loader.layer(l)?);
+            progress(l + 1);
+        }
+        Ok(Self { embeddings, layers, mix_out, output })
+    }
+}
+
+struct Loader<'a> {
+    gpu: &'a Gpu,
+    model: &'a Gguf,
+    cfg: &'a Config,
+}
+
+impl Loader<'_> {
+    fn matrix(&self, name: &str) -> Result<Matrix> {
+        let t = self.model.require(name)?;
+        let matrix = Matrix::load(self.gpu, self.model, t)?;
+        self.model.release(t);
+        Ok(matrix)
+    }
+
+    fn pinned(&self, name: &str) -> Result<Matrix> {
+        let t = self.model.require(name)?;
+        let matrix = Matrix::pin(self.gpu, t.ty.id(), t.row_len(), self.model.data(t))?;
+        self.model.release(t);
+        Ok(matrix)
+    }
+
+    /// `n` values as f32: norm weights, biases and conv kernels.
+    fn vector(&self, name: &str, n: usize) -> Result<DevBuf> {
+        let t = self.model.require(name)?;
+        ensure!(codecs::is_float(t.ty.id()), "{name}: {} where a float format is expected", t.ty);
+        ensure!(t.n_elements() as usize == n, "{name}: {} values where {n} are expected", t.n_elements());
+        self.gpu.upload(&codecs::dequant_row(t.ty.id(), self.model.data(t), n))
+    }
+
+    /// Tensors with rows of the same length and format as one matrix: for each of `experts` experts, its rows of every
+    /// tensor in turn.
+    fn stacked(&self, tensors: &[&TensorInfo], experts: usize) -> Result<Matrix> {
+        let rows = |t: &TensorInfo, e: usize| {
+            let size = t.n_bytes as usize / experts;
+            e * size..(e + 1) * size
+        };
+        let pieces: Vec<&[u8]> =
+            (0..experts).flat_map(|e| tensors.iter().map(move |t| &self.model.data(t)[rows(t, e)])).collect();
+        let matrix = Matrix::stack(self.gpu, tensors[0].ty.id(), tensors[0].row_len(), &pieces)?;
+        tensors.iter().for_each(|t| self.model.release(t));
+        Ok(matrix)
+    }
+
+    fn mix(&self, prefix: &str, inject: bool) -> Result<Mix> {
+        let c = self.cfg;
+        let down = if inject { "down_inject" } else { "down" };
+        let mix = Mix {
+            norm: self.vector(&format!("{prefix}_norm.weight"), c.hc_dim())?,
+            down: self.matrix(&format!("{prefix}_{down}.weight"))?,
+            up: self.matrix(&format!("{prefix}_up.weight"))?,
+            inject,
+        };
+        let rows = c.hc_rank + if inject { c.hc } else { 0 };
+        check(&mix.down, rows, c.hc_dim(), || format!("{prefix}_{down}"))?;
+        check(&mix.up, c.hc_dim(), c.hc_rank, || format!("{prefix}_up"))?;
+        Ok(mix)
+    }
+
+    fn layer(&self, l: usize) -> Result<Layer> {
+        let c = self.cfg;
+        let name = |s: &str| format!("blk.{l}.{s}");
+        let matrix = |s: &str| self.matrix(&name(s));
+        let vector = |s: &str, n: usize| self.vector(&name(s), n);
+        let engram = match &c.engram {
+            Some(e) if e.layer == l => Some(EngramWeights {
+                key: matrix("ple_key.weight")?,
+                value: matrix("ple_value.weight")?,
+                norm_key: vector("ple_norm_key.weight", c.hc_dim())?,
+                norm_query: vector("ple_norm_query.weight", c.hc_dim())?,
+                norm_conv: vector("ple_norm_conv.weight", c.hc_dim())?,
+                conv: vector("ple_conv1d.weight", c.hc_dim() * e.conv_kernel)?,
+            }),
+            _ => None,
+        };
+        let mixer = if c.is_recurrent[l] {
+            let m = DeltaNet {
+                qkvz: matrix("attn_qkv_gate.weight")?,
+                beta_alpha: matrix("ssm_beta_alpha.weight")?,
+                conv: vector("ssm_conv1d.weight", c.ssm_conv_dim() * c.ssm_conv)?,
+                dt_bias: vector("ssm_dt.bias", c.ssm_v_heads)?,
+                a: vector("ssm_a", c.ssm_v_heads)?,
+                norm: vector("ssm_norm.weight", c.ssm_head_dim)?,
+                out: matrix("ssm_out.weight")?,
+            };
+            check(&m.qkvz, c.ssm_conv_dim() + c.ssm_value_dim(), c.n_embd, || name("attn_qkv_gate"))?;
+            check(&m.beta_alpha, 2 * c.ssm_v_heads, c.n_embd, || name("ssm_beta_alpha"))?;
+            check(&m.out, c.n_embd, c.ssm_value_dim(), || name("ssm_out"))?;
+            ensure!(!codecs::is_float(m.out.fmt), "{} is not quantized", name("ssm_out"));
+            Mixer::DeltaNet(m)
+        } else {
+            let m = Attention {
+                q: matrix("attn_q.weight")?,
+                k: matrix("attn_k.weight")?,
+                v: matrix("attn_v.weight")?,
+                q_norm: vector("attn_q_norm.weight", c.head_dim)?,
+                k_norm: vector("attn_k_norm.weight", c.head_dim)?,
+                out: matrix("attn_output.weight")?,
+                idx_k: matrix("indexer.k_proj.weight")?,
+                idx_q: matrix("indexer.q_proj.weight")?,
+                idx_k_norm: vector("indexer.k_norm.weight", c.idx_head_dim)?,
+                idx_q_norm: vector("indexer.q_norm.weight", c.idx_head_dim)?,
+            };
+            check(&m.q, 2 * c.n_head * c.head_dim, c.n_embd, || name("attn_q"))?;
+            check(&m.k, c.n_head_kv * c.head_dim, c.n_embd, || name("attn_k"))?;
+            check(&m.v, c.n_head_kv * c.head_dim, c.n_embd, || name("attn_v"))?;
+            check(&m.out, c.n_embd, c.n_head * c.head_dim, || name("attn_output"))?;
+            check(&m.idx_k, c.idx_head_dim, c.n_embd, || name("indexer.k_proj"))?;
+            check(&m.idx_q, c.idx_n_head * c.idx_head_dim, c.n_embd, || name("indexer.q_proj"))?;
+            Mixer::Attention(m)
+        };
+        let (mix_mixer, mix_moe) = (self.mix(&name("hc_attn"), true)?, self.mix(&name("hc_ffn"), true)?);
+        Ok(Layer { engram, mix_mixer, mixer, mix_moe, moe: self.moe(l)? })
+    }
+
+    fn moe(&self, l: usize) -> Result<Moe> {
+        let c = self.cfg;
+        let (d, ff, experts) = (c.n_embd, c.n_ff_exp, c.n_expert);
+        let tensor = |s: &str| self.model.require(&format!("blk.{l}.{s}.weight"));
+        let (router, shared_gate) = (tensor("ffn_gate_inp")?, tensor("ffn_gate_inp_shexp")?);
+        let f32s = [router, shared_gate].iter().all(|t| t.ty.id() == codecs::F32);
+        ensure!(f32s, "the router of layer {l} is not F32");
+        let router = self.stacked(&[router, shared_gate], 1)?;
+        check(&router, experts + 1, d, || format!("the router of layer {l}"))?;
+
+        let (gate, up) = (tensor("ffn_gate_exps")?, tensor("ffn_up_exps")?);
+        let (shared_gate, shared_up) = (tensor("ffn_gate_shexp")?, tensor("ffn_up_shexp")?);
+        let gate_up = if gate.ty == up.ty && shared_gate.ty == shared_up.ty {
+            vec![(self.stacked(&[gate, up], experts)?, self.stacked(&[shared_gate, shared_up], 1)?)]
+        } else {
+            let one = |t: &TensorInfo, experts| self.stacked(&[t], experts);
+            vec![(one(gate, experts)?, one(shared_gate, 1)?), (one(up, experts)?, one(shared_up, 1)?)]
+        };
+        let n = 2 * ff / gate_up.len();
+        for (routed, shared) in &gate_up {
+            check(routed, n * experts, d, || format!("the experts of layer {l}"))?;
+            check(shared, n, d, || format!("the shared expert of layer {l}"))?;
+        }
+        let down = self.stacked(&[tensor("ffn_down_exps")?], experts)?;
+        let shared_down = self.stacked(&[tensor("ffn_down_shexp")?], 1)?;
+        check(&down, d * experts, ff, || format!("the experts of layer {l}"))?;
+        check(&shared_down, d, ff, || format!("the shared expert of layer {l}"))?;
+        let all = gate_up.iter().flat_map(|(a, b)| [a, b]).chain([&down, &shared_down]);
+        ensure!(all.into_iter().all(|m| !codecs::is_float(m.fmt)), "an expert of layer {l} is not quantized");
+        Ok(Moe { router, gate_up, down, shared_down })
+    }
+}
+
+fn check(m: &Matrix, n: usize, k: usize, name: impl Fn() -> String) -> Result<()> {
+    ensure!(m.n == n && m.k == k, "{}: {} rows of {} values where {n} of {k} are expected", name(), m.n, m.k);
+    Ok(())
+}

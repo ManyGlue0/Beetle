@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "families/*"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,6 +13,7 @@ publish = false
 monopoly-core = { path = "crates/monopoly-core" }
 monopoly-cuda = { path = "crates/monopoly-cuda" }
 monopoly-nvcc = { path = "crates/monopoly-nvcc" }
+monopoly-qwen4 = { path = "families/qwen4" }
 anyhow = "1.0.104"
 clap = { version = "4", features = ["derive"] }
 cudarc = { version = "0.19.10", default-features = false, features = [

@@ -16,3 +16,4 @@ anyhow.workspace = true
 clap.workspace = true
 monopoly-core.workspace = true
 monopoly-cuda.workspace = true
+monopoly-qwen4.workspace = true

@@ -1,7 +1,7 @@
 //! Products with weight matrices in their GGUF formats, through the shared kernels (`kernels/*.cu`).
 //!
-//! Quantized weights are multiplied with activations quantized to q8_1, float weights with f32 activations. For the same
-//! row and activations every path sums the same terms; only the order of the sum differs.
+//! Quantized weights are multiplied with activations quantized to q8_1, float weights with f32 activations. For the
+//! same row and activations every path sums the same terms; only the order of the sum differs.
 
 use std::ops::Deref;
 
@@ -59,11 +59,22 @@ impl Deref for Matrix {
 
 impl Matrix {
     pub fn upload(gpu: &Gpu, fmt: u32, k: usize, data: &[u8]) -> Result<Self> {
-        let n = whole_rows(fmt, k, data)?;
-        let (fmt, data) = codecs::repack(fmt, k, data);
-        let buf = gpu.alloc(data.len() + PAD)?;
-        gpu.write(buf.ptr, &data[..])?;
-        Ok(Self { weights: Weights { ptr: buf.ptr, fmt, n, k }, _memory: Memory::Vram { _buf: buf } })
+        Self::stack(gpu, fmt, k, &[data])
+    }
+
+    /// One matrix from the rows of several pieces, one after the other.
+    pub fn stack(gpu: &Gpu, fmt: u32, k: usize, pieces: &[&[u8]]) -> Result<Self> {
+        let n = pieces.iter().map(|data| whole_rows(fmt, k, data)).sum::<Result<usize>>()?;
+        let buf = gpu.alloc(pieces.iter().map(|data| data.len()).sum::<usize>() + PAD)?;
+        let mut weights = Weights { ptr: buf.ptr, fmt, n, k };
+        let mut at = 0;
+        for piece in pieces {
+            let (packed, data) = codecs::repack(fmt, k, piece);
+            gpu.write(buf.at(at), &data[..])?;
+            weights.fmt = packed;
+            at += data.len();
+        }
+        Ok(Self { weights, _memory: Memory::Vram { _buf: buf } })
     }
 
     /// Keep the matrix in RAM, where kernels read it over PCIe: for tables of which a step needs a few rows.
@@ -164,18 +175,29 @@ pub fn matvec_with(gpu: &Gpu, w: &Weights, q: Q8, y: u64, add: bool, threads: us
     gpu.launch(&format!("mp_mv_q_{}", w.fmt), (w.n * threads).div_ceil(256), 256, args)
 }
 
-/// y = W x for several matrices with the same x: in one launch when they share a format that has the kernel for it.
+/// y = W x for several matrices with the same x, with one launch for those that share a format where it has the kernel
+/// for it.
 pub fn matvecs(gpu: &Gpu, products: &[(Weights, u64)], x: u64, q: Q8) -> Result<()> {
-    let Some(&(first, _)) = products.first() else { return Ok(()) };
-    let alike = products.iter().all(|(w, _)| w.fmt == first.fmt && w.k == first.k);
+    let mut left = products.to_vec();
+    while let Some(&(first, _)) = left.first() {
+        let (alike, others): (Vec<_>, Vec<_>) =
+            left.into_iter().partition(|(w, _)| w.fmt == first.fmt && w.k == first.k);
+        alike.chunks(4).try_for_each(|products| matvecs_alike(gpu, products, x, q))?;
+        left = others;
+    }
+    Ok(())
+}
+
+fn matvecs_alike(gpu: &Gpu, products: &[(Weights, u64)], x: u64, q: Q8) -> Result<()> {
+    let first = products[0].0;
     let product = |i: usize| products.get(i).map_or((0, 0, 0), |&(w, y)| (w.ptr, y, w.n as i32));
     let (a, b, c, d) = (product(0), product(1), product(2), product(3));
-    if alike && products.len() == 2 && codecs::is_float(first.fmt) {
+    if products.len() == 2 && codecs::is_float(first.fmt) {
         let blocks = products.iter().map(|(w, _)| w.n.div_ceil(8)).sum::<usize>();
         let args = args![first.fmt as i32, x, first.k as i32, a.0, a.1, a.2, b.0, b.1, b.2];
         return gpu.launch("mp_mv_f_multi", blocks, 256, args);
     }
-    if alike && (2..=4).contains(&products.len()) && [12, 13, 14, 23, Q8_0R].contains(&first.fmt) {
+    if products.len() >= 2 && [12, 13, 14, 23, Q8_0R].contains(&first.fmt) {
         let threads = threads_per_row(gpu, products.iter().map(|(w, _)| w.n).sum(), first.k, 1);
         let blocks = products.iter().map(|(w, _)| w.n.div_ceil(256 / threads)).sum::<usize>();
         let args = args![
@@ -188,7 +210,8 @@ pub fn matvecs(gpu: &Gpu, products: &[(Weights, u64)], x: u64, q: Q8) -> Result<
 }
 
 /// One product per routed expert. `w` stacks `n` rows per expert; slot s of `slots` multiplies the rows of expert
-/// `ids[s]` (i32, on the device) with the activations `stride` values after those of slot s - 1 and writes row s of `y`.
+/// `ids[s]` (i32, on the device) with the activations `stride` values after those of slot s - 1 and writes row s of
+/// `y`.
 #[derive(Clone, Copy)]
 pub struct Routed {
     pub n: usize,
@@ -202,7 +225,8 @@ pub struct Routed {
 pub fn experts(gpu: &Gpu, w: &Weights, r: Routed, q: Q8, y: Rows) -> Result<()> {
     let threads = threads_per_row(gpu, r.n, w.k, r.slots);
     let args = args![
-        w.ptr, r.ids, q.values, q.scales, r.stride as i32, y.ptr, y.stride as i32, r.n as i32, w.k as i32, threads as i32,
+        w.ptr, r.ids, q.values, q.scales, r.stride as i32, y.ptr, y.stride as i32, r.n as i32, w.k as i32,
+        threads as i32,
     ];
     gpu.launch(&format!("mp_mv_q_ex_{}", w.fmt), ((r.n * threads).div_ceil(256), r.slots), 256, args)
 }
@@ -242,6 +266,8 @@ pub struct Groups {
     count: u64,
     width: usize,
     most: usize,
+    /// Tokens of the batch.
+    t: usize,
 }
 
 /// Room for the groups of a batch.
@@ -257,13 +283,15 @@ impl GroupBuf {
         Ok(Self { entries: gpu.alloc(entries * 4)?, tiles: gpu.alloc(entries * 16)?, count: gpu.alloc(4)? })
     }
 
-    /// Group `n` entries that use the experts `ids` (i32, on the device), `width` (8, 16, 32 or 64) to a tile.
-    pub fn group(&self, gpu: &Gpu, ids: u64, n: usize, n_experts: usize, width: usize) -> Result<Groups> {
+    /// Group the entries of `t` tokens that use `used` experts each, `ids` (i32, on the device), with `width` (8, 16,
+    /// 32 or 64) entries to a tile.
+    pub fn group(&self, gpu: &Gpu, ids: u64, t: usize, used: usize, n_experts: usize, width: usize) -> Result<Groups> {
+        let n = t * used;
         ensure!(n * 4 <= self.entries.bytes && n_experts <= 1024, "cannot group {n} uses of {n_experts} experts");
         let (entries, tiles, count) = (self.entries.ptr, self.tiles.ptr, self.count.ptr);
         let args = args![ids, n as i32, n_experts as i32, width as i32, entries, tiles, count];
         gpu.launch("mp_moe_group", 1, 1024, args)?;
-        Ok(Groups { entries, tiles, count, width, most: (n.div_ceil(width) + n_experts).min(n) })
+        Ok(Groups { entries, tiles, count, width, most: (n.div_ceil(width) + n_experts).min(n), t })
     }
 }
 
@@ -324,7 +352,7 @@ pub fn matmul_with(
 /// activations, 1 when every entry has its own.
 pub fn matmul_experts(gpu: &Gpu, w: &Weights, n: usize, q: Q8, y: Rows, g: &Groups, share: usize) -> Result<()> {
     ensure!(has_matmul(w), "no batched kernel for experts of {} values in format {}", w.k, w.fmt);
-    if g.width <= SHORT {
+    if g.t <= SHORT && g.width <= SHORT {
         return short(gpu, w, n, q, y, 0, Some((g, share)));
     }
     let args = args![

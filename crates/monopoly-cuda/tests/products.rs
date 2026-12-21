@@ -33,7 +33,8 @@ fn noise(n: usize, mut seed: u64) -> Vec<f32> {
 fn error(got: &[f32], want: &[f32]) -> f32 {
     assert_eq!(got.len(), want.len());
     let size = want.iter().fold(f32::MIN_POSITIVE, |m, v| m.max(v.abs()));
-    got.iter().zip(want).fold(0.0, |m: f32, (a, b)| if (a - b).is_nan() { f32::NAN } else { m.max((a - b).abs()) }) / size
+    let differences = got.iter().zip(want).map(|(a, b)| (a - b).abs());
+    differences.fold(0.0, |m: f32, d| if d.is_nan() || m.is_nan() { f32::NAN } else { m.max(d) }) / size
 }
 
 impl Bench {
@@ -124,7 +125,8 @@ fn several_matrices_match_one_at_a_time() {
     for &fmt in QUANTIZED.iter().chain(&[F32, F16, BF16]) {
         let w = b.matrix(fmt, N);
         for sizes in [vec![N], vec![N, 64], vec![128, 16, 33], vec![200, 1, 64, 7], vec![8; 5]] {
-            let products: Vec<_> = sizes.iter().enumerate().map(|(i, &n)| (w.rows(N - n, n), b.y.at(i * N * 4))).collect();
+            let products: Vec<_> =
+                sizes.iter().enumerate().map(|(i, &n)| (w.rows(N - n, n), b.y.at(i * N * 4))).collect();
             // five do not fit into the rows of y, so the last goes over the first
             let products = &products[..products.len().min(4)];
             ops::matvecs(&b.gpu, products, b.x.ptr, b.q.q8()).unwrap();
@@ -143,7 +145,8 @@ fn routed_experts_match_single_products() {
     let ids = b.gpu.upload(&[2i32, 0, 3]).unwrap();
     for &fmt in QUANTIZED {
         let w = b.matrix(fmt, EXPERTS * N);
-        for (stride, shared) in [(0, None), (K, None)].into_iter().chain(SHARED.map(|s| (K, Some(s)))).chain([(0, Some(8))]) {
+        let with_shared = SHARED.map(|s| (K, Some(s)));
+        for (stride, shared) in [(0, None), (K, None)].into_iter().chain(with_shared).chain([(0, Some(8))]) {
             let routed = Routed { n: N, ids: ids.ptr, slots, stride };
             let row = |slot: usize| slot * stride / K;
             let mut want: Vec<f32> =
@@ -172,12 +175,13 @@ fn grouped_experts_match_single_products() {
         let w = b.matrix(fmt, EXPERTS * N);
         for (t, width) in [(1, 8), (3, 8), (8, 8), (most, 8), (most, 16), (most, 32), (most, 64)] {
             // expert 1 is used by most tokens, 3 by few
-            let ids: Vec<i32> = (0..t * USED).map(|e| if e % USED == 0 { 1 } else { [0, 2, 0, 3][e / USED % 4] }).collect();
+            let expert = |e: usize| if e % USED == 0 { 1 } else { [0, 2, 0, 3][e / USED % 4] };
+            let ids: Vec<i32> = (0..t * USED).map(expert).collect();
             let on_gpu = b.gpu.upload(&ids).unwrap();
-            let g = groups.group(&b.gpu, on_gpu.ptr, ids.len(), EXPERTS, width).unwrap();
+            let g = groups.group(&b.gpu, on_gpu.ptr, t, USED, EXPERTS, width).unwrap();
             for share in [1, USED] {
-                let want: Vec<f32> =
-                    ids.iter().enumerate().flat_map(|(e, &x)| b.product(w.rows(x as usize * N, N), e / share)).collect();
+                let product = |(e, &x): (usize, &i32)| b.product(w.rows(x as usize * N, N), e / share);
+                let want: Vec<f32> = ids.iter().enumerate().flat_map(product).collect();
                 ops::matmul_experts(&b.gpu, &w, N, b.q.q8(), b.y(), &g, share).unwrap();
                 let e = error(&b.result(ids.len()), &want);
                 assert!(e < 1e-5, "format {fmt}, {t} tokens, tiles of {width}, share {share}: {e}");

@@ -3,8 +3,8 @@
 One inference engine for many model families, on a single NVIDIA GPU. Models that don't fit in VRAM run their experts
 on the CPU or stream them from an SSD.
 
-**Status: early development, no model runs yet.** The base is there: GGUF files, the tokenizers of all four families,
-and their weight formats on CPU and GPU. The plan is in [docs/DESIGN.md](docs/DESIGN.md).
+**Status: early development.** Qwen4 runs when it fits in VRAM, with text completion only. For the other families the base
+is there: GGUF files, tokenizers, and weight formats on CPU and GPU. The plan is in [docs/DESIGN.md](docs/DESIGN.md).
 
 Monopoly will bring these engines together:
 
@@ -23,6 +23,11 @@ or GTX 16 card or later with a driver for CUDA 12.4 or later.
 ```
 cargo build --release
 cargo test                      # needs the GPU
+```
+
+```
+monopoly run model.gguf "The three largest moons of Jupiter are"
+monopoly bench model.gguf
 ```
 
 The kernels are compiled for the GPU of the building machine. Set `MONOPOLY_CUDA_ARCHS=75,80,86,89,90,120` for others.

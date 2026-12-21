@@ -248,6 +248,7 @@ dependencies = [
  "clap",
  "monopoly-core",
  "monopoly-cuda",
+ "monopoly-qwen4",
 ]
 
 [[package]]
@@ -276,6 +277,16 @@ name = "monopoly-nvcc"
 version = "0.1.0"
 dependencies = [
  "cc",
+]
+
+[[package]]
+name = "monopoly-qwen4"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "monopoly-core",
+ "monopoly-cuda",
+ "monopoly-nvcc",
 ]
 
 [[package]]

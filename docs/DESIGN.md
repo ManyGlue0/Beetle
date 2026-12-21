@@ -3,7 +3,7 @@
 One inference engine for many model families. It replaces FlashQwen, InklingEngine, GLM-SSD and DeepSeek-SSD, and
 makes adding a family a matter of writing one crate instead of one engine.
 
-Status: milestone 1 in progress. Sections marked **open** are not decided yet.
+Status: milestone 2 in progress. Sections marked **open** are not decided yet.
 
 ## Decisions
 
@@ -191,7 +191,8 @@ GLM-SSD's benchmark suite, which locks budgets and requires identical tokens bet
 ## Milestones
 
 1. **Foundation.** Workspace, `core`, `cuda` (done); the recordings of FlashQwen and GLM-SSD (to do).
-2. **Qwen4 on the GPU.** Prefill, decode, sampling, `run`, `bench`, `chat`. Speed gate at full VRAM.
+2. **Qwen4 on the GPU.** Prefill, decode, sampling, `run`, `bench` (done); `chat` and the speed gate at full VRAM, against
+   the recordings (to do). With chunks of the same size, the logits are identical to FlashQwen 0.2.1's.
 3. **Qwen4 complete.** Server, CPU experts, prompt cache, MTP, parallel requests, images. FlashQwen can be archived.
 4. **GLM-5.3-Flash.** Expert store on Windows, then the port with MTP. The family interface settles here. GLM-SSD can
    be archived.
