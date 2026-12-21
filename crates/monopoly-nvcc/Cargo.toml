@@ -1,6 +1,6 @@
 [package]
 name = "monopoly-nvcc"
-description = "Build-script helper: compiles a crate's CUDA kernels into one embedded fatbin"
+description = "Build-script helper: compiles a crate's CUDA kernels"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

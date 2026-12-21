@@ -6,7 +6,7 @@ use anyhow::Result;
 use monopoly_core::{Gguf, GgmlType, TensorInfo, codecs};
 
 use crate::Gpu;
-use crate::ops::{self, Matrix, Quantized};
+use crate::ops::{self, Matrix, Q8Buf};
 
 /// How far a format's GPU kernels are from the CPU reference.
 #[derive(Debug, Clone, Copy)]
@@ -41,29 +41,32 @@ pub fn compare(gpu: &Gpu, fmt: u32, k: usize, data: &[u8]) -> Result<Difference>
         data.chunks_exact(codecs::row_bytes(fmt, k)).map(|row| codecs::dequant_row(fmt, row, k)).collect();
 
     let rows: Vec<i32> = (0..w.n as i32).rev().collect();
-    let decoded: Vec<f32> = gpu.read(ops::gather_rows(gpu, &w, &rows)?.ptr, w.n * k)?;
+    let (ids, out) = (gpu.upload(&rows)?, gpu.alloc(w.n * k * 4)?);
+    ops::gather_rows(gpu, &w, ids.ptr, w.n, out.ptr)?;
+    let decoded: Vec<f32> = gpu.read(out.ptr, w.n * k)?;
     let expected = weights.iter().rev().flatten();
     let values = decoded.iter().zip(expected).filter(|(a, b)| a != b).count();
 
     let mut x = activations(k);
     let on_gpu = gpu.upload(&x)?;
-    let q = Quantized::new(gpu, k)?;
+    let buf = Q8Buf::new(gpu, k)?;
+    let q = buf.q8();
     q.quantize(gpu, on_gpu.ptr, k)?;
     let mut results = Vec::new();
     let y = gpu.alloc(w.n * 4)?;
     if codecs::is_float(fmt) {
-        ops::matvec(gpu, &w, on_gpu.ptr, &q, y.ptr, false)?;
+        ops::matvec(gpu, &w, on_gpu.ptr, q, y.ptr, false)?;
         results.push((1.0, gpu.read::<f32>(y.ptr, w.n)?));
     } else {
         let (values, scales) = codecs::quant_q8_1(&x);
         x = values.iter().enumerate().map(|(i, &v)| v as f32 * scales[i / 32]).collect();
         for threads in [8, 16, 32, 64, 128] {
-            ops::matvec_with(gpu, &w, &q, y.ptr, false, threads)?;
+            ops::matvec_with(gpu, &w, q, y.ptr, false, threads)?;
             results.push((1.0, gpu.read::<f32>(y.ptr, w.n)?));
         }
     }
     // and once more on top of the last one
-    ops::matvec(gpu, &w, on_gpu.ptr, &q, y.ptr, true)?;
+    ops::matvec(gpu, &w, on_gpu.ptr, q, y.ptr, true)?;
     results.push((2.0, gpu.read::<f32>(y.ptr, w.n)?));
 
     let mut product = 0f64;

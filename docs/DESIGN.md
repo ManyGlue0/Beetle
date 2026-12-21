@@ -65,10 +65,11 @@ core when the second one needs it, not before.
 
 **Kernels.** One launch path for all: the driver API with an embedded fatbin, since CUDA graphs and per-format kernel
 lookup already work that way in the two fastest engines. GLM's and DeepSeek's kernels keep their bodies and lose their
-runtime-API launchers. The kernels every family launches as they are (copies, the generic matvec) form one fatbin in
-`monopoly-cuda`. Each family compiles to its own, with the shared `.cuh` files on the include path, so editing one family
-does not rebuild the rest. A `Gpu` loads the shared fatbin and the running family's, and checks the number and size of
-the arguments of every launch against the kernel.
+runtime-API launchers. The kernels every family launches as they are belong to `monopoly-cuda`: copies, products of
+weights with one row, a few rows or a whole batch, routed experts, and sampling. A family's own kernels are in its crate,
+with the shared `.cuh` files on the include path. Every `.cu` file compiles to its own fatbin, side by side with the
+others and only when it or a file it includes has changed. A `Gpu` loads the shared fatbins and the running family's, and
+checks the number and size of the arguments of every launch against the kernel.
 
 **Weight formats.** `codecs.rs` and `codecs.cuh` decode the same formats, 32 values at a time, and `cargo test` compares
 them on random data; `monopoly dev codecs <model>` does it on a real model. They cover every format of the four engines

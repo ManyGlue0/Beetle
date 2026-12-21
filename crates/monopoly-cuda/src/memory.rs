@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
-use cudarc::driver::{CudaContext, result, sys};
+use cudarc::driver::{CudaStream, result, sys};
 
 use crate::budget::{Budget, Reservation};
 
@@ -24,21 +24,22 @@ pub fn as_bytes<T: Plain>(v: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), size_of_val(v)) }
 }
 
-/// Device memory, addressed by raw pointer. Freed when dropped, after the GPU has finished its work.
+/// Device memory, addressed by raw pointer. Freed when dropped, after the stream has finished its work. (Waiting for the
+/// whole context would spoil a graph that another `Gpu` is recording.)
 pub struct DevBuf {
     pub ptr: u64,
     pub bytes: usize,
-    ctx: Arc<CudaContext>,
+    stream: Arc<CudaStream>,
     _reservation: Reservation,
 }
 
 impl DevBuf {
-    pub(crate) fn new(ctx: &Arc<CudaContext>, budget: &Arc<Budget>, bytes: usize) -> Result<Self> {
+    pub(crate) fn new(stream: &Arc<CudaStream>, budget: &Arc<Budget>, bytes: usize) -> Result<Self> {
         let reservation = budget.reserve(bytes)?;
-        ctx.bind_to_thread()?;
+        stream.context().bind_to_thread()?;
         let ptr = unsafe { result::malloc_sync(bytes.max(1)) }
             .with_context(|| format!("allocating {} MiB of VRAM", bytes >> 20))?;
-        Ok(Self { ptr, bytes, ctx: ctx.clone(), _reservation: reservation })
+        Ok(Self { ptr, bytes, stream: stream.clone(), _reservation: reservation })
     }
 
     /// The address `offset` bytes into the buffer.
@@ -51,7 +52,7 @@ impl DevBuf {
 impl Drop for DevBuf {
     fn drop(&mut self) {
         // nothing useful can be done about an error here
-        let _ = self.ctx.synchronize();
+        let _ = self.stream.synchronize();
         let _ = unsafe { result::free_sync(self.ptr) };
     }
 }
@@ -65,7 +66,7 @@ pub struct HostBuf {
     pub bytes: usize,
     /// Set for memory of our own registered with the driver, unset for memory from cuMemHostAlloc.
     own: Option<Layout>,
-    ctx: Arc<CudaContext>,
+    stream: Arc<CudaStream>,
     _reservation: Reservation,
 }
 
@@ -75,11 +76,11 @@ unsafe impl Sync for HostBuf {}
 
 impl HostBuf {
     /// Zeroed memory.
-    pub(crate) fn new(ctx: &Arc<CudaContext>, budget: &Arc<Budget>, bytes: usize) -> Result<Self> {
+    pub(crate) fn new(stream: &Arc<CudaStream>, budget: &Arc<Budget>, bytes: usize) -> Result<Self> {
         let reservation = budget.reserve(bytes)?;
-        ctx.bind_to_thread()?;
+        stream.context().bind_to_thread()?;
         let (ptr, own) = pin(bytes.max(1))?;
-        let mut buf = Self { ptr, dev: 0, bytes, own, ctx: ctx.clone(), _reservation: reservation };
+        let mut buf = Self { ptr, dev: 0, bytes, own, stream: stream.clone(), _reservation: reservation };
         unsafe { sys::cuMemHostGetDevicePointer_v2(&mut buf.dev, ptr.cast(), 0) }
             .result()
             .context("mapping pinned memory for the GPU")?;
@@ -112,7 +113,7 @@ fn pin(bytes: usize) -> Result<(*mut u8, Option<Layout>)> {
 
 impl Drop for HostBuf {
     fn drop(&mut self) {
-        let _ = self.ctx.synchronize();
+        let _ = self.stream.synchronize();
         let p: *mut c_void = self.ptr.cast();
         match self.own {
             None => {

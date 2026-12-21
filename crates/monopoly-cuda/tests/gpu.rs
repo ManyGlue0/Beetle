@@ -1,7 +1,7 @@
 //! These need an NVIDIA GPU.
 
 use monopoly_core::codecs::{self, BF16, F16, F32, QUANTIZED};
-use monopoly_cuda::{Gpu, Limits, check};
+use monopoly_cuda::{Gpu, Limits, args, check};
 
 fn gpu() -> Gpu {
     Gpu::new(0, &[], Limits::default()).unwrap()
@@ -67,11 +67,11 @@ fn buffers_stay_inside_the_limits() {
 fn launches_with_wrong_arguments_are_refused() {
     let gpu = gpu();
     let buf = gpu.alloc(64).unwrap();
-    let launch = |args: &[&dyn monopoly_cuda::Param]| gpu.launch("mp_copy", (1, 1, 1), 256, args);
-    assert!(launch(&[&buf.ptr, &buf.at(32), &32i64]).is_ok());
-    assert!(launch(&[&buf.ptr, &buf.at(32), &32i32]).is_err());
-    assert!(launch(&[&buf.ptr, &buf.at(32)]).is_err());
-    assert!(gpu.launch("mp_nothing", (1, 1, 1), 256, &[]).is_err());
+    let launch = |args: &[&dyn monopoly_cuda::Param]| gpu.launch("mp_copy", 1, 256, args);
+    assert!(launch(args![buf.ptr, buf.at(32), 32i64]).is_ok());
+    assert!(launch(args![buf.ptr, buf.at(32), 32i32]).is_err());
+    assert!(launch(args![buf.ptr, buf.at(32)]).is_err());
+    assert!(gpu.launch("mp_nothing", 1, 256, &[]).is_err());
 }
 
 #[test]
@@ -80,7 +80,7 @@ fn profiling_counts_launches() {
     let buf = gpu.alloc(1 << 20).unwrap();
     gpu.profile_start();
     for _ in 0..3 {
-        gpu.launch("mp_copy", (64, 1, 1), 256, &[&buf.ptr, &buf.at(1 << 19), &(1i64 << 19)]).unwrap();
+        gpu.launch("mp_copy", 64, 256, args![buf.ptr, buf.at(1 << 19), 1i64 << 19]).unwrap();
     }
     let times = gpu.profile_stop().unwrap();
     assert_eq!((times.len(), times[0].kernel.as_str(), times[0].launches), (1, "mp_copy", 3));

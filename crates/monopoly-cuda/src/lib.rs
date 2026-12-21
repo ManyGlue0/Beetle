@@ -8,21 +8,23 @@ pub mod check;
 mod memory;
 mod nvml;
 pub mod ops;
+pub mod sampler;
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_void};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::sys::CUdevice_attribute as Attr;
-use cudarc::driver::{CudaContext, CudaEvent, CudaStream, result, sys};
+use cudarc::driver::{CudaContext, CudaEvent, CudaGraph, CudaStream, result, sys};
 
 use budget::Budget;
 pub use cudarc;
 pub use memory::{DevBuf, HostBuf, Plain, as_bytes};
 
-/// The kernels every family shares (this crate's `kernels/*.cu`).
-static SHARED_KERNELS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kernels.fatbin"));
+// KERNELS: the kernels every family shares (this crate's `kernels/*.cu`)
+include!(concat!(env!("OUT_DIR"), "/kernels.rs"));
 
 /// Largest `Gpu::read` that goes through the pinned buffer.
 const SMALL_READ: usize = 64 << 10;
@@ -36,6 +38,34 @@ macro_rules! params {
     ($($t:ty)*) => { $(unsafe impl Param for $t {})* };
 }
 params!(u32 i32 u64 i64 f32);
+
+/// The arguments of a launch: `args![buf.ptr, n as i32, eps]`.
+#[macro_export]
+macro_rules! args {
+    ($($arg:expr),* $(,)?) => { &[$(&$arg as &dyn $crate::Param),*] };
+}
+
+/// Blocks of a launch: `n`, `(x, y)` or `(x, y, z)`.
+#[derive(Clone, Copy, Debug)]
+pub struct Grid(u32, u32, u32);
+
+impl From<usize> for Grid {
+    fn from(x: usize) -> Self {
+        (x, 1, 1).into()
+    }
+}
+
+impl From<(usize, usize)> for Grid {
+    fn from((x, y): (usize, usize)) -> Self {
+        (x, y, 1).into()
+    }
+}
+
+impl From<(usize, usize, usize)> for Grid {
+    fn from((x, y, z): (usize, usize, usize)) -> Self {
+        Self(x as u32, y as u32, z as u32)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct DeviceInfo {
@@ -69,6 +99,12 @@ struct Kernel {
     params: Arc<[usize]>,
 }
 
+/// Launches and copies recorded with `Gpu::record`, which replay as one.
+pub struct Graph(CudaGraph);
+
+// SAFETY: a graph may be used from any thread, one at a time, and `Graph` is not Sync
+unsafe impl Send for Graph {}
+
 /// Time spent in one kernel.
 #[derive(Debug, Clone, PartialEq)]
 pub struct KernelTime {
@@ -87,6 +123,8 @@ pub struct Gpu {
     kernels: Mutex<HashMap<String, Kernel>>,
     /// While profiling, the events around each launch.
     profile: Mutex<Option<Vec<(String, CudaEvent, CudaEvent)>>>,
+    /// Launches go into a graph instead of running.
+    recording: AtomicBool,
     modules: Vec<Module>,
     stream: Arc<CudaStream>,
     ctx: Arc<CudaContext>,
@@ -98,7 +136,7 @@ unsafe impl Sync for Gpu {}
 
 impl Drop for Gpu {
     fn drop(&mut self) {
-        let _ = self.ctx.synchronize();
+        let _ = self.stream.synchronize();
         for m in &self.modules {
             let _ = unsafe { result::module::unload(m.0) };
         }
@@ -127,19 +165,21 @@ impl Gpu {
         );
         let vram = Budget::new("VRAM", limits.vram, 64 << 10);
         let pinned = Budget::new("pinned RAM", limits.pinned, 4 << 10);
+        // not the default stream, whose work cannot be recorded into a graph
+        let stream = ctx.new_stream()?;
         let mut gpu = Self {
-            landing: Mutex::new(HostBuf::new(&ctx, &pinned, SMALL_READ)?),
-            // not the default stream, whose work cannot be recorded into a graph
-            stream: ctx.new_stream()?,
+            landing: Mutex::new(HostBuf::new(&stream, &pinned, SMALL_READ)?),
+            stream,
             info,
             vram,
             pinned,
             kernels: Default::default(),
             profile: Default::default(),
+            recording: Default::default(),
             modules: Vec::new(),
             ctx,
         };
-        for fatbin in [&[SHARED_KERNELS], fatbins].concat() {
+        for fatbin in [KERNELS, fatbins].concat() {
             let module = unsafe { result::module::load_data(fatbin.as_ptr().cast()) }
                 .context("loading the kernels (this build may leave out your GPU: see MONOPOLY_CUDA_ARCHS)")?;
             gpu.modules.push(Module(module));
@@ -170,18 +210,20 @@ impl Gpu {
 
     /// Zeroed device memory.
     pub fn alloc(&self, bytes: usize) -> Result<DevBuf> {
-        let buf = DevBuf::new(&self.ctx, &self.vram, bytes)?;
+        self.not_recording()?;
+        let buf = DevBuf::new(&self.stream, &self.vram, bytes)?;
         unsafe { result::memset_d8_async(buf.ptr, 0, bytes, self.stream.cu_stream()) }?;
         Ok(buf)
     }
 
     pub fn alloc_pinned(&self, bytes: usize) -> Result<HostBuf> {
-        HostBuf::new(&self.ctx, &self.pinned, bytes)
+        HostBuf::new(&self.stream, &self.pinned, bytes)
     }
 
     /// A new buffer with a copy of `data`.
     pub fn upload<T: Plain>(&self, data: &[T]) -> Result<DevBuf> {
-        let buf = DevBuf::new(&self.ctx, &self.vram, size_of_val(data))?;
+        self.not_recording()?;
+        let buf = DevBuf::new(&self.stream, &self.vram, size_of_val(data))?;
         self.write(buf.ptr, data)?;
         Ok(buf)
     }
@@ -189,6 +231,7 @@ impl Gpu {
     /// Copy `data` to the device, in order with the launches. `data` must be ordinary memory: it can be reused at once,
     /// which does not hold for pinned memory.
     pub fn write<T: Plain>(&self, dst: u64, data: &[T]) -> Result<()> {
+        self.not_recording()?;
         if data.is_empty() {
             return Ok(());
         }
@@ -196,8 +239,15 @@ impl Gpu {
         Ok(unsafe { result::memcpy_htod_async(dst, data, self.stream.cu_stream()) }?)
     }
 
+    /// Copy between places on the device, in order with the launches.
+    pub fn copy(&self, dst: u64, src: u64, bytes: usize) -> Result<()> {
+        self.ctx.bind_to_thread()?;
+        Ok(unsafe { result::memcpy_dtod_async(dst, src, bytes, self.stream.cu_stream()) }?)
+    }
+
     /// Wait for the work so far and copy `n` values back.
     pub fn read<T: Plain>(&self, src: u64, n: usize) -> Result<Vec<T>> {
+        self.not_recording()?;
         let mut out = vec![T::default(); n];
         let bytes = size_of_val(&out[..]);
         if bytes == 0 {
@@ -205,8 +255,8 @@ impl Gpu {
         }
         if bytes <= SMALL_READ {
             let landing = self.landing.lock().unwrap();
-            let blocks = bytes.div_ceil(16 * 256).min(64) as u32;
-            self.launch("mp_copy", (blocks, 1, 1), 256, &[&src, &landing.dev, &(bytes as i64)])?;
+            let blocks = bytes.div_ceil(16 * 256).min(64);
+            self.launch("mp_copy", blocks, 256, args![src, landing.dev, bytes as i64])?;
             self.sync()?;
             // SAFETY: both hold `bytes` bytes, and the GPU is done writing
             unsafe { std::ptr::copy_nonoverlapping(landing.ptr, out.as_mut_ptr().cast(), bytes) };
@@ -220,7 +270,35 @@ impl Gpu {
 
     /// Wait until the GPU has done everything queued.
     pub fn sync(&self) -> Result<()> {
+        self.not_recording()?;
         Ok(self.stream.synchronize()?)
+    }
+
+    /// Record the launches and copies of `work` instead of running them. Only they can be recorded, not allocations or
+    /// transfers from and to the host. The buffers must outlive the graph.
+    pub fn record(&self, work: impl FnOnce() -> Result<()>) -> Result<Graph> {
+        self.not_recording()?;
+        ensure!(!self.profiling(), "launches cannot be recorded while they are timed");
+        self.stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_RELAXED)?;
+        self.recording.store(true, Ordering::Relaxed);
+        let worked = work();
+        self.recording.store(false, Ordering::Relaxed);
+        let graph = self.stream.end_capture(sys::CUgraphInstantiate_flags(0));
+        worked?;
+        let graph = graph.context("recording a graph")?.context("no work was recorded")?;
+        graph.upload()?;
+        Ok(Graph(graph))
+    }
+
+    /// Run a recorded graph, in order with the launches.
+    pub fn replay(&self, graph: &Graph) -> Result<()> {
+        self.not_recording()?;
+        Ok(graph.0.launch()?)
+    }
+
+    fn not_recording(&self) -> Result<()> {
+        ensure!(!self.recording.load(Ordering::Relaxed), "only launches and copies can be recorded");
+        Ok(())
     }
 
     fn kernel(&self, name: &str) -> Result<Kernel> {
@@ -246,7 +324,20 @@ impl Gpu {
 
     /// Launch a kernel on `grid` blocks of `block` threads. The arguments must match the kernel's parameters in number
     /// and size.
-    pub fn launch(&self, name: &str, grid: (u32, u32, u32), block: u32, args: &[&dyn Param]) -> Result<()> {
+    pub fn launch(&self, name: &str, grid: impl Into<Grid>, block: usize, args: &[&dyn Param]) -> Result<()> {
+        self.launch_shared(name, grid, block, 0, args)
+    }
+
+    /// `launch` of a kernel with an `extern __shared__` array, of `shared` bytes.
+    pub fn launch_shared(
+        &self,
+        name: &str,
+        grid: impl Into<Grid>,
+        block: usize,
+        shared: usize,
+        args: &[&dyn Param],
+    ) -> Result<()> {
+        let Grid(x, y, z) = grid.into();
         self.ctx.bind_to_thread()?;
         let kernel = self.kernel(name)?;
         ensure!(
@@ -260,7 +351,8 @@ impl Gpu {
         let start = profile.is_some().then(|| self.timestamp()).transpose()?;
         // SAFETY: the parameters were checked above; the addresses in them are the caller's
         unsafe {
-            result::launch_kernel(kernel.func, grid, (block, 1, 1), 0, self.stream.cu_stream(), &mut ptrs)
+            let block = (block as u32, 1, 1);
+            result::launch_kernel(kernel.func, (x, y, z), block, shared as u32, self.stream.cu_stream(), &mut ptrs)
         }
         .with_context(|| format!("launching {name}"))?;
         if let (Some(launches), Some(start)) = (profile.as_mut(), start) {
@@ -271,6 +363,10 @@ impl Gpu {
 
     fn timestamp(&self) -> Result<CudaEvent> {
         Ok(self.stream.record_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT))?)
+    }
+
+    pub fn profiling(&self) -> bool {
+        self.profile.lock().unwrap().is_some()
     }
 
     /// Time every launch from now on.
