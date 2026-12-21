@@ -1,2 +1,5 @@
+/target/
 # Read-only clones of the engines being unified
 /reference/
+*.gguf
+*.log

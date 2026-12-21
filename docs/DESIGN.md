@@ -3,7 +3,7 @@
 One inference engine for many model families. It replaces FlashQwen, InklingEngine, GLM-SSD and DeepSeek-SSD, and
 makes adding a family a matter of writing one crate instead of one engine.
 
-Status: draft, before any code. Sections marked **open** are not decided yet.
+Status: milestone 1 in progress. Sections marked **open** are not decided yet.
 
 ## Decisions
 
@@ -50,6 +50,7 @@ crates/
   monopoly-core      GGUF, tokenizer, quant codecs and tables, chat types, sampling rules. No GPU.
   monopoly-cuda      driver API wrapper: buffers, streams, events, graphs, memory budgets, profiling.
                      The shared kernels: codecs, matvec, matmul, norms, sampling, KV formats.
+  monopoly-nvcc      build-script helper that compiles a crate's kernels.
   monopoly-runtime   planner, expert store (VRAM / RAM / SSD), CPU experts, generation loop, prompt cache,
                      parallel streams, speculative decoding, the Family and Model traits.
   monopoly-server    the OpenAI-compatible API, structured output, access rules.
@@ -64,8 +65,18 @@ core when the second one needs it, not before.
 
 **Kernels.** One launch path for all: the driver API with an embedded fatbin, since CUDA graphs and per-format kernel
 lookup already work that way in the two fastest engines. GLM's and DeepSeek's kernels keep their bodies and lose their
-runtime-API launchers. Each family compiles to its own fatbin, with the shared `.cuh` files on the include path, so
-names cannot clash and editing one family does not rebuild the rest. Only the running family's fatbin is loaded.
+runtime-API launchers. The kernels every family launches as they are (copies, the generic matvec) form one fatbin in
+`monopoly-cuda`. Each family compiles to its own, with the shared `.cuh` files on the include path, so editing one family
+does not rebuild the rest. A `Gpu` loads the shared fatbin and the running family's, and checks the number and size of
+the arguments of every launch against the kernel.
+
+**Weight formats.** `codecs.rs` and `codecs.cuh` decode the same formats, 32 values at a time, and `cargo test` compares
+them on random data; `monopoly dev codecs <model>` does it on a real model. They cover every format of the four engines
+in the file's own layout. InklingEngine's "split" layout for expert tensors comes with that family.
+
+**Tokenizers.** One BPE for all, with a table of pre-tokenizers. DeepSeek-SSD splits words with its own approximation,
+which takes all non-ASCII characters for letters; Monopoly uses the model's real patterns instead, so prompts with
+such characters can give other tokens than in DeepSeek-SSD.
 
 **Options.** The current engines are configured partly through environment variables (39 names in FlashQwen, 61 in
 InklingEngine) and process-wide flags. Monopoly passes one typed `Options` value down instead. Environment variables
@@ -151,7 +162,7 @@ monopoly serve qwen4-35b --parallel 4
 monopoly run   qwen4-35b "The three largest moons of Jupiter are" -n 64
 monopoly bench qwen4-35b
 monopoly train inkling-2-mini data.jsonl
-monopoly list | plan <model> | inspect <model> | repack <model>
+monopoly list | plan <model> | repack <model>
 ```
 
 - `<model>` is a catalogue name, a folder or a `.gguf` file. The family always comes from the file's metadata, so an
@@ -159,7 +170,7 @@ monopoly list | plan <model> | inspect <model> | repack <model>
 - The same flag means the same thing for every family: `--ctx`, `--kv`, `--vram`, `--ram`, `--draft`, `--parallel`,
   `--mmproj`, `--lora`, `--host`, `--port`, `--api-key`.
 - A flag a family cannot honour is an error naming the family, never silently ignored.
-- Developer tools (`selftest`, `validate`, kernel benchmarks) sit under `monopoly dev`.
+- Developer tools (`inspect`, `tokenize`, `codecs`, `validate`, kernel benchmarks) sit under `monopoly dev`.
 
 ## Checking a port
 
@@ -178,7 +189,7 @@ GLM-SSD's benchmark suite, which locks budgets and requires identical tokens bet
 
 ## Milestones
 
-1. **Foundation.** Workspace, `core`, `cuda`, the recordings of FlashQwen and GLM-SSD.
+1. **Foundation.** Workspace, `core`, `cuda` (done); the recordings of FlashQwen and GLM-SSD (to do).
 2. **Qwen4 on the GPU.** Prefill, decode, sampling, `run`, `bench`, `chat`. Speed gate at full VRAM.
 3. **Qwen4 complete.** Server, CPU experts, prompt cache, MTP, parallel requests, images. FlashQwen can be archived.
 4. **GLM-5.3-Flash.** Expert store on Windows, then the port with MTP. The family interface settles here. GLM-SSD can

@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/ManyGlue0/Monopoly"
+publish = false
+
+[workspace.dependencies]
+monopoly-core = { path = "crates/monopoly-core" }
+monopoly-cuda = { path = "crates/monopoly-cuda" }
+monopoly-nvcc = { path = "crates/monopoly-nvcc" }
+anyhow = "1.0.104"
+clap = { version = "4", features = ["derive"] }
+cudarc = { version = "0.19.10", default-features = false, features = [
+    "std",
+    "driver",
+    "nvrtc",
+    "dynamic-loading",
+    "cuda-12080",
+] }
+fancy-regex = "0.20.2"
+half = "2.7.1"
+libloading = "0.8"
+memmap2 = "0.9.12"
+
+[profile.release]
+debug = "line-tables-only"

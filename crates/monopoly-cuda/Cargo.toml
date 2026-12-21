@@ -1,0 +1,17 @@
+[package]
+name = "monopoly-cuda"
+description = "Monopoly GPU layer: device, memory budgets, launches and the shared kernels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[build-dependencies]
+monopoly-nvcc.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+cudarc.workspace = true
+libloading.workspace = true
+monopoly-core.workspace = true
