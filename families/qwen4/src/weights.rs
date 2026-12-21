@@ -6,6 +6,7 @@ use monopoly_cuda::ops::Matrix;
 use monopoly_cuda::{DevBuf, Gpu};
 
 use crate::config::Config;
+use crate::offload::Packed;
 
 /// A hyper-connection mix: the streams are normed, projected down to a low rank and back up to a gate per value.
 pub struct Mix {
@@ -92,6 +93,16 @@ pub struct Weights {
     pub mix_out: Mix,
     pub output: Matrix,
     pub head: Option<Head>,
+    /// The routed experts of the layers that have them in RAM.
+    pub in_ram: Vec<Option<Packed>>,
+}
+
+const EXPERTS: [&str; 3] = ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"];
+
+/// Bytes of a layer's routed experts.
+pub fn expert_bytes(model: &Gguf, layer: usize) -> usize {
+    let tensor = |name| model.tensor(&format!("blk.{layer}.{name}.weight"));
+    EXPERTS.into_iter().filter_map(tensor).map(|t| t.n_bytes as usize).sum()
 }
 
 /// Tensors that stay in RAM.
@@ -108,12 +119,14 @@ pub fn vram_bytes(model: &Gguf, cfg: &Config, head: bool) -> usize {
 }
 
 impl Weights {
-    /// `head`: the drafting head too. `progress` is called with the number of layers done.
+    /// `head`: the drafting head too. `in_ram`: the layers whose experts stay in RAM, and `buffer`, where they will be
+    /// on the GPU when they are needed there. `progress` is called with the number of layers done.
     pub fn load(
         gpu: &Gpu,
         model: &Gguf,
         cfg: &Config,
         head: bool,
+        (in_ram, buffer): (&[bool], u64),
         progress: &mut dyn FnMut(usize),
     ) -> Result<Self> {
         let loader = Loader { gpu, model, cfg };
@@ -121,13 +134,18 @@ impl Weights {
         let mix_out = loader.mix("output_hc", false)?;
         let output = loader.matrix("output.weight")?;
         ensure!(!codecs::is_float(output.fmt), "output.weight is not quantized");
-        let mut layers = Vec::with_capacity(cfg.n_layer);
+        let (mut layers, mut packed) = (Vec::with_capacity(cfg.n_layer), Vec::with_capacity(cfg.n_layer));
         for l in 0..cfg.n_layer {
-            layers.push(loader.layer(l)?);
+            let mut home = match in_ram[l] {
+                true => Some(Packed::new(gpu, expert_bytes(model, l), EXPERTS.len(), buffer)?),
+                false => None,
+            };
+            layers.push(loader.layer(l, home.as_mut())?);
+            packed.push(home);
             progress(l + 1);
         }
         let head = if head { Some(loader.head()?) } else { None };
-        Ok(Self { embeddings, layers, mix_out, output, head })
+        Ok(Self { embeddings, layers, mix_out, output, head, in_ram: packed })
     }
 
     /// Whether all experts have kernels for batches: the matmuls have none for Q2_K, or for rows that are not a
@@ -171,15 +189,19 @@ impl Loader<'_> {
     }
 
     /// Tensors with rows of the same length and format as one matrix: for each of `experts` experts, its rows of every
-    /// tensor in turn.
-    fn stacked(&self, tensors: &[&TensorInfo], experts: usize) -> Result<Matrix> {
+    /// tensor in turn. It goes to VRAM or to `home`.
+    fn stacked(&self, tensors: &[&TensorInfo], experts: usize, home: Option<&mut Packed>) -> Result<Matrix> {
         let rows = |t: &TensorInfo, e: usize| {
             let size = t.n_bytes as usize / experts;
             e * size..(e + 1) * size
         };
         let pieces: Vec<&[u8]> =
             (0..experts).flat_map(|e| tensors.iter().map(move |t| &self.model.data(t)[rows(t, e)])).collect();
-        let matrix = Matrix::stack(self.gpu, tensors[0].ty.id(), tensors[0].row_len(), &pieces)?;
+        let (fmt, k) = (tensors[0].ty.id(), tensors[0].row_len());
+        let matrix = match home {
+            Some(home) => home.stack(fmt, k, &pieces)?,
+            None => Matrix::stack(self.gpu, fmt, k, &pieces)?,
+        };
         tensors.iter().for_each(|t| self.model.release(t));
         Ok(matrix)
     }
@@ -199,7 +221,8 @@ impl Loader<'_> {
         Ok(mix)
     }
 
-    fn layer(&self, l: usize) -> Result<Layer> {
+    /// `home`: where the routed experts go if not to VRAM.
+    fn layer(&self, l: usize, home: Option<&mut Packed>) -> Result<Layer> {
         let c = self.cfg;
         let name = |s: &str| format!("blk.{l}.{s}");
         let matrix = |s: &str| self.matrix(&name(s));
@@ -252,7 +275,7 @@ impl Loader<'_> {
             Mixer::Attention(m)
         };
         let (mix_mixer, mix_moe) = (self.mix(&name("hc_attn"), true)?, self.mix(&name("hc_ffn"), true)?);
-        Ok(Layer { engram, mix_mixer, mixer, mix_moe, moe: self.moe(l)? })
+        Ok(Layer { engram, mix_mixer, mixer, mix_moe, moe: self.moe(l, home)? })
     }
 
     fn head(&self) -> Result<Head> {
@@ -265,36 +288,40 @@ impl Loader<'_> {
             norm_embedding: self.vector(&name("enorm.weight"), c.n_embd)?,
             norm_streams: self.vector(&name("hnorm.weight"), c.hc_dim())?,
             project,
-            layer: self.layer(l)?,
+            layer: self.layer(l, None)?,
             mix_out: self.mix(&name("hc_head"), false)?,
         })
     }
 
-    fn moe(&self, l: usize) -> Result<Moe> {
+    fn moe(&self, l: usize, mut home: Option<&mut Packed>) -> Result<Moe> {
         let c = self.cfg;
         let (d, ff, experts) = (c.n_embd, c.n_ff_exp, c.n_expert);
         let tensor = |s: &str| self.model.require(&format!("blk.{l}.{s}.weight"));
         let (router, shared_gate) = (tensor("ffn_gate_inp")?, tensor("ffn_gate_inp_shexp")?);
         let f32s = [router, shared_gate].iter().all(|t| t.ty.id() == codecs::F32);
         ensure!(f32s, "the router of layer {l} is not F32");
-        let router = self.stacked(&[router, shared_gate], 1)?;
+        let router = self.stacked(&[router, shared_gate], 1, None)?;
         check(&router, experts + 1, d, || format!("the router of layer {l}"))?;
 
         let (gate, up) = (tensor("ffn_gate_exps")?, tensor("ffn_up_exps")?);
         let (shared_gate, shared_up) = (tensor("ffn_gate_shexp")?, tensor("ffn_up_shexp")?);
         let gate_up = if gate.ty == up.ty && shared_gate.ty == shared_up.ty {
-            vec![(self.stacked(&[gate, up], experts)?, self.stacked(&[shared_gate, shared_up], 1)?)]
+            let routed = self.stacked(&[gate, up], experts, home.as_deref_mut())?;
+            vec![(routed, self.stacked(&[shared_gate, shared_up], 1, None)?)]
         } else {
-            let one = |t: &TensorInfo, experts| self.stacked(&[t], experts);
-            vec![(one(gate, experts)?, one(shared_gate, 1)?), (one(up, experts)?, one(shared_up, 1)?)]
+            let mut pair = |routed: &TensorInfo, shared: &TensorInfo| -> Result<_> {
+                let routed = self.stacked(&[routed], experts, home.as_deref_mut())?;
+                Ok((routed, self.stacked(&[shared], 1, None)?))
+            };
+            vec![pair(gate, shared_gate)?, pair(up, shared_up)?]
         };
         let n = 2 * ff / gate_up.len();
         for (routed, shared) in &gate_up {
             check(routed, n * experts, d, || format!("the experts of layer {l}"))?;
             check(shared, n, d, || format!("the shared expert of layer {l}"))?;
         }
-        let down = self.stacked(&[tensor("ffn_down_exps")?], experts)?;
-        let shared_down = self.stacked(&[tensor("ffn_down_shexp")?], 1)?;
+        let down = self.stacked(&[tensor("ffn_down_exps")?], experts, home)?;
+        let shared_down = self.stacked(&[tensor("ffn_down_shexp")?], 1, None)?;
         check(&down, d * experts, ff, || format!("the experts of layer {l}"))?;
         check(&shared_down, d, ff, || format!("the shared expert of layer {l}"))?;
         let all = gate_up.iter().flat_map(|(a, b)| [a, b]).chain([&down, &shared_down]);

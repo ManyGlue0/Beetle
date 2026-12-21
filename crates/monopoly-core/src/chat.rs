@@ -1,6 +1,8 @@
 //! Conversations, as every family's chat format takes and gives them.
 
+use std::fmt;
 use std::ops::Range;
+use std::str::FromStr;
 
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value};
@@ -91,6 +93,44 @@ impl ToolCall {
         let name = function["name"].as_str().context("a tool call without a name")?.to_owned();
         ensure!(!name.is_empty(), "a tool call without a name");
         Ok(Self { id: call["id"].as_str().map(str::to_owned), name, arguments })
+    }
+}
+
+/// How long a model thinks before it answers. Not every family knows all of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Effort {
+    Off,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+}
+
+impl fmt::Display for Effort {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            Effort::Off => "off",
+            Effort::Low => "low",
+            Effort::Medium => "medium",
+            Effort::High => "high",
+            Effort::Xhigh => "xhigh",
+        })
+    }
+}
+
+impl FromStr for Effort {
+    type Err = anyhow::Error;
+
+    /// Also takes the other names the OpenAI API and its clients use.
+    fn from_str(s: &str) -> Result<Self> {
+        Ok(match s {
+            "off" | "none" => Effort::Off,
+            "low" | "minimal" => Effort::Low,
+            "medium" => Effort::Medium,
+            "high" => Effort::High,
+            "xhigh" | "max" => Effort::Xhigh,
+            _ => bail!("`{s}` is not off, low, medium, high or xhigh"),
+        })
     }
 }
 

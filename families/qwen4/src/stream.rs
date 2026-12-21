@@ -205,6 +205,7 @@ impl Model for Engine {
             self.save(s)?;
         }
         let token = self.choose(s, row.sampling, row.allowed)?;
+        self.check_experts()?;
         let stream = &mut self.streams[s];
         stream.next = Some(token);
         stream.rarity = Rarity::of(&stream.tokens, self.cfg.n_vocab);
@@ -222,12 +223,14 @@ impl Model for Engine {
         // a pass that has been started goes first
         if let Some(s) = self.streams.iter().position(|s| s.drafts.is_some()) {
             if let Some(i) = rows.iter().position(|r| r.stream == s) {
-                return self.step_drafted(&rows[i], rows.len() == 1, &mut |token| each(i, token));
+                self.step_drafted(&rows[i], rows.len() == 1, &mut |token| each(i, token))?;
+                return self.check_experts();
             }
             self.settle(s)?;
         }
         if rows.len() > 1 && self.batches {
-            return self.step_together(rows, each);
+            self.step_together(rows, each)?;
+            return self.check_experts();
         }
         for (i, row) in rows.iter().enumerate() {
             if self.can_draft(row) {
@@ -240,7 +243,7 @@ impl Model for Engine {
             self.streams[row.stream].next = Some(token);
             each(i, token);
         }
-        Ok(())
+        self.check_experts()
     }
 
     fn drafted(&mut self, stream: usize) -> Drafted {

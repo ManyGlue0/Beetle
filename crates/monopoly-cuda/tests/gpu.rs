@@ -88,3 +88,55 @@ fn profiling_counts_launches() {
     assert!(gpu.profile_stop().unwrap().is_empty());
     assert!(gpu.free_vram().unwrap() <= gpu.info.total_vram);
 }
+
+#[test]
+fn the_cpu_works_in_a_recorded_pass() {
+    use monopoly_cuda::HostFn;
+    use std::sync::Arc;
+    let gpu = gpu();
+    let (block, n) = (Arc::new(gpu.alloc_pinned(256).unwrap()), 64);
+    let shared = block.clone();
+    // SAFETY: only this function and the copies around it use the buffer, in turn
+    let double = HostFn::new(move || unsafe {
+        std::slice::from_raw_parts_mut(shared.ptr.cast::<i32>(), n).iter_mut().for_each(|v| *v *= 2);
+    });
+    let x = gpu.upload(&vec![3i32; n]).unwrap();
+    let work = || {
+        gpu.copy(block.dev, x.ptr, 256)?;
+        unsafe { gpu.launch_host(&double) }?;
+        gpu.copy(x.ptr, block.dev, 256)
+    };
+    let graph = gpu.record(work).unwrap();
+    for _ in 0..5 {
+        gpu.replay(&graph).unwrap();
+    }
+    assert_eq!(gpu.read::<i32>(x.ptr, n).unwrap(), vec![3 * 32; n]);
+    assert!(!double.panicked());
+
+    let wrong = HostFn::new(|| panic!("on purpose"));
+    unsafe { gpu.launch_host(&wrong) }.unwrap();
+    gpu.sync().unwrap();
+    assert!(wrong.panicked() && !wrong.panicked());
+}
+
+#[test]
+fn copies_beside_the_launches() {
+    let gpu = gpu();
+    let (side, bytes) = (gpu.side_copy().unwrap(), 8 << 20);
+    let sources: Vec<_> = (1..4u8)
+        .map(|v| {
+            let buf = gpu.alloc_pinned(bytes).unwrap();
+            // SAFETY: the buffer is that long and new
+            unsafe { buf.ptr.write_bytes(v, bytes) };
+            buf
+        })
+        .collect();
+    let (target, seen) = (gpu.alloc(bytes).unwrap(), gpu.alloc(3 * 64).unwrap());
+    for (i, source) in sources.iter().enumerate() {
+        side.start(&gpu, target.ptr, source, bytes).unwrap();
+        side.wait(&gpu).unwrap();
+        // the end of the copy, before the next one replaces it
+        gpu.copy(seen.at(i * 64), target.at(bytes - 64), 64).unwrap();
+    }
+    assert_eq!(gpu.read::<u8>(seen.ptr, 3 * 64).unwrap(), [[1u8; 64], [2; 64], [3; 64]].concat());
+}

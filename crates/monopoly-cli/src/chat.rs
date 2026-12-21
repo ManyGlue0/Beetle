@@ -4,11 +4,9 @@ use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
-use monopoly_core::chat::{Event, Message, Role};
-use monopoly_core::Sampling;
-use monopoly_qwen4::Engine;
-use monopoly_qwen4::chat::{AnswerParser, Effort, next_turn, prompt};
-use monopoly_runtime::Model;
+use monopoly_core::chat::{Effort, Event, Message, Role};
+use monopoly_core::{Sampling, Tokenizer};
+use monopoly_runtime::{ChatFormat, Model};
 
 use crate::generate::generate;
 
@@ -18,23 +16,20 @@ const HELP: &str = "/new starts another conversation, /exit leaves, Ctrl+C stops
 static ANSWERING: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
 
-pub struct Chat {
-    engine: Engine,
-    system: Option<Message>,
-    effort: Effort,
-    sampling: Sampling,
+pub struct Chat<'a> {
+    pub model: &'a mut dyn Model,
+    pub format: &'a dyn ChatFormat,
+    pub tokenizer: &'a Tokenizer,
+    pub system: Option<Message>,
+    pub effort: Effort,
+    pub sampling: Sampling,
     /// The conversation as the model read and wrote it.
-    tokens: Vec<u32>,
+    pub tokens: Vec<u32>,
     /// The last answer was stopped while the model was thinking.
-    thinking: bool,
+    pub thinking: bool,
 }
 
-impl Chat {
-    pub fn new(engine: Engine, system: Option<String>, effort: Effort, sampling: Sampling) -> Self {
-        let system = system.map(|text| Message::new(Role::System, text));
-        Self { engine, system, effort, sampling, tokens: Vec::new(), thinking: false }
-    }
-
+impl Chat<'_> {
     pub fn run(mut self) -> Result<()> {
         ctrlc::set_handler(|| {
             if ANSWERING.load(Ordering::SeqCst) {
@@ -62,12 +57,12 @@ impl Chat {
         let user = Message::new(Role::User, text);
         let next = if self.tokens.is_empty() {
             let messages: Vec<Message> = self.system.iter().cloned().chain([user]).collect();
-            prompt(&messages, &[], self.effort)?
+            self.format.prompt(&messages, &[], self.effort)?
         } else {
-            next_turn(&[user], self.effort, self.thinking)
+            self.format.next_turn(&[user], self.effort, self.thinking)
         };
-        let tokens = next.tokens(self.engine.tokenizer())?;
-        let left = self.engine.context().saturating_sub(self.tokens.len());
+        let tokens = next.tokens(self.tokenizer)?;
+        let left = self.model.context().saturating_sub(self.tokens.len());
         if tokens.len() >= left {
             let needed = tokens.len();
             eprintln!("This needs {needed} tokens and the context has {left} left. /new starts another conversation.");
@@ -83,16 +78,15 @@ impl Chat {
     }
 
     fn write_answer(&mut self) -> Result<()> {
-        let tokenizer = self.engine.tokenizer().clone();
-        let mut parser = AnswerParser::new(&tokenizer, &[], self.effort)?;
+        let mut parser = self.format.parser(&[], self.effort);
         let mut printer = Printer::new();
         let mut ended = false;
         let mut answer = Vec::new();
-        let done = generate(&mut self.engine, &self.tokens, &self.sampling, usize::MAX, &mut |token| {
+        let done = generate(self.model, &self.tokens, &self.sampling, usize::MAX, &mut |token| {
             if STOP.load(Ordering::SeqCst) {
                 return Ok(false);
             }
-            for event in parser.push(&tokenizer, token) {
+            for event in parser.push(token) {
                 ended |= event == Event::End;
                 printer.print(event)?;
             }
@@ -103,9 +97,12 @@ impl Chat {
             Ok(!ended)
         })?;
         self.tokens.extend(answer);
-        printer.end()?;
         self.thinking = parser.thinking();
-        let (used, context) = (self.tokens.len(), self.engine.context());
+        for event in parser.finish() {
+            printer.print(event)?;
+        }
+        printer.end()?;
+        let (used, context) = (self.tokens.len(), self.model.context());
         let speed = done.speed();
         let why = match () {
             () if ended => "",

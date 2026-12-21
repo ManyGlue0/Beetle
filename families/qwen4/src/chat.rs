@@ -16,43 +16,13 @@
 //! ```
 
 use std::collections::HashMap;
-use std::fmt;
-use std::str::FromStr;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use monopoly_core::Tokenizer;
-use monopoly_core::chat::{Event, Message, Prompt, Role, ToolCall, Utf8Stream, python_json};
+use monopoly_core::chat::{Effort, Event, Message, Prompt, Role, ToolCall, Utf8Stream, python_json};
+use monopoly_runtime::{AnswerParser, ChatFormat, Markers};
 use serde_json::{Map, Value, json};
-
-/// How long the model thinks before it answers.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Effort {
-    Off,
-    Low,
-    #[default]
-    High,
-    Xhigh,
-}
-
-impl fmt::Display for Effort {
-    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str(match self {
-            Effort::Off => "off",
-            Effort::Low => "low",
-            Effort::High => "high",
-            Effort::Xhigh => "xhigh",
-        })
-    }
-}
-
-impl FromStr for Effort {
-    type Err = anyhow::Error;
-
-    fn from_str(s: &str) -> Result<Self> {
-        let all = [Effort::Off, Effort::Low, Effort::High, Effort::Xhigh];
-        all.into_iter().find(|e| e.to_string() == s).with_context(|| format!("`{s}` is not off, low, high or xhigh"))
-    }
-}
 
 const TOOLS: &str = "
 
@@ -75,6 +45,60 @@ If you choose to call a function, use exactly this format:
 </function>
 </tool_call>";
 
+pub struct Chat {
+    tokenizer: Arc<Tokenizer>,
+    markers: Markers,
+    call_end: u32,
+}
+
+impl Chat {
+    pub fn new(tokenizer: Arc<Tokenizer>) -> Result<Self> {
+        let id = |s: &str| tokenizer.id(s).with_context(|| format!("the tokenizer has no {s}"));
+        let markers = Markers {
+            think: id("<think>")?,
+            think_end: id("</think>")?,
+            call: id("<tool_call>")?,
+            ends: vec![id("<|im_end|>")?, id("<|endoftext|>")?],
+        };
+        Ok(Self { call_end: id("</tool_call>")?, markers, tokenizer })
+    }
+}
+
+impl ChatFormat for Chat {
+    fn efforts(&self) -> &[Effort] {
+        &[Effort::Off, Effort::Low, Effort::High, Effort::Xhigh]
+    }
+
+    fn default_effort(&self) -> Effort {
+        Effort::High
+    }
+
+    fn prompt(&self, messages: &[Message], tools: &[Value], effort: Effort) -> Result<Prompt> {
+        prompt(messages, tools, effort)
+    }
+
+    fn next_turn(&self, messages: &[Message], effort: Effort, thinking: bool) -> Prompt {
+        next_turn(messages, effort, thinking)
+    }
+
+    fn parser(&self, tools: &[Value], effort: Effort) -> Box<dyn AnswerParser> {
+        Box::new(Parser {
+            tokenizer: self.tokenizer.clone(),
+            markers: self.markers.clone(),
+            call_end: self.call_end,
+            part: if effort == Effort::Off { Part::Text } else { Part::Reasoning },
+            fresh: true,
+            text: Utf8Stream::default(),
+            body: Vec::new(),
+            types: parameter_types(tools),
+        })
+    }
+
+    fn markers(&self) -> &Markers {
+        &self.markers
+    }
+}
+
 /// The prompt for the next answer in a conversation. `tools` are function schemas as the OpenAI API writes them.
 pub fn prompt(messages: &[Message], tools: &[Value], effort: Effort) -> Result<Prompt> {
     let mut p = Prompt::default();
@@ -95,7 +119,7 @@ pub fn prompt(messages: &[Message], tools: &[Value], effort: Effort) -> Result<P
 
 /// The prompt that goes on after an answer the model has just written, up to but without its end token. `thinking`:
 /// it was stopped before it finished thinking.
-pub fn next_turn(messages: &[Message], effort: Effort, thinking: bool) -> Prompt {
+fn next_turn(messages: &[Message], effort: Effort, thinking: bool) -> Prompt {
     let mut p = Prompt::default();
     if thinking {
         p.format("</think>");
@@ -189,11 +213,10 @@ enum Part {
     Call,
 }
 
-/// Reads an answer token by token.
-pub struct AnswerParser {
-    think: [u32; 2],
-    call: [u32; 2],
-    ends: [u32; 2],
+struct Parser {
+    tokenizer: Arc<Tokenizer>,
+    markers: Markers,
+    call_end: u32,
     part: Part,
     /// Nothing but white space so far in this part, which is left out.
     fresh: bool,
@@ -205,46 +228,44 @@ pub struct AnswerParser {
 /// The type of every parameter of every tool, where the schema has one.
 type ParameterTypes = HashMap<String, HashMap<String, String>>;
 
-impl AnswerParser {
-    pub fn new(tokenizer: &Tokenizer, tools: &[Value], effort: Effort) -> Result<Self> {
-        let id = |s: &str| tokenizer.id(s).with_context(|| format!("the tokenizer has no {s}"));
-        Ok(Self {
-            think: [id("<think>")?, id("</think>")?],
-            call: [id("<tool_call>")?, id("</tool_call>")?],
-            ends: [id("<|im_end|>")?, id("<|endoftext|>")?],
-            part: if effort == Effort::Off { Part::Text } else { Part::Reasoning },
-            fresh: true,
-            text: Utf8Stream::default(),
-            body: Vec::new(),
-            types: parameter_types(tools),
-        })
-    }
-
-    pub fn thinking(&self) -> bool {
-        self.part == Part::Reasoning
-    }
-
-    /// The events a token completes.
-    pub fn push(&mut self, tokenizer: &Tokenizer, token: u32) -> Vec<Event> {
+impl AnswerParser for Parser {
+    fn push(&mut self, token: u32) -> Vec<Event> {
         let mut out = Vec::new();
-        if self.ends.contains(&token) {
+        if self.markers.ends.contains(&token) {
             self.enter(Part::Text, &mut out);
             out.push(Event::End);
-        } else if self.part == Part::Call && token != self.call[1] {
-            self.body.extend(tokenizer.token_bytes(token));
-        } else if token == self.call[0] {
+        } else if self.part == Part::Call && token != self.call_end {
+            self.body.extend(self.tokenizer.token_bytes(token));
+        } else if token == self.markers.call {
             self.enter(Part::Call, &mut out);
-        } else if token == self.think[0] {
+        } else if token == self.markers.think {
             self.enter(Part::Reasoning, &mut out);
-        } else if token == self.think[1] || token == self.call[1] {
+        } else if token == self.markers.think_end || token == self.call_end {
             self.enter(Part::Text, &mut out);
-        } else if !tokenizer.is_special(token) {
-            let text = self.text.push(&tokenizer.token_bytes(token));
+        } else if !self.tokenizer.is_special(token) {
+            let text = self.text.push(&self.tokenizer.token_bytes(token));
             self.emit(text, &mut out);
         }
         out
     }
 
+    fn finish(&mut self) -> Vec<Event> {
+        let mut out = Vec::new();
+        if self.part == Part::Call {
+            // even if it can be read, arguments may be missing
+            out.push(Event::BadCall(String::from_utf8_lossy(&std::mem::take(&mut self.body)).into_owned()));
+            self.part = Part::Text;
+        }
+        self.enter(self.part, &mut out);
+        out
+    }
+
+    fn thinking(&self) -> bool {
+        self.part == Part::Reasoning
+    }
+}
+
+impl Parser {
     /// Finish the current part and start the next.
     fn enter(&mut self, next: Part, out: &mut Vec<Event>) {
         if self.part == Part::Call {

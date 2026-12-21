@@ -51,7 +51,8 @@ crates/
   monopoly-cuda      driver API wrapper: buffers, streams, events, graphs, memory budgets, profiling.
                      The shared kernels: codecs, matvec, matmul, norms, sampling, KV formats.
   monopoly-nvcc      build-script helper that compiles a crate's kernels.
-  monopoly-runtime   planner, expert store (VRAM / RAM / SSD), CPU experts, generation loop, prompt cache,
+  monopoly-cpu       experts on the CPU: products of quantized rows, a thread pool. No GPU.
+  monopoly-runtime   planner, expert store (VRAM / RAM / SSD), generation loop, prompt cache,
                      parallel streams, speculative decoding, the Family and Model traits.
   monopoly-server    the OpenAI-compatible API, structured output, access rules.
   monopoly-hub       model catalogue, downloads, local model lookup.

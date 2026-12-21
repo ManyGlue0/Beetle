@@ -20,7 +20,12 @@ pub fn load(model: &Path, options: &Options) -> Result<Engine> {
         0 => String::new(),
         n => format!(", {n} drafts per pass"),
     };
-    eprintln!("\rloaded in {seconds:.1} s, context of {} tokens, {} KV cache{drafts}", engine.context(), options.kv);
+    let cpu = match engine.cpu_layers() {
+        0 => String::new(),
+        n => format!(", the experts of {n} layers in RAM"),
+    };
+    let (context, kv) = (engine.context(), options.kv);
+    eprintln!("\rloaded in {seconds:.1} s, context of {context} tokens, {kv} KV cache{drafts}{cpu}");
     Ok(engine)
 }
 

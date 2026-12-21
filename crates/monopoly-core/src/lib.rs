@@ -2,7 +2,7 @@
 //! conversations and sampling rules.
 
 pub mod chat;
-mod codec_tables;
+pub mod codec_tables;
 pub mod codecs;
 pub mod gguf;
 pub mod sampling;

@@ -3,15 +3,17 @@ mod generate;
 mod npy;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Result, ensure};
 use clap::{Args, Parser, Subcommand};
-use monopoly_core::chat::Message;
+use monopoly_core::chat::{Effort, Message, Role};
 use monopoly_core::{Gguf, Header, Sampling, Tokenizer, Value};
 use monopoly_cuda::{Gpu, Limits, check};
-use monopoly_qwen4::chat::Effort;
 use monopoly_qwen4::{KvFormats, Options};
+use monopoly_runtime::ChatFormat;
+use monopoly_server::Server;
 
 /// One inference engine for several families of large models.
 #[derive(Parser)]
@@ -41,9 +43,21 @@ enum Command {
         /// Instructions for the whole conversation
         #[arg(long)]
         system: Option<String>,
-        /// How long to think before answering: off, low, high or xhigh
-        #[arg(long, default_value_t)]
-        think: Effort,
+        /// How long to think before answering: off, low, medium, high or xhigh, as far as the model knows them
+        #[arg(long)]
+        think: Option<Effort>,
+        #[command(flatten)]
+        sampling: SamplingArgs,
+    },
+    /// Serve a model with the OpenAI API
+    Serve {
+        #[command(flatten)]
+        load: Load,
+        /// Requests that are answered at the same time, 1 to 8, each with a context of its own
+        #[arg(long, default_value_t = 1)]
+        parallel: usize,
+        #[command(flatten)]
+        server: ServerArgs,
         #[command(flatten)]
         sampling: SamplingArgs,
     },
@@ -97,6 +111,35 @@ impl SamplingArgs {
     }
 }
 
+#[derive(Args)]
+struct ServerArgs {
+    #[arg(long, default_value = "127.0.0.1")]
+    host: String,
+    #[arg(long, default_value_t = 8080)]
+    port: u16,
+    /// Answer only requests with this key; needed if other machines can reach the server
+    #[arg(long, env = "MONOPOLY_API_KEY", hide_env_values = true)]
+    api_key: Option<String>,
+    /// Answer everyone who can reach the server, without a key
+    #[arg(long, conflicts_with = "api_key")]
+    open: bool,
+    /// Let web pages from anywhere use the server
+    #[arg(long)]
+    cors: bool,
+    /// The model's name in the API; its file's if not given
+    #[arg(long)]
+    name: Option<String>,
+    /// Tokens the model may think before it has to answer
+    #[arg(long)]
+    reasoning_budget: Option<usize>,
+    /// Let the model think on when its reasoning goes in circles
+    #[arg(long)]
+    no_loop_guard: bool,
+    /// Do not tell what every request took
+    #[arg(long)]
+    quiet: bool,
+}
+
 /// How to load a model.
 #[derive(Args)]
 struct Load {
@@ -114,9 +157,15 @@ struct Load {
     /// Let the guesses look at only so many of the last tokens, which leaves room for more context
     #[arg(long)]
     draft_window: Option<usize>,
-    /// Tokens of a prompt to process at once: fewer take less memory, more are faster
-    #[arg(long, default_value_t = 1024, value_parser = clap::value_parser!(u32).range(1..=4096))]
-    chunk: u32,
+    /// Tokens of a prompt to process at once: fewer take less memory, more are faster; 1024 unless they do not fit
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=4096))]
+    chunk: Option<u32>,
+    /// Layers whose experts stay in RAM, where the CPU computes them; as few as needed if not given
+    #[arg(long)]
+    cpu_layers: Option<usize>,
+    /// VRAM to use, in GiB; all that is free if not given
+    #[arg(long)]
+    vram: Option<f64>,
     /// Launch every kernel on its own instead of replaying a recorded step
     #[arg(long, hide = true)]
     no_record: bool,
@@ -130,7 +179,9 @@ impl Load {
             streams: 1,
             drafts: self.draft,
             draft_window: self.draft_window,
-            chunk: self.chunk as usize,
+            chunk: self.chunk.map(|n| n as usize),
+            cpu_layers: self.cpu_layers,
+            vram: self.vram.map(|gib| (gib * (1u64 << 30) as f64) as usize),
             record: !self.no_record,
         }
     }
@@ -164,7 +215,7 @@ enum Dev {
     /// Print the prompt for a conversation: a JSON file with `messages` and `tools` as the OpenAI API writes them
     Render {
         conversation: PathBuf,
-        #[arg(long, default_value_t)]
+        #[arg(long, default_value_t = Effort::High)]
         think: Effort,
     },
     /// Print a text file's token ids as JSON
@@ -187,10 +238,24 @@ fn main() -> Result<()> {
             generate::run(&mut engine, &prompt, n, &sampling)
         }
         Command::Chat { load, system, think, sampling } => {
-            let engine = generate::load(&load.model, &load.options())?;
-            let sampling = sampling.get(engine.model());
-            chat::Chat::new(engine, system, think, sampling).run()
+            let mut engine = generate::load(&load.model, &load.options())?;
+            let (format, tokenizer) = (engine.chat()?, engine.tokenizer().clone());
+            let effort = think.unwrap_or(format.default_effort());
+            let known: Vec<String> = format.efforts().iter().map(Effort::to_string).collect();
+            ensure!(format.efforts().contains(&effort), "this model knows no effort but {}", known.join(", "));
+            chat::Chat {
+                system: system.map(|text| Message::new(Role::System, text)),
+                effort,
+                sampling: sampling.get(engine.model()),
+                model: &mut engine,
+                format: &format,
+                tokenizer: &tokenizer,
+                tokens: Vec::new(),
+                thinking: false,
+            }
+            .run()
         }
+        Command::Serve { load, parallel, server, sampling } => serve(&load, parallel, server, &sampling),
         Command::Bench { load, prompts, n, profile } => {
             ensure!(!prompts.is_empty() && !prompts.contains(&0), "prompts of 0 tokens");
             let mut engine = generate::load(&load.model, &load.options())?;
@@ -200,6 +265,36 @@ fn main() -> Result<()> {
             generate::bench(&mut engine, &prompts, n)
         }
         Command::Dev(command) => dev(command),
+    }
+}
+
+fn serve(load: &Load, parallel: usize, args: ServerArgs, sampling: &SamplingArgs) -> Result<()> {
+    let server = Server::bind(monopoly_server::Options {
+        host: args.host,
+        port: args.port,
+        api_key: args.api_key,
+        open: args.open,
+        cors: args.cors,
+        name: args.name.unwrap_or_else(|| model_name(&load.model)),
+        sampling: Sampling { window: 64, ..sampling.get(&Header::read_part(&load.model)?) },
+        seed: sampling.seed,
+        reasoning_budget: args.reasoning_budget,
+        loop_guard: !args.no_loop_guard,
+        log: !args.quiet,
+    })?;
+    let mut engine = generate::load(&load.model, &Options { streams: parallel, ..load.options() })?;
+    let (format, tokenizer) = (Arc::new(engine.chat()?), engine.tokenizer().clone());
+    println!("listening on http://{}/v1, Ctrl+C ends the server", server.address()?);
+    server.run(&mut engine, format, tokenizer)
+}
+
+/// The name of a model's file, without the number of its part.
+fn model_name(path: &Path) -> String {
+    let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let part = name.len().checked_sub("-00001-of-00002".len()).and_then(|at| name.split_at_checked(at));
+    match part {
+        Some((name, part)) if part.starts_with('-') && part.get(6..10) == Some("-of-") => name.to_owned(),
+        _ => name,
     }
 }
 

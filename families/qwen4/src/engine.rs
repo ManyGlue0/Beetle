@@ -11,13 +11,16 @@ use monopoly_core::{Gguf, Tokenizer};
 use monopoly_cuda::sampler::Sampler;
 use monopoly_cuda::{DevBuf, Gpu, Graph, Limits};
 
+use crate::chat::Chat;
 use crate::config::Config;
 use crate::draft::Drafting;
 use crate::kv::KvFormats;
+use crate::offload::{self, CPU_TOKENS, Offload};
 use crate::pass::{Pass, Tokens};
+use crate::plan::{Plan, Sizes, Wishes, plan};
 use crate::state::{Scratch, Shape, State};
 use crate::stream::Stream;
-use crate::weights::{ENGRAM_TABLE, Weights, vram_bytes};
+use crate::weights::{ENGRAM_TABLE, Weights, expert_bytes, vram_bytes};
 
 const MIB: usize = 1 << 20;
 /// Contexts are whole multiples of this when they are as long as fits.
@@ -40,8 +43,12 @@ pub struct Options {
     pub drafts: Option<usize>,
     /// Let the drafting head remember only so many of the last positions, which saves memory.
     pub draft_window: Option<usize>,
-    /// Tokens of a prompt that are processed at once.
-    pub chunk: usize,
+    /// Tokens of a prompt that are processed at once. If not given: 1024, or 512 if only then everything fits.
+    pub chunk: Option<usize>,
+    /// Layers whose experts stay in RAM; if not given, as few as needed for the rest to fit.
+    pub cpu_layers: Option<usize>,
+    /// VRAM to use, in bytes; all that is free if not given.
+    pub vram: Option<usize>,
     /// Record the passes that are repeated and replay them. Without, every kernel is launched on its own.
     pub record: bool,
 }
@@ -54,7 +61,9 @@ impl Default for Options {
             streams: 1,
             drafts: None,
             draft_window: None,
-            chunk: 1024,
+            chunk: None,
+            cpu_layers: None,
+            vram: None,
             record: true,
         }
     }
@@ -102,6 +111,7 @@ pub struct Engine {
     /// The stream and the number of tokens they belong to.
     pub(crate) logits_of: Option<(usize, usize)>,
     pub(crate) state: State,
+    pub(crate) offload: Option<Offload>,
     pub(crate) weights: Weights,
     engram: Option<EngramTable>,
     pub(crate) gpu: Gpu,
@@ -129,8 +139,8 @@ impl Engine {
     /// `progress` is called with the number of layers loaded and of all layers.
     pub fn load(model: Gguf, options: &Options, progress: &mut dyn FnMut(usize, usize)) -> Result<Self> {
         let cfg = Config::from_gguf(&model)?;
-        let &Options { kv, streams, chunk, .. } = options;
-        ensure!(chunk >= 1, "chunks of 0 tokens");
+        let &Options { kv, streams, .. } = options;
+        ensure!(options.chunk != Some(0), "chunks of 0 tokens");
         ensure!((1..=SHORT).contains(&streams), "{streams} streams (1 to {SHORT} are supported)");
         let has_head = cfg.n_layer_mtp > 0;
         let drafts = options.drafts.unwrap_or(if has_head { DRAFTS } else { 0 });
@@ -140,36 +150,54 @@ impl Engine {
         let window_ok = window % cfg.idx_block == 0 && (window == 0 || window >= 2 * cfg.idx_top_k);
         let (smallest, step) = (2 * cfg.idx_top_k, cfg.idx_block);
         ensure!(window_ok, "a draft window of {window} (at least {smallest}, in steps of {step})");
-        let least = options.context.unwrap_or(CONTEXT_STEP.min(cfg.context_length));
-        ensure!(least >= 1 && least <= cfg.context_length, "the model's context has {} positions", cfg.context_length);
+        let context = options.context.unwrap_or(1);
+        ensure!((1..=cfg.context_length).contains(&context), "the model's context has {} tokens", cfg.context_length);
 
         let tokenizer = Arc::new(Tokenizer::from_gguf(&model)?);
-        let gpu = Gpu::new(0, crate::KERNELS, Limits::default())?;
-        let free = gpu.free_vram()?;
+        let limits = Limits { vram: options.vram.unwrap_or(usize::MAX), ..Limits::default() };
+        let gpu = Gpu::new(0, crate::KERNELS, limits)?;
+        // On Windows an allocation past the VRAM does not fail but moves memory to RAM, and everything gets slow.
+        let free = || Ok::<_, anyhow::Error>(gpu.free_vram()?.min(gpu.vram().remaining()));
         let per_position = |head| streams * State::bytes_per_position(&cfg, kv, head, window);
         // a stream has its state and the copy to come back to; the first one's is in the fixed part, as are the copies
         // for taking back two drafts
-        let reserve = |head| {
+        let reserve = |chunk, head| {
             let copies = (streams - 1) * 2 + drafts.saturating_sub(DRAFTS);
             reserve(chunk) + copies * State::bytes_per_stream(&cfg, kv, false, 0)
                 + if head { streams * State::bytes_per_stream(&cfg, kv, true, window) } else { 0 }
         };
-        let needed = |head| vram_bytes(&model, &cfg, head) + reserve(head) + least * per_position(head);
-        // the drafting head is worth less than a model that fits
-        let head = drafts > 0 && (options.drafts.is_some() || needed(true) <= free);
-        // On Windows an allocation past the VRAM does not fail but moves memory to RAM, and everything gets slow.
-        ensure!(
-            needed(head) <= free,
-            "the model does not fit in VRAM: with a context of {least} it takes {} MiB, and {} MiB are free",
-            needed(head) / MIB,
-            free / MIB
-        );
-        let weights = Weights::load(&gpu, &model, &cfg, head, &mut |done| progress(done, cfg.n_layer))?;
+        let experts: Vec<usize> = (0..cfg.n_layer).map(|l| expert_bytes(&model, l)).collect();
+        let all_experts: usize = experts.iter().sum();
+        let sizes = Sizes {
+            experts: &experts,
+            rest: &|context, chunk, head| {
+                vram_bytes(&model, &cfg, head) - all_experts + reserve(chunk, head) + context * per_position(head)
+            },
+        };
+        let wishes = Wishes {
+            context: options.context,
+            chunk: options.chunk,
+            head: if options.drafts.is_some() || !has_head { Some(drafts > 0) } else { None },
+            cpu_layers: options.cpu_layers,
+        };
+        let plan = plan(&sizes, &wishes, cfg.context_length, free()?)?;
+        plan.check_ram(&experts, monopoly_cpu::free_ram())?;
+        let Plan { chunk, head, ref in_ram } = plan;
+        let buffer = match experts.iter().zip(in_ram).filter(|(_, in_ram)| **in_ram).map(|(bytes, _)| *bytes).max() {
+            Some(bytes) => Some(gpu.alloc(offload::room(bytes, 3))?),
+            None => None,
+        };
+        let to_ram = (&in_ram[..], buffer.as_ref().map_or(0, |b| b.ptr));
+        let mut weights = Weights::load(&gpu, &model, &cfg, head, to_ram, &mut |done| progress(done, cfg.n_layer))?;
+        let offload = match buffer {
+            Some(buffer) => Some(Offload::new(&gpu, &cfg, &mut weights, buffer)?),
+            None => None,
+        };
         gpu.sync()?;
         let context = match options.context {
             Some(n) => n,
             None => {
-                let room = gpu.free_vram()?.saturating_sub(reserve(head)) / per_position(head);
+                let room = free()?.saturating_sub(reserve(chunk, head)) / per_position(head);
                 (room / CONTEXT_STEP * CONTEXT_STEP).max(CONTEXT_STEP).min(cfg.context_length)
             }
         };
@@ -207,6 +235,7 @@ impl Engine {
             next: gpu.alloc(4)?,
             logits_of: None,
             state,
+            offload,
             weights,
             engram,
             gpu,
@@ -238,9 +267,18 @@ impl Engine {
         &self.tokenizer
     }
 
+    pub fn chat(&self) -> Result<Chat> {
+        Chat::new(self.tokenizer.clone())
+    }
+
     /// Tokens drafted per pass.
     pub fn drafts(&self) -> usize {
         self.drafting.as_ref().map_or(0, |d| d.count)
+    }
+
+    /// Layers whose experts are in RAM.
+    pub fn cpu_layers(&self) -> usize {
+        self.offload.as_ref().map_or(0, Offload::layers)
     }
 
     /// Process `tokens` as the next ones of a stream, in chunks. The logits after the last are then ready to choose
@@ -270,6 +308,9 @@ impl Engine {
         for chunk in tokens.chunks(chunk) {
             self.streams[stream].tokens.extend_from_slice(chunk);
             done += chunk.len();
+            if let Some(offload) = &self.offload {
+                offload.more.set((tokens.len() - done).min(self.chunk) > CPU_TOKENS);
+            }
             self.read_chunk(stream, chunk.len(), done == tokens.len())?;
             if done < tokens.len() && !reading(done) {
                 return Ok(false);
@@ -413,6 +454,7 @@ impl Engine {
 
     /// Replay `work` as it was recorded the first time, or run it.
     pub(crate) fn run(&self, key: Work, work: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.settle_experts()?;
         if !self.record || self.gpu.profiling() {
             return work();
         }
@@ -425,8 +467,19 @@ impl Engine {
         Ok(())
     }
 
+    /// Get the experts ready for a pass over a few tokens.
+    fn settle_experts(&self) -> Result<()> {
+        self.offload.as_ref().map_or(Ok(()), |o| o.settle(&self.gpu))
+    }
+
+    /// An error if the CPU failed to compute experts in a pass that is done.
+    pub(crate) fn check_experts(&self) -> Result<()> {
+        self.offload.as_ref().map_or(Ok(()), Offload::check)
+    }
+
     pub(crate) fn pass<'a>(&'a self, b: &'a Scratch, t: usize, rows: Tokens<'a>) -> Pass<'a> {
-        Pass { gpu: &self.gpu, cfg: &self.cfg, weights: &self.weights, state: &self.state, b, t, rows }
+        let offload = self.offload.as_ref();
+        Pass { gpu: &self.gpu, cfg: &self.cfg, weights: &self.weights, state: &self.state, offload, b, t, rows }
     }
 
     pub(crate) fn next_tokens<'a>(
@@ -460,6 +513,9 @@ impl Engine {
     fn run_last(&self, stream: usize, n: usize) -> Result<Pass<'_>> {
         let tokens = &self.streams[stream].tokens;
         let first = tokens.len() - n;
+        if n <= CPU_TOKENS {
+            self.settle_experts()?;
+        }
         let b = self.batch.as_ref().expect("no room for a chunk");
         self.gpu.write(b.tokens.ptr, &tokens[first..])?;
         self.gpu.write(b.position.ptr, &[first as i32])?;

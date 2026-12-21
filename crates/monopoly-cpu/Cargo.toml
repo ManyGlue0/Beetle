@@ -1,0 +1,11 @@
+[package]
+name = "monopoly-cpu"
+description = "Experts computed by the CPU"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+monopoly-core.workspace = true

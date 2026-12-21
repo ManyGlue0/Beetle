@@ -12,7 +12,7 @@ use monopoly_core::{Gguf, TensorInfo};
 use crate::{DevBuf, Gpu, HostBuf, args};
 
 /// Zero bytes kept after a matrix: the decoders' unaligned loads read up to 4 bytes past the last row.
-const PAD: usize = 16;
+pub const PAD: usize = 16;
 
 /// Most token rows of a short pass, whose products read each weight once for all of them.
 pub const SHORT: usize = 8;
@@ -47,6 +47,8 @@ pub struct Matrix {
 enum Memory {
     Vram { _buf: DevBuf },
     Pinned { _buf: HostBuf },
+    /// Somebody else has it.
+    Elsewhere,
 }
 
 impl Deref for Matrix {
@@ -58,6 +60,11 @@ impl Deref for Matrix {
 }
 
 impl Matrix {
+    /// Weights in memory that the caller keeps.
+    pub fn view(weights: Weights) -> Self {
+        Self { weights, _memory: Memory::Elsewhere }
+    }
+
     pub fn upload(gpu: &Gpu, fmt: u32, k: usize, data: &[u8]) -> Result<Self> {
         Self::stack(gpu, fmt, k, &[data])
     }

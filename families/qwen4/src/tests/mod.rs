@@ -44,7 +44,7 @@ fn silu(x: f32) -> f32 {
 }
 
 fn options(chunk: usize) -> Options {
-    Options { context: Some(256), chunk, drafts: Some(0), ..Options::default() }
+    Options { context: Some(256), chunk: Some(chunk), drafts: Some(0), ..Options::default() }
 }
 
 fn load(file: &TinyFile, options: Options) -> Engine {
@@ -117,6 +117,49 @@ fn recorded_steps_are_the_same_steps() {
         assert!(recorded.logits().unwrap() == launched.logits().unwrap());
         token = recorded.best().unwrap();
         assert_eq!(token, launched.best().unwrap());
+    }
+}
+
+/// With experts on the CPU the results are the same, but for rounding, whichever way a pass gets them.
+#[test]
+fn experts_on_the_cpu() {
+    for formats in [FUSED, PLAIN] {
+        let file = TinyFile::new(formats);
+        let tokens = prompt(200);
+        let layers = engine(&file, 64).config().n_layer;
+        let steps = |mut e: Engine| {
+            let mut all = Vec::new();
+            for &t in &tokens {
+                e.step(0, t).unwrap();
+                all.extend(e.logits().unwrap());
+            }
+            all
+        };
+        let want = steps(engine(&file, 64));
+        for cpu_layers in [1, 2, layers] {
+            let with = |options| Options { cpu_layers: Some(cpu_layers), ..options };
+            close(&format!("steps, {cpu_layers} layers"), &steps(load(&file, with(options(64)))), &want, 0.03);
+            // chunks for the CPU, for the GPU, and a prompt whose last chunk is another kind than the ones before
+            for chunk in [7, 50, 64, 150] {
+                let what = format!("chunks of {chunk}, {cpu_layers} layers");
+                let mut e = load(&file, with(options(chunk)));
+                assert_eq!(e.cpu_layers(), cpu_layers);
+                read(&mut e, &tokens[..190]);
+                close(&what, &e.logits().unwrap(), &want[189 * VOCAB..][..VOCAB], 0.05);
+                e.step(0, tokens[190]).unwrap();
+                close(&what, &e.logits().unwrap(), &want[190 * VOCAB..][..VOCAB], 0.05);
+                // stopped while the experts for the next chunk are on their way
+                e.reset(0).unwrap();
+                assert!(!e.prefill(0, &tokens, &mut |_| false).unwrap());
+                let read = e.tokens(0).len();
+                e.step(0, tokens[read]).unwrap();
+                close(&what, &e.logits().unwrap(), &want[read * VOCAB..][..VOCAB], 0.05);
+                e.check_experts().unwrap();
+            }
+            let mut e = load(&file, Options { drafts: Some(2), ..with(options(64)) });
+            let (text, _) = write(&mut e, GREEDY, &tokens[..40], 30);
+            plausible(&format!("drafts, {cpu_layers} layers"), &file, &tokens[..40], &text, 1, None);
+        }
     }
 }
 
@@ -247,16 +290,20 @@ fn streams_do_not_mix() {
     let together = |file: &TinyFile, drafts: usize, prompts: &[Vec<u32>; 3]| {
         let mut e = load(file, Options { streams: 3, drafts: Some(drafts), ..options(64) });
         let mut got = vec![Vec::new(); 3];
-        // the second one starts later, and the first one ends earlier
-        for (i, at) in [(0, 0), (2, 0), (1, 9)] {
-            while got[0].len() < at {
-                e.decode(&[rows[0], rows[2]], &mut |i, token| {
-                    got[i * 2].push(token);
+        // The others start while the first one writes: alone, when a pass over its next drafts is already on its way,
+        // and together with another one.
+        let mut begun: Vec<usize> = Vec::new();
+        for (i, at) in [(0, 0), (2, 5), (1, 9)] {
+            while !begun.is_empty() && got[0].len() < at {
+                let rows: Vec<Row> = begun.iter().map(|&i| rows[i]).collect();
+                e.decode(&rows, &mut |row, token| {
+                    got[begun[row]].push(token);
                     true
                 })
                 .unwrap();
             }
             got[i].push(e.begin(rows[i], &prompts[i], true, &mut |_| true).unwrap().unwrap().token);
+            begun.push(i);
         }
         loop {
             let left: Vec<usize> = (0..3).filter(|&i| got[i].len() < n).collect();

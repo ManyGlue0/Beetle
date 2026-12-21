@@ -13,6 +13,7 @@ use monopoly_cuda::ops::{self, Matrix, Q8, Routed, Rows, SharedExpert, Weights a
 use monopoly_cuda::{DevBuf, Gpu, args};
 
 use crate::config::Config;
+use crate::offload::{CPU_TOKENS, Offload};
 use crate::state::{HeadScratch, LayerState, PerStream, SCORE_ROWS, Scratch, Slots, State, max_cells};
 use crate::weights::{Attention, DeltaNet, EngramWeights, Head, Layer, Mix, Mixer, Moe, Weights};
 
@@ -35,6 +36,7 @@ pub struct Pass<'a> {
     pub cfg: &'a Config,
     pub weights: &'a Weights,
     pub state: &'a State,
+    pub offload: Option<&'a Offload>,
     pub b: &'a Scratch,
     /// Tokens.
     pub t: usize,
@@ -199,7 +201,7 @@ impl Pass<'_> {
         }
         // the router quantizes for itself when decoding
         self.mix(&layer.mix_moe, 0, self.t, Pending::Output, !self.single())?;
-        self.moe(&layer.moe)
+        self.moe(l, &layer.moe)
     }
 
     /// y = W x of every token for a quantized W, from the activations in `b.q8`.
@@ -553,7 +555,7 @@ impl Pass<'_> {
 
     // ---- experts
 
-    fn moe(&self, w: &Moe) -> Result<()> {
+    fn moe(&self, l: usize, w: &Moe) -> Result<()> {
         let (b, c, gpu, t, q) = (self.b, self.cfg, self.gpu, self.t, self.b.q8.q8());
         let (d, ff, used) = (c.n_embd, c.n_ff_exp, c.n_expert_used);
         let (n_expert, router) = (c.n_expert as i32, &w.router);
@@ -567,6 +569,16 @@ impl Pass<'_> {
             gpu.launch("qw_route", t, 32, args![
                 b.router.ptr, router.n as i32, b.ids.ptr, b.shares.ptr, n_expert, used as i32,
             ])?;
+        }
+        let offload = self.offload.filter(|o| o.holds(l));
+        if let Some(offload) = offload.filter(|o| o.on_cpu(l, t)) {
+            offload.compute(gpu, l, t, q, b.ids.ptr, b.experts.ptr)?;
+            return self.shared_expert(w);
+        }
+        // the experts for a pass over a few tokens are in place already
+        let offload = offload.filter(|_| t > CPU_TOKENS);
+        if let Some(offload) = offload {
+            offload.fetch(gpu, l)?;
         }
         let groups = if self.single() {
             None
@@ -602,7 +614,25 @@ impl Pass<'_> {
         gpu.launch("qw_swiglu", (rows * ff).div_ceil(256), 256, args![
             b.gate_up.ptr, q.values, q.scales, rows as i32, ff as i32,
         ])?;
-        experts(&w.down, &w.shared_down, true, Rows { ptr: b.experts.ptr, stride: d })
+        experts(&w.down, &w.shared_down, true, Rows { ptr: b.experts.ptr, stride: d })?;
+        offload.map_or(Ok(()), |o| o.fetch_next(gpu, l))
+    }
+
+    /// The shared expert alone, whose outputs follow those of the routed ones.
+    fn shared_expert(&self, w: &Moe) -> Result<()> {
+        let (b, c, gpu, t, q) = (self.b, self.cfg, self.gpu, self.t, self.b.q8.q8());
+        let (d, ff) = (c.n_embd, c.n_ff_exp);
+        let product = |w: &Matrix, y: Rows| match self.single() {
+            true => ops::matvec(gpu, w, 0, q, y.ptr, false),
+            false => ops::matmul(gpu, w, q, y, t, Some(&b.parts)),
+        };
+        for (i, (_, shared)) in w.gate_up.iter().enumerate() {
+            product(shared, Rows { ptr: at(&b.gate_up, i * ff), stride: 2 * ff })?;
+        }
+        gpu.launch("qw_swiglu", (t * ff).div_ceil(256), 256, args![
+            b.gate_up.ptr, q.values, q.scales, t as i32, ff as i32,
+        ])?;
+        product(&w.shared_down, Rows { ptr: at(&b.experts, t * c.n_expert_used * d), stride: d })
     }
 
     // ---- engram
