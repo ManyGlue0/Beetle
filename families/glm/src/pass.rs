@@ -6,7 +6,7 @@
 
 use anyhow::{Result, ensure};
 use monopoly_core::{Gguf, codecs};
-use monopoly_cuda::Gpu;
+use monopoly_cuda::{Gpu, PerStream};
 use monopoly_cuda::ops::{Rows, Weights as Matrix};
 use monopoly_store::{Fetch, Store};
 
@@ -282,7 +282,7 @@ impl<'a> Pass<'a> {
         self.product(&w.latent, x, latent, t)?;
         self.norm(latent, w.latent_norm, latent, t, LATENT)?;
         // as many bytes per position in each
-        let place = |all: &crate::state::PerStream| all.of(s) + (at * (all.part / self.state.shape.positions)) as u64;
+        let place = |all: &PerStream| all.of(s) + (at * (all.part / self.state.shape.positions)) as u64;
         match scales {
             Some(scales) => ops::to_q8(gpu, latent, place(latents), place(scales), t * LATENT)?,
             None => ops::to_f16(gpu, latent, place(latents), t * LATENT)?,
