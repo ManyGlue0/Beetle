@@ -3,8 +3,10 @@
 use std::fmt;
 use std::ops::Range;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
+use base64::Engine as _;
 use serde_json::{Map, Value};
 
 use crate::Tokenizer;
@@ -22,12 +24,21 @@ pub enum Role {
 pub struct Message {
     pub role: Role,
     pub text: String,
+    pub images: Vec<ImageFile>,
     /// What the assistant thought before its answer.
     pub reasoning: String,
     /// The tools the assistant called.
     pub calls: Vec<ToolCall>,
     /// The call a tool result answers.
     pub call_id: Option<String>,
+}
+
+/// An image in a message.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImageFile {
+    /// Where it is in the text, in bytes.
+    pub at: usize,
+    pub data: Arc<[u8]>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -39,7 +50,14 @@ pub struct ToolCall {
 
 impl Message {
     pub fn new(role: Role, text: impl Into<String>) -> Self {
-        Self { role, text: text.into(), reasoning: String::new(), calls: Vec::new(), call_id: None }
+        Self {
+            role,
+            text: text.into(),
+            images: Vec::new(),
+            reasoning: String::new(),
+            calls: Vec::new(),
+            call_id: None,
+        }
     }
 
     /// A message as the OpenAI API writes it.
@@ -59,25 +77,49 @@ impl Message {
             _ => bail!("tool_calls is not a list"),
         };
         let call_id = m["tool_call_id"].as_str().map(str::to_owned);
-        Ok(Self { role, text: text(&m["content"])?, reasoning: text(reasoning)?, calls, call_id })
+        let (text, images) = content(&m["content"])?;
+        ensure!(images.is_empty() || role != Role::Assistant, "an image in an answer");
+        let (reasoning, in_reasoning) = content(reasoning)?;
+        ensure!(in_reasoning.is_empty(), "an image in the reasoning");
+        Ok(Self { role, text, images, reasoning, calls, call_id })
     }
 }
 
-/// The text of a message's content: a string or a list of parts.
-fn text(content: &Value) -> Result<String> {
-    match content {
-        Value::Null => Ok(String::new()),
-        Value::String(s) => Ok(s.clone()),
-        Value::Array(parts) => parts
-            .iter()
-            .map(|part| match (part, part["type"].as_str()) {
-                (Value::String(s), _) => Ok(s.as_str()),
-                (_, None | Some("text" | "input_text")) => part["text"].as_str().context("a text part without text"),
-                (_, Some(kind)) => bail!("content of type `{kind}` is not supported"),
-            })
-            .collect(),
+/// The text and the images of a message's content: a string or a list of parts.
+fn content(content: &Value) -> Result<(String, Vec<ImageFile>)> {
+    let parts = match content {
+        Value::Null => return Ok(Default::default()),
+        Value::String(s) => return Ok((s.clone(), Vec::new())),
+        Value::Array(parts) => parts,
         _ => bail!("content is neither text nor a list of parts"),
+    };
+    let (mut text, mut images) = (String::new(), Vec::new());
+    for part in parts {
+        match (part, part["type"].as_str()) {
+            (Value::String(s), _) => text += s,
+            (_, None | Some("text" | "input_text")) => {
+                text += part["text"].as_str().context("a text part without text")?;
+            }
+            (_, Some("image_url" | "input_image" | "image")) => {
+                images.push(ImageFile { at: text.len(), data: image(part)?.into() });
+            }
+            (_, Some(kind)) => bail!("content of type `{kind}` is not supported"),
+        }
     }
+    Ok((text, images))
+}
+
+/// The file in an image part. It has to be in the request itself: fetching whatever a client names would let it reach
+/// machines that only this one can.
+fn image(part: &Value) -> Result<Vec<u8>> {
+    let place = [&part["image_url"], &part["image"], &part["url"]].into_iter().find(|v| !v.is_null());
+    let place = place.context("an image part without an image_url")?;
+    let url = place["url"].as_str().or(place.as_str()).context("an image_url without a url")?;
+    let data = url.strip_prefix("data:").context("an image that is not a data: URL; others are not fetched")?;
+    let (kind, data) = data.split_once(',').context("a data: URL without data")?;
+    ensure!(kind.ends_with(";base64"), "a data: URL that is not in base64");
+    let data: String = data.split_ascii_whitespace().collect();
+    base64::engine::general_purpose::STANDARD.decode(data).context("the base64 of an image")
 }
 
 impl ToolCall {
@@ -152,6 +194,8 @@ pub enum Event {
 pub struct Prompt {
     pub text: String,
     pub literal: Vec<Range<usize>>,
+    /// The files of the images. The text has a placeholder for each.
+    pub images: Vec<Arc<[u8]>>,
 }
 
 impl Prompt {
@@ -167,6 +211,19 @@ impl Prompt {
         self.literal.push(start..self.text.len());
     }
 
+    /// The text of a message with `placeholder` where its images are.
+    pub fn content(&mut self, m: &Message, placeholder: &str) {
+        let mut done = 0;
+        for image in &m.images {
+            self.words(&m.text[done..image.at]);
+            self.format(placeholder);
+            self.images.push(image.data.clone());
+            done = image.at;
+        }
+        self.words(&m.text[done..]);
+    }
+
+    /// Of the text; an image still has one token.
     pub fn tokens(&self, tokenizer: &Tokenizer) -> Result<Vec<u32>> {
         tokenizer.encode_prompt(&self.text, &self.literal)
     }
@@ -237,11 +294,33 @@ mod tests {
             json!({"content": "x"}),
             json!({"role": "king", "content": "x"}),
             json!({"role": "user", "content": 5}),
-            json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}),
+            json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "http://x/y.png"}}]}),
+            json!({"role": "user", "content": [{"type": "image_url", "image_url": "data:image/png;base64,?"}]}),
+            json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png,abc"}}]}),
+            json!({"role": "user", "content": [{"type": "image_url"}]}),
+            json!({"role": "assistant", "content": [{"type": "image", "image": "data:image/png;base64,YWJj"}]}),
+            json!({"role": "user", "content": [{"type": "input_audio"}]}),
             json!({"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": "[1]"}}]}),
         ] {
             assert!(Message::from_json(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn images_in_messages() {
+        let url = "data:image/png;base64,YWJj";
+        let m = Message::from_json(&json!({"role": "user", "content": [
+            {"type": "text", "text": "é"}, {"type": "image_url", "image_url": {"url": url}},
+            {"type": "text", "text": "b"}, {"type": "input_image", "image_url": url},
+        ]}))
+        .unwrap();
+        let file = |at| ImageFile { at, data: b"abc"[..].into() };
+        assert_eq!((m.text.as_str(), &m.images[..]), ("éb", &[file(2), file(3)][..]));
+        let mut p = Prompt::default();
+        p.format("<user>");
+        p.content(&m, "<image>");
+        assert_eq!((p.text.as_str(), p.images.len()), ("<user>é<image>b<image>", 2));
+        assert_eq!(p.literal, [6..8, 15..16, 23..23]);
     }
 
     #[test]

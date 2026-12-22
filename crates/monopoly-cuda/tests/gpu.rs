@@ -125,7 +125,7 @@ fn copies_beside_the_launches() {
     let (side, bytes) = (gpu.side_copy().unwrap(), 8 << 20);
     let sources: Vec<_> = (1..4u8)
         .map(|v| {
-            let buf = gpu.alloc_pinned(bytes).unwrap();
+            let buf = if v == 2 { gpu.alloc_host(bytes) } else { gpu.alloc_pinned(bytes) }.unwrap();
             // SAFETY: the buffer is that long and new
             unsafe { buf.ptr.write_bytes(v, bytes) };
             buf

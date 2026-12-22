@@ -21,8 +21,10 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use monopoly_core::Tokenizer;
 use monopoly_core::chat::{Effort, Event, Message, Prompt, Role, ToolCall, Utf8Stream, python_json};
-use monopoly_runtime::{AnswerParser, ChatFormat, Markers};
+use monopoly_runtime::{AnswerParser, ChatFormat, ImageReader, Markers};
 use serde_json::{Map, Value, json};
+
+use crate::vision::Reader;
 
 const TOOLS: &str = "
 
@@ -45,14 +47,18 @@ If you choose to call a function, use exactly this format:
 </function>
 </tool_call>";
 
+const IMAGE: &str = "<|vision_start|><|image_pad|><|vision_end|>";
+
 pub struct Chat {
     tokenizer: Arc<Tokenizer>,
+    images: Option<Reader>,
     markers: Markers,
     call_end: u32,
 }
 
 impl Chat {
-    pub fn new(tokenizer: Arc<Tokenizer>) -> Result<Self> {
+    /// `images`: how the model takes images, if it does.
+    pub fn new(tokenizer: Arc<Tokenizer>, images: Option<Reader>) -> Result<Self> {
         let id = |s: &str| tokenizer.id(s).with_context(|| format!("the tokenizer has no {s}"));
         let markers = Markers {
             think: id("<think>")?,
@@ -60,7 +66,7 @@ impl Chat {
             call: id("<tool_call>")?,
             ends: vec![id("<|im_end|>")?, id("<|endoftext|>")?],
         };
-        Ok(Self { call_end: id("</tool_call>")?, markers, tokenizer })
+        Ok(Self { call_end: id("</tool_call>")?, markers, images, tokenizer })
     }
 }
 
@@ -96,6 +102,10 @@ impl ChatFormat for Chat {
 
     fn markers(&self) -> &Markers {
         &self.markers
+    }
+
+    fn images(&self) -> Option<&dyn ImageReader> {
+        self.images.as_ref().map(|reader| reader as _)
     }
 }
 
@@ -151,11 +161,11 @@ fn write_messages(p: &mut Prompt, messages: &[Message]) {
         match m.role {
             Role::System | Role::User => {
                 p.format(if m.role == Role::User { "<|im_start|>user\n" } else { "<|im_start|>system\n" });
-                p.words(&m.text);
+                p.content(m, IMAGE);
             }
             Role::Tool => {
                 p.format("<|im_start|>tool\n");
-                p.words(&m.text);
+                p.content(m, IMAGE);
                 p.format("\n");
             }
             Role::Assistant => {

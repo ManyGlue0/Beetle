@@ -6,16 +6,19 @@
 
 use anyhow::{Context, Result, ensure};
 use monopoly_cuda::DevBuf;
-use monopoly_runtime::{Begun, Drafted, Model, Row};
+use monopoly_runtime::{Begun, Drafted, ImageReader, Input, Model, Placed, Row};
 
 use crate::draft::Rarity;
 use crate::engine::{Engine, Work, choose_allowed};
 use crate::pass::Tokens;
+use crate::vision::Span;
 
 #[derive(Default)]
 pub struct Stream {
     /// The tokens read.
     pub tokens: Vec<u32>,
+    /// The images among them. When reading was stopped, some can be past the last token.
+    images: Vec<Span>,
     /// The token given last, which is not read yet.
     pub next: Option<u32>,
     /// Drafts after that one; the pass over them all has been started.
@@ -27,6 +30,15 @@ pub struct Stream {
     pub rarity: Rarity,
 }
 
+fn spans(prompt: &Input) -> impl Iterator<Item = Span> {
+    prompt.images.iter().map(|Placed { first, image }| Span {
+        first: *first,
+        columns: image.columns,
+        rows: image.rows,
+        hash: image.hash,
+    })
+}
+
 impl Engine {
     /// Start a new sequence.
     pub fn reset(&mut self, stream: usize) -> Result<()> {
@@ -34,6 +46,9 @@ impl Engine {
         let state = &mut self.streams[stream];
         state.tokens.clear();
         (state.next, state.copied) = (None, 0);
+        if !std::mem::take(&mut state.images).is_empty() {
+            self.state.place_images(&self.gpu, &self.cfg, stream, &[])?;
+        }
         self.leave_step();
         // positions not written yet are never read, so only the recurrent state is cleared
         for (piece, bytes) in self.state.recurrent(&self.cfg, stream, false) {
@@ -83,26 +98,50 @@ impl Engine {
         Ok(())
     }
 
+    /// Whether the first `n` tokens of a stream, of which there are some, are the first ones of `prompt`.
+    fn agrees(&self, stream: usize, n: usize, prompt: &Input) -> bool {
+        let Stream { tokens, images, .. } = &self.streams[stream];
+        // the tokens of all images are the same
+        let known = images.iter().copied().filter(|image| image.first < n);
+        n > 0 && prompt.tokens.starts_with(&tokens[..n]) && known.eq(spans(prompt).filter(|image| image.first < n))
+    }
+
     /// Whether a stream can go on from its last token to `prompt`.
-    fn goes_on(&self, stream: usize, prompt: &[u32]) -> bool {
-        let tokens = &self.streams[stream].tokens;
+    fn goes_on(&self, stream: usize, prompt: &Input) -> bool {
+        let n = self.streams[stream].tokens.len();
         // with nothing left to read, the logits must be there
-        let n = tokens.len();
-        n > 0 && prompt.starts_with(tokens) && (n < prompt.len() || self.logits_of == Some((stream, n)))
+        self.agrees(stream, n, prompt) && (n < prompt.len() || self.logits_of == Some((stream, n)))
     }
 
     /// Bring a stream to a prefix of `prompt`, the longest it still knows. Returns its length.
-    fn rewind(&mut self, stream: usize, prompt: &[u32]) -> Result<usize> {
+    fn rewind(&mut self, stream: usize, prompt: &Input) -> Result<usize> {
         let copied = self.streams[stream].copied;
         if self.goes_on(stream, prompt) {
             return Ok(self.streams[stream].tokens.len());
         }
-        if copied > 0 && prompt.starts_with(&self.streams[stream].tokens[..copied]) {
+        if self.agrees(stream, copied, prompt) {
             self.restore(stream)?;
             return Ok(copied);
         }
         self.reset(stream)?;
         Ok(0)
+    }
+
+    /// Whether the images of a prompt are where it says.
+    fn check_images(&self, prompt: &Input) -> Result<()> {
+        if prompt.images.is_empty() {
+            return Ok(());
+        }
+        let reader = self.images().context("the model was loaded without its image encoder")?;
+        let mut end = 0;
+        for image in spans(prompt) {
+            let tokens = prompt.tokens.get(image.first..image.end());
+            let placeholders = |tokens: &[u32]| tokens.iter().all(|&t| t == reader.placeholder());
+            let ok = image.first >= end && image.end() > image.first && tokens.is_some_and(placeholders);
+            ensure!(ok, "there are no places for the image at token {}", image.first);
+            end = image.end();
+        }
+        Ok(())
     }
 
     /// One token of several streams in one pass.
@@ -175,18 +214,18 @@ impl Model for Engine {
         &self.streams[stream].tokens
     }
 
-    fn reusable(&self, stream: usize, prompt: &[u32]) -> usize {
+    fn reusable(&self, stream: usize, prompt: &Input) -> usize {
         let state = &self.streams[stream];
         if self.goes_on(stream, prompt) {
             return state.tokens.len();
         }
-        if prompt.starts_with(&state.tokens[..state.copied]) { state.copied } else { 0 }
+        if self.agrees(stream, state.copied, prompt) { state.copied } else { 0 }
     }
 
     fn begin(
         &mut self,
         row: Row,
-        prompt: &[u32],
+        prompt: &Input,
         keep: bool,
         reading: &mut dyn FnMut(usize) -> bool,
     ) -> Result<Option<Begun>> {
@@ -195,11 +234,20 @@ impl Model for Engine {
         ensure!(!prompt.is_empty(), "an empty prompt");
         let context = self.state.positions;
         ensure!(prompt.len() <= context, "the prompt has {} tokens and the context {context}", prompt.len());
+        self.check_images(prompt)?;
         self.settle(s)?;
         self.streams[s].next = None;
         let reused = self.rewind(s, prompt)?;
-        if reused < prompt.len() && !self.prefill(s, &prompt[reused..], &mut |n| reading(reused + n))? {
-            return Ok(None);
+        let images: Vec<Span> = spans(prompt).collect();
+        if self.streams[s].images != images {
+            self.state.place_images(&self.gpu, &self.cfg, s, &images)?;
+            self.streams[s].images = images;
+        }
+        if reused < prompt.len() {
+            let rows = self.encode_images(&prompt.images, reused)?;
+            if !self.prefill_with(s, &prompt.tokens[reused..], &rows, &mut |n| reading(reused + n))? {
+                return Ok(None);
+            }
         }
         if keep && self.streams[s].copied != prompt.len() {
             self.save(s)?;

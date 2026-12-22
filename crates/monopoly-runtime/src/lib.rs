@@ -1,7 +1,9 @@
 //! What a family of models implements, and what everything that uses models is written against.
 
 mod chat;
+mod image;
 mod model;
 
 pub use chat::{AnswerParser, ChatFormat, Markers};
+pub use image::{Image, ImageReader, Input, Placed, Prepared};
 pub use model::{Begun, Drafted, Model, Row};

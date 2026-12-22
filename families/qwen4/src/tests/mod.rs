@@ -2,6 +2,7 @@
 
 mod kernels;
 mod tiny;
+mod vision;
 
 use monopoly_core::Sampling;
 use monopoly_core::codecs::{dequant_row, quant_q8_1, row_bytes};
@@ -67,7 +68,7 @@ const GREEDY: Row = Row { stream: 0, sampling: &Sampling::GREEDY, allowed: None,
 
 /// `n` tokens after `prompt`, and how many of its tokens did not have to be read.
 fn write(e: &mut Engine, row: Row, prompt: &[u32], n: usize) -> (Vec<u32>, usize) {
-    let begun = e.begin(row, prompt, true, &mut |_| true).unwrap().unwrap();
+    let begun = e.begin(row, &prompt.into(), true, &mut |_| true).unwrap().unwrap();
     let mut tokens = vec![begun.token];
     while tokens.len() < n {
         e.decode(&[Row { most: n - tokens.len(), ..row }], &mut |_, token| {
@@ -220,7 +221,7 @@ fn wrong_drafts_leave_no_trace() {
             let start = prompt(length);
             let (right, _) = write(&mut plain, GREEDY, &start, n + 2);
             for accepted in 0..=n {
-                let begun = e.begin(GREEDY, &start, false, &mut |_| true).unwrap().unwrap();
+                let begun = e.begin(GREEDY, &start[..].into(), false, &mut |_| true).unwrap().unwrap();
                 assert_eq!(begun.token, right[0]);
                 let mut drafts = right[1..=n].to_vec();
                 drafts[accepted..].iter_mut().for_each(|t| *t ^= 1);
@@ -287,8 +288,9 @@ fn streams_do_not_mix() {
         Row { stream: 1, allowed: Some(&allowed), ..GREEDY },
     ];
     let n = 24;
-    let together = |file: &TinyFile, drafts: usize, prompts: &[Vec<u32>; 3]| {
-        let mut e = load(file, Options { streams: 3, drafts: Some(drafts), ..options(64) });
+    let together = |file: &TinyFile, (drafts, cpu_layers): (usize, usize), prompts: &[Vec<u32>; 3]| {
+        let cpu_layers = Some(cpu_layers);
+        let mut e = load(file, Options { streams: 3, drafts: Some(drafts), cpu_layers, ..options(64) });
         let mut got = vec![Vec::new(); 3];
         // The others start while the first one writes: alone, when a pass over its next drafts is already on its way,
         // and together with another one.
@@ -302,7 +304,7 @@ fn streams_do_not_mix() {
                 })
                 .unwrap();
             }
-            got[i].push(e.begin(rows[i], &prompts[i], true, &mut |_| true).unwrap().unwrap().token);
+            got[i].push(e.begin(rows[i], &prompts[i][..].into(), true, &mut |_| true).unwrap().unwrap().token);
             begun.push(i);
         }
         loop {
@@ -320,11 +322,11 @@ fn streams_do_not_mix() {
     };
     for formats in [FUSED, PLAIN] {
         let file = TinyFile::new(formats);
-        for drafts in [0, 2] {
+        for drafts in [(0, 0), (2, 0), (0, 3), (2, 2)] {
             let prompts = [prompt(12), prompt(50), prompt(33)[3..].to_vec()];
             let got = together(&file, drafts, &prompts);
             for (i, row) in rows.iter().enumerate() {
-                let what = format!("row {i} with {drafts} drafts");
+                let what = format!("row {i} with {drafts:?} drafts and layers on the CPU");
                 assert_eq!(got[i].len(), n, "{what}");
                 plausible(&what, &file, &prompts[i], &got[i], if i == 1 { 3 } else { 1 }, row.allowed);
                 // with other neighbours the same passes give the same tokens, to the last bit
@@ -345,7 +347,7 @@ fn prompts_go_on_from_what_is_known() {
         let mut e = load(&file, Options { drafts: Some(drafts), ..options(64) });
         let mut write = |prompt: &[u32], known: usize| {
             let what = format!("{} tokens with {drafts} drafts", prompt.len());
-            assert_eq!(e.reusable(0, prompt), known, "{what}");
+            assert_eq!(e.reusable(0, &prompt.into()), known, "{what}");
             let (tokens, reused) = write(&mut e, GREEDY, prompt, 10);
             assert_eq!(reused, known, "{what}");
             plausible(&what, &file, prompt, &tokens, 1, None);
@@ -372,7 +374,7 @@ fn reading_can_be_stopped() {
     let mut e = engine(&file, 16);
     let tokens = prompt(60);
     let mut seen = Vec::new();
-    let stopped = e.begin(GREEDY, &tokens, true, &mut |n| {
+    let stopped = e.begin(GREEDY, &tokens[..].into(), true, &mut |n| {
         seen.push(n);
         n < 32
     });

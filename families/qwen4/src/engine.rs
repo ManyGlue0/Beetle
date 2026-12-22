@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
@@ -10,16 +11,18 @@ use monopoly_core::sampling::{Rng, Sampling, sample};
 use monopoly_core::{Gguf, Tokenizer};
 use monopoly_cuda::sampler::Sampler;
 use monopoly_cuda::{DevBuf, Gpu, Graph, Limits};
+use monopoly_runtime::Placed;
 
 use crate::chat::Chat;
 use crate::config::Config;
 use crate::draft::Drafting;
 use crate::kv::KvFormats;
 use crate::offload::{self, CPU_TOKENS, Offload};
-use crate::pass::{Pass, Tokens};
+use crate::pass::{ImageRows, Pass, Tokens};
 use crate::plan::{Plan, Sizes, Wishes, plan};
 use crate::state::{Scratch, Shape, State};
 use crate::stream::Stream;
+use crate::vision::{Reader, Vision};
 use crate::weights::{ENGRAM_TABLE, Weights, expert_bytes, vram_bytes};
 
 const MIB: usize = 1 << 20;
@@ -47,6 +50,8 @@ pub struct Options {
     pub chunk: Option<usize>,
     /// Layers whose experts stay in RAM; if not given, as few as needed for the rest to fit.
     pub cpu_layers: Option<usize>,
+    /// The file with the image encoder; without it there are no images.
+    pub images: Option<PathBuf>,
     /// VRAM to use, in bytes; all that is free if not given.
     pub vram: Option<usize>,
     /// Record the passes that are repeated and replay them. Without, every kernel is launched on its own.
@@ -63,6 +68,7 @@ impl Default for Options {
             draft_window: None,
             chunk: None,
             cpu_layers: None,
+            images: None,
             vram: None,
             record: true,
         }
@@ -112,6 +118,7 @@ pub struct Engine {
     pub(crate) logits_of: Option<(usize, usize)>,
     pub(crate) state: State,
     pub(crate) offload: Option<Offload>,
+    vision: Option<Vision>,
     pub(crate) weights: Weights,
     engram: Option<EngramTable>,
     pub(crate) gpu: Gpu,
@@ -155,9 +162,11 @@ impl Engine {
 
         let tokenizer = Arc::new(Tokenizer::from_gguf(&model)?);
         let limits = Limits { vram: options.vram.unwrap_or(usize::MAX), ..Limits::default() };
-        let gpu = Gpu::new(0, crate::KERNELS, limits)?;
+        let gpu = crate::gpu(limits)?;
         // On Windows an allocation past the VRAM does not fail but moves memory to RAM, and everything gets slow.
         let free = || Ok::<_, anyhow::Error>(gpu.free_vram()?.min(gpu.vram().remaining()));
+        let vision = options.images.as_ref().map(|path| Vision::load(&gpu, path, &cfg)).transpose()?;
+        gpu.sync()?;
         let per_position = |head| streams * State::bytes_per_position(&cfg, kv, head, window);
         // a stream has its state and the copy to come back to; the first one's is in the fixed part, as are the copies
         // for taking back two drafts
@@ -219,6 +228,7 @@ impl Engine {
         };
         let state = State::new(&gpu, &cfg, Shape { kv, positions, streams, head, window })?;
         let batches = weights.batches();
+        ensure!(batches || vision.is_none(), "images need formats with batched kernels, which not all weights have");
         Ok(Self {
             graphs: RefCell::default(),
             batch: None,
@@ -236,6 +246,7 @@ impl Engine {
             logits_of: None,
             state,
             offload,
+            vision,
             weights,
             engram,
             gpu,
@@ -268,7 +279,12 @@ impl Engine {
     }
 
     pub fn chat(&self) -> Result<Chat> {
-        Chat::new(self.tokenizer.clone())
+        Chat::new(self.tokenizer.clone(), self.images().cloned())
+    }
+
+    /// How images are prepared, if the encoder is loaded.
+    pub fn images(&self) -> Option<&Reader> {
+        self.vision.as_ref().map(|v| &v.reader)
     }
 
     /// Tokens drafted per pass.
@@ -288,6 +304,17 @@ impl Engine {
         &mut self,
         stream: usize,
         tokens: &[u32],
+        reading: &mut dyn FnMut(usize) -> bool,
+    ) -> Result<bool> {
+        self.prefill_with(stream, tokens, &[], reading)
+    }
+
+    /// `prefill` with the embeddings of the images among the tokens.
+    pub(crate) fn prefill_with(
+        &mut self,
+        stream: usize,
+        tokens: &[u32],
+        images: &[ImageRows],
         reading: &mut dyn FnMut(usize) -> bool,
     ) -> Result<bool> {
         self.check(stream, tokens)?;
@@ -311,7 +338,7 @@ impl Engine {
             if let Some(offload) = &self.offload {
                 offload.more.set((tokens.len() - done).min(self.chunk) > CPU_TOKENS);
             }
-            self.read_chunk(stream, chunk.len(), done == tokens.len())?;
+            self.read_chunk(stream, chunk.len(), images, done == tokens.len())?;
             if done < tokens.len() && !reading(done) {
                 return Ok(false);
             }
@@ -321,8 +348,8 @@ impl Engine {
     }
 
     /// The last `n` tokens of a stream as a chunk, through the drafting head too. `last`: with logits.
-    fn read_chunk(&self, stream: usize, n: usize, last: bool) -> Result<()> {
-        let pass = self.run_last(stream, n)?;
+    fn read_chunk(&self, stream: usize, n: usize, images: &[ImageRows], last: bool) -> Result<()> {
+        let pass = self.run_last(stream, n, images)?;
         let Some(head) = self.weights.head.as_ref().filter(|_| self.drafting.is_some()) else {
             if last {
                 pass.last_logits(self.logits.ptr)?;
@@ -362,7 +389,7 @@ impl Engine {
         let mut all = Vec::with_capacity(tokens.len() * n);
         for chunk in tokens.chunks(rows) {
             self.streams[0].tokens.extend_from_slice(chunk);
-            self.run_last(0, chunk.len())?.all_logits(logits.ptr)?;
+            self.run_last(0, chunk.len(), &[])?.all_logits(logits.ptr)?;
             all.extend(self.gpu.read::<f32>(logits.ptr, chunk.len() * n)?);
         }
         Ok(all)
@@ -479,7 +506,8 @@ impl Engine {
 
     pub(crate) fn pass<'a>(&'a self, b: &'a Scratch, t: usize, rows: Tokens<'a>) -> Pass<'a> {
         let offload = self.offload.as_ref();
-        Pass { gpu: &self.gpu, cfg: &self.cfg, weights: &self.weights, state: &self.state, offload, b, t, rows }
+        let (gpu, cfg, weights, state) = (&self.gpu, &self.cfg, &self.weights, &self.state);
+        Pass { gpu, cfg, weights, state, offload, b, t, rows, images: &[] }
     }
 
     pub(crate) fn next_tokens<'a>(
@@ -497,6 +525,22 @@ impl Engine {
         (self.stepped, self.staged, self.logits_of) = (None, None, None);
     }
 
+    /// The embeddings of the images of a prompt that are not wholly within its first `known` tokens.
+    pub(crate) fn encode_images(&mut self, images: &[Placed], known: usize) -> Result<Vec<ImageRows>> {
+        let new = images.iter().filter(|p| p.first + p.image.tokens() > known);
+        if new.clone().next().is_none() {
+            return Ok(Vec::new());
+        }
+        let vision = self.vision.as_ref().context("the model was loaded without its image encoder")?;
+        // the encoder's scratch takes the place of the one for chunks
+        self.batch = None;
+        self.gpu.sync()?;
+        let encode = |p: &Placed| Ok(ImageRows { first: p.first, values: vision.encode(&self.gpu, &p.image)? });
+        let rows = new.map(encode).collect::<Result<_>>()?;
+        self.gpu.sync()?;
+        Ok(rows)
+    }
+
     /// Make room for chunks of `tokens`.
     fn ensure_batch(&mut self, tokens: usize) -> Result<()> {
         // a scratch for one token would select the kernels for decoding
@@ -510,7 +554,7 @@ impl Engine {
     }
 
     /// Run the last `n` tokens of a stream through the layers as a chunk.
-    fn run_last(&self, stream: usize, n: usize) -> Result<Pass<'_>> {
+    fn run_last<'a>(&'a self, stream: usize, n: usize, images: &'a [ImageRows]) -> Result<Pass<'a>> {
         let tokens = &self.streams[stream].tokens;
         let first = tokens.len() - n;
         if n <= CPU_TOKENS {
@@ -519,7 +563,7 @@ impl Engine {
         let b = self.batch.as_ref().expect("no room for a chunk");
         self.gpu.write(b.tokens.ptr, &tokens[first..])?;
         self.gpu.write(b.position.ptr, &[first as i32])?;
-        let pass = self.next_tokens(b, stream, n, Some(first));
+        let pass = Pass { images, ..self.next_tokens(b, stream, n, Some(first)) };
         pass.before_engram()?;
         self.write_engram(b, self.positions(stream, first, n))?;
         pass.after_engram()?;
@@ -562,7 +606,9 @@ impl Engine {
 }
 
 /// VRAM to leave free for what does not grow with the context: the scratch, a stream's copies, the recorded passes and
-/// the allocator's slack.
+/// the allocator's slack. Windows moves memory out to RAM before the last of it is used: with 300 MiB left free a step
+/// took a third longer, with 400 MiB no longer.
 fn reserve(chunk: usize) -> usize {
-    472 * MIB + chunk.max(64) * (504 << 10)
+    let fixed = if cfg!(windows) { 728 } else { 472 };
+    fixed * MIB + chunk.max(64) * (504 << 10)
 }

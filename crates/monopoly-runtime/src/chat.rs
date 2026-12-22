@@ -4,6 +4,8 @@ use anyhow::Result;
 use monopoly_core::chat::{Effort, Event, Message, Prompt};
 use serde_json::Value;
 
+use crate::ImageReader;
+
 /// Tokens with a meaning of their own in an answer.
 #[derive(Clone, Debug)]
 pub struct Markers {
@@ -45,6 +47,9 @@ pub trait ChatFormat: Send + Sync {
     fn parser(&self, tools: &[Value], effort: Effort) -> Box<dyn AnswerParser>;
 
     fn markers(&self) -> &Markers;
+
+    /// How it takes images, if the model was loaded with its image encoder.
+    fn images(&self) -> Option<&dyn ImageReader>;
 }
 
 /// Reads an answer token by token.

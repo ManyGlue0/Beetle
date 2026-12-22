@@ -3,7 +3,8 @@
 One inference engine for many model families. It replaces FlashQwen, InklingEngine, GLM-SSD and DeepSeek-SSD, and
 makes adding a family a matter of writing one crate instead of one engine.
 
-Status: milestone 3 in progress; the speed gate of milestone 2 is still open. Sections marked **open** are not decided yet.
+Status: milestones 1 to 3 are done, and Qwen4 runs as fast as in FlashQwen ([PORTS.md](PORTS.md)). Milestone 4 is next.
+Sections marked **open** are not decided yet.
 
 ## Decisions
 
@@ -86,7 +87,8 @@ stay for developer diagnostics only.
 
 ## The family interface
 
-A first sketch. It will change while porting Qwen4 and is fixed only after GLM fits it too.
+A first sketch. `Model` and `ChatFormat` in `monopoly-runtime` have replaced its second half; `Family` follows when there
+is a second one, and nothing is fixed before GLM fits it too.
 
 ```rust
 /// What the registry knows about a family before anything is loaded.
@@ -170,7 +172,7 @@ monopoly list | plan <model> | repack <model>
 - `<model>` is a catalogue name, a folder or a `.gguf` file. The family always comes from the file's metadata, so an
   uncatalogued fine-tune works by path.
 - The same flag means the same thing for every family: `--ctx`, `--kv`, `--vram`, `--ram`, `--draft`, `--parallel`,
-  `--mmproj`, `--lora`, `--host`, `--port`, `--api-key`.
+  `--images`, `--lora`, `--host`, `--port`, `--api-key`.
 - A flag a family cannot honour is an error naming the family, never silently ignored.
 - Developer tools (`inspect`, `tokenize`, `codecs`, `validate`, kernel benchmarks) sit under `monopoly dev`.
 
@@ -191,10 +193,10 @@ GLM-SSD's benchmark suite, which locks budgets and requires identical tokens bet
 
 ## Milestones
 
-1. **Foundation.** Workspace, `core`, `cuda` (done); the recordings of FlashQwen and GLM-SSD (to do).
-2. **Qwen4 on the GPU.** Prefill, decode, sampling, `run`, `bench`, `chat` (done); the speed gate at full VRAM, against the
-   recordings (to do). With chunks of the same size, the logits are identical to FlashQwen 0.2.1's.
-3. **Qwen4 complete.** Server, CPU experts, prompt cache, MTP, parallel requests, images. FlashQwen can be archived.
+1. **Foundation.** Workspace, `core`, `cuda`. Done; GLM-SSD is recorded in milestone 4.
+2. **Qwen4 on the GPU.** Prefill, decode, sampling, `run`, `bench`, `chat`. Done.
+3. **Qwen4 complete.** Server, CPU experts, prompt cache, MTP, parallel requests, images. Done; FlashQwen can
+   be archived.
 4. **GLM-5.3-Flash.** Expert store on Windows, then the port with MTP. The family interface settles here. GLM-SSD can
    be archived.
 5. **One planner.** Linux SSD reads, all three modes for both families, `pull` and the catalogue.

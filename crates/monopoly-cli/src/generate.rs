@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use monopoly_core::chat::Utf8Stream;
 use monopoly_core::{Gguf, Sampling, Tokenizer};
 use monopoly_qwen4::{Engine, Options};
-use monopoly_runtime::{Model, Row};
+use monopoly_runtime::{Input, Model, Row};
 
 /// Load a model with its progress on the terminal.
 pub fn load(model: &Path, options: &Options) -> Result<Engine> {
@@ -25,7 +25,8 @@ pub fn load(model: &Path, options: &Options) -> Result<Engine> {
         n => format!(", the experts of {n} layers in RAM"),
     };
     let (context, kv) = (engine.context(), options.kv);
-    eprintln!("\rloaded in {seconds:.1} s, context of {context} tokens, {kv} KV cache{drafts}{cpu}");
+    let images = if engine.images().is_some() { ", takes images" } else { "" };
+    eprintln!("\rloaded in {seconds:.1} s, context of {context} tokens, {kv} KV cache{drafts}{cpu}{images}");
     Ok(engine)
 }
 
@@ -48,7 +49,7 @@ impl Generated {
 /// Write up to `n` tokens after `prompt`, until the context is full or `each` returns false for a token.
 pub fn generate(
     model: &mut dyn Model,
-    prompt: &[u32],
+    prompt: &Input,
     sampling: &Sampling,
     n: usize,
     each: &mut dyn FnMut(u32) -> Result<bool>,
@@ -84,7 +85,7 @@ pub fn generate(
 /// Continue `prompt` by up to `n` tokens.
 pub fn run(engine: &mut Engine, prompt: &str, n: usize, sampling: &Sampling) -> Result<()> {
     let tokenizer = engine.tokenizer().clone();
-    let tokens = tokenizer.encode_prompt(prompt, &[])?;
+    let tokens = tokenizer.encode_prompt(prompt, &[])?.into();
     let eos = engine.model().u64("tokenizer.ggml.eos_token_id").ok();
     print!("{prompt}");
     let mut text = Utf8Stream::default();
@@ -167,7 +168,7 @@ pub fn bench(engine: &mut Engine, prompts: &[usize], n: usize) -> Result<()> {
             println!();
             continue;
         }
-        let done = generate(engine, &prompt, &Sampling::GREEDY, n, &mut |_| Ok(true))?;
+        let done = generate(engine, &prompt.into(), &Sampling::GREEDY, n, &mut |_| Ok(true))?;
         let drafted = engine.drafted(0);
         let accepted = 100.0 * drafted.accepted as f64 / drafted.drafts.max(1) as f64;
         println!(" {:>12.1} {accepted:>8.0}%", done.speed());

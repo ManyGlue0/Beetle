@@ -41,6 +41,15 @@ pub struct Pass<'a> {
     /// Tokens.
     pub t: usize,
     pub rows: Tokens<'a>,
+    /// Embeddings that take the place of the tokens', in a pass over a chunk of a prompt.
+    pub images: &'a [ImageRows],
+}
+
+/// The embeddings of an image's tokens.
+pub struct ImageRows {
+    /// The position of the first.
+    pub first: usize,
+    pub values: Vec<f32>,
 }
 
 /// Which tokens a pass is over.
@@ -109,10 +118,26 @@ impl Pass<'_> {
         self.cfg.engram.as_ref().map_or(self.cfg.n_layer, |e| e.layer)
     }
 
-    /// The embeddings of `b.tokens` and the layers before the engram's.
+    /// The embeddings of `b.tokens`, in `b.x`.
+    fn embed(&self) -> Result<()> {
+        let d = self.cfg.n_embd;
+        ops::gather_rows(self.gpu, &self.weights.embeddings, self.b.tokens.ptr, self.t, self.b.x.ptr)?;
+        let Tokens::Next { first: Some(start), .. } = self.rows else { return Ok(()) };
+        for image in self.images {
+            let from = start.max(image.first);
+            let to = (start + self.t).min(image.first + image.values.len() / d);
+            if from < to {
+                let values = &image.values[(from - image.first) * d..(to - image.first) * d];
+                self.gpu.write(at(&self.b.x, (from - start) * d), values)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The embeddings of the tokens and the layers before the engram's.
     pub fn before_engram(&self) -> Result<()> {
         let (b, c) = (self.b, self.cfg);
-        ops::gather_rows(self.gpu, &self.weights.embeddings, b.tokens.ptr, self.t, b.x.ptr)?;
+        self.embed()?;
         let n = self.t * c.hc_dim();
         self.gpu.launch("qw_hc_init", n.div_ceil(256), 256, args![
             b.x.ptr, b.h.ptr, c.n_embd as i32, c.hc as i32, n as i32,
@@ -160,7 +185,7 @@ impl Pass<'_> {
     pub fn head(&self, head: &Head, residuals: u64) -> Result<()> {
         let (b, c) = (self.b, self.cfg);
         let HeadScratch { input, .. } = b.head.as_ref().expect("the scratch has no room for the drafting head");
-        ops::gather_rows(self.gpu, &self.weights.embeddings, b.tokens.ptr, self.t, b.x.ptr)?;
+        self.embed()?;
         self.gpu.launch("qw_head_input", self.t, 1024, args![
             b.x.ptr, residuals, head.norm_embedding.ptr, head.norm_streams.ptr, input.ptr, c.n_embd as i32,
             c.hc as i32, c.rms_eps,

@@ -22,7 +22,7 @@ use crate::weights::Moe;
 /// Most tokens the CPU computes the experts of; copying them to the GPU takes as long as this many.
 pub const CPU_TOKENS: usize = 56;
 
-/// The experts of a layer in pinned memory, as they will be in the buffer on the GPU.
+/// The experts of a layer in RAM, as they will be in the buffer on the GPU.
 pub struct Packed {
     memory: HostBuf,
     used: usize,
@@ -33,7 +33,7 @@ pub struct Packed {
 impl Packed {
     /// `bytes`: of all matrices, `n` of them.
     pub fn new(gpu: &Gpu, bytes: usize, n: usize, target: u64) -> Result<Self> {
-        let memory = gpu.alloc_pinned(room(bytes, n)).context("keeping experts in RAM")?;
+        let memory = gpu.alloc_host(room(bytes, n)).context("keeping experts in RAM")?;
         Ok(Self { memory, used: 0, target })
     }
 
@@ -158,7 +158,7 @@ impl Offload {
         if self.inside.get() != Some(layer) {
             let packed = self.packed(layer);
             self.inside.set(None);
-            gpu.copy_pinned(self.buffer.ptr, &packed.memory, packed.used)?;
+            gpu.copy_from(self.buffer.ptr, &packed.memory, packed.used)?;
             self.inside.set(Some(layer));
         }
         Ok(())

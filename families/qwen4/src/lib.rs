@@ -13,11 +13,17 @@ mod state;
 mod stream;
 #[cfg(test)]
 mod tests;
+pub mod vision;
 mod weights;
 
 pub use config::{ARCHITECTURE, Config};
 pub use engine::{Engine, Options};
 pub use kv::{KvFormat, KvFormats};
+
+/// The first GPU, with the kernels of this family.
+pub fn gpu(limits: monopoly_cuda::Limits) -> anyhow::Result<monopoly_cuda::Gpu> {
+    monopoly_cuda::Gpu::new(0, KERNELS, limits)
+}
 
 // KERNELS: the family's own kernels
 include!(concat!(env!("OUT_DIR"), "/kernels.rs"));

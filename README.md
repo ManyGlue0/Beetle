@@ -3,9 +3,10 @@
 One inference engine for many model families, on a single NVIDIA GPU. Models that don't fit in VRAM run their experts
 on the CPU or stream them from an SSD.
 
-**Status: early development.** Qwen4 runs in the terminal and as a server, with speculative decoding by its drafting
-head. What does not fit in VRAM of its experts stays in RAM, and the CPU computes it. For the other families the base
-is there: GGUF files, tokenizers, and weight formats on CPU and GPU. The plan is in [docs/DESIGN.md](docs/DESIGN.md).
+**Status: early development.** Qwen4 is complete and [as fast as in FlashQwen](docs/PORTS.md): in the terminal and as a
+server, with images, parallel requests and speculative decoding by its drafting head. If a model does not fit in VRAM,
+the experts of some layers stay in RAM, where the CPU computes them. For the other families the base is there: GGUF
+files, tokenizers, and weight formats on CPU and GPU. The plan is in [docs/DESIGN.md](docs/DESIGN.md).
 
 Monopoly will bring these engines together:
 
@@ -30,8 +31,14 @@ cargo test                      # needs the GPU
 monopoly chat model.gguf
 monopoly run model.gguf "The three largest moons of Jupiter are"
 monopoly bench model.gguf
-monopoly serve model.gguf --parallel 4
+monopoly serve model.gguf --parallel 4 --images
 ```
+
+What does not fit is worked out when the model is loaded: smaller chunks of the prompt come first, then no drafting, then
+experts in RAM. `--ctx`, `--kv`, `--draft`, `--cpu-layers` and `--vram` decide it instead.
+
+`--images` loads the image encoder, an `mmproj-*.gguf` in the model's folder or the one above, or the file named with
+`--images=FILE`. In `chat`, `/image FILE` then shows the model a picture.
 
 ## The server
 
@@ -40,6 +47,7 @@ whole or streamed.
 
 - **Reasoning** comes as `reasoning_content`. A request sets how much with `reasoning_effort` and limits it with
   `thinking_token_budget`. Reasoning that goes in circles is closed, so that the model answers.
+- **Images** as `image_url` parts with a base64 `data:` URL. Other URLs are refused: the server fetches nothing.
 - **Tools**, with `tool_choice` as `auto`, `none`, `required` or a function.
 - **Structured output** with `response_format`: `json_object` or `json_schema`.
 - **Prompt cache:** a request that goes on from an earlier one reads only what is new.

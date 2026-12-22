@@ -6,6 +6,7 @@ use monopoly_cuda::{DevBuf, Gpu};
 
 use crate::config::Config;
 use crate::kv::KvFormats;
+use crate::vision::{Span, rope_places};
 
 const F32: usize = size_of::<f32>();
 
@@ -109,6 +110,11 @@ impl State {
             positions,
             window,
         })
+    }
+
+    /// Say where the images of a stream are, of which some were known already if there are any.
+    pub fn place_images(&self, gpu: &Gpu, c: &Config, stream: usize, images: &[Span]) -> Result<()> {
+        gpu.write(self.rope.of(stream) + (c.n_rot * F32) as u64, &rope_places(images))
     }
 
     /// The pieces of a stream's state that every token changes, as (address, bytes). The rest is per position, and

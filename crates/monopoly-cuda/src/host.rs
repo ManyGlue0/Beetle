@@ -37,7 +37,7 @@ unsafe extern "C" fn call(inner: *mut c_void) {
     }
 }
 
-/// Copies from pinned memory that run while the GPU computes. There can be one at a time.
+/// Copies from the host that run while the GPU computes. There can be one at a time.
 pub struct SideCopy {
     stream: Arc<CudaStream>,
     free: CudaEvent,
@@ -62,9 +62,9 @@ impl Gpu {
         Ok(SideCopy { stream: self.ctx.new_stream()?, free: event()?, done: event()? })
     }
 
-    /// Copy the first `bytes` bytes of pinned memory to the device, in order with the launches. The memory must not
+    /// Copy the first `bytes` bytes of host memory to the device, in order with the launches. The memory must not
     /// change before that is done.
-    pub fn copy_pinned(&self, dst: u64, src: &HostBuf, bytes: usize) -> Result<()> {
+    pub fn copy_from(&self, dst: u64, src: &HostBuf, bytes: usize) -> Result<()> {
         self.not_recording()?;
         copy(&self.stream, dst, src, bytes)
     }

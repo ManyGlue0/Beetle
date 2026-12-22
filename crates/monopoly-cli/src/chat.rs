@@ -4,14 +4,15 @@ use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
-use monopoly_core::chat::{Effort, Event, Message, Role};
+use monopoly_core::chat::{Effort, Event, ImageFile, Message, Role};
 use monopoly_core::{Sampling, Tokenizer};
-use monopoly_runtime::{ChatFormat, Model};
+use monopoly_runtime::{ChatFormat, Image, Input, Model};
 
 use crate::generate::generate;
 
 const HELP: &str = "/new starts another conversation, /exit leaves, Ctrl+C stops an answer. End a line with \\ to go \
                     on in the next one.";
+const IMAGE_HELP: &str = "/image FILE shows the model an image with your next message.";
 
 static ANSWERING: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -24,7 +25,9 @@ pub struct Chat<'a> {
     pub effort: Effort,
     pub sampling: Sampling,
     /// The conversation as the model read and wrote it.
-    pub tokens: Vec<u32>,
+    pub read: Input,
+    /// The images for the next message.
+    pub images: Vec<ImageFile>,
     /// The last answer was stopped while the model was thinking.
     pub thinking: bool,
 }
@@ -39,39 +42,64 @@ impl Chat<'_> {
                 std::process::exit(0);
             }
         })?;
-        eprintln!("{HELP}");
+        self.help();
         while let Some(text) = read_message()? {
             match text.trim() {
                 "" => {}
                 "/exit" | "/quit" => break,
-                "/new" => self.tokens.clear(),
-                command if command.starts_with('/') && !command.contains(char::is_whitespace) => eprintln!("{HELP}"),
+                "/new" => self.read = Input::default(),
+                command if command.starts_with("/image ") => self.add_image(command["/image ".len()..].trim()),
+                command if command.starts_with('/') && !command.contains(char::is_whitespace) => self.help(),
                 text => self.answer(text)?,
             }
         }
         Ok(())
     }
 
+    fn help(&self) {
+        eprintln!("{HELP}");
+        if self.format.images().is_some() {
+            eprintln!("{IMAGE_HELP}");
+        }
+    }
+
+    fn add_image(&mut self, path: &str) {
+        if self.format.images().is_none() {
+            eprintln!("Start with --images to show the model images.");
+            return;
+        }
+        let read = || -> Result<Vec<u8>> {
+            let file = std::fs::read(path.trim_matches('"'))?;
+            // so that one that is not an image is noticed now
+            Image::decode(&file)?;
+            Ok(file)
+        };
+        match read() {
+            Ok(file) => self.images.push(ImageFile { at: 0, data: file.into() }),
+            Err(e) => eprintln!("{path}: {e:#}"),
+        }
+    }
+
     fn answer(&mut self, text: &str) -> Result<()> {
         // earlier answers stay as the model wrote them, so only what is new has to be read
-        let user = Message::new(Role::User, text);
-        let next = if self.tokens.is_empty() {
+        let user = Message { images: std::mem::take(&mut self.images), ..Message::new(Role::User, text) };
+        let next = if self.read.is_empty() {
             let messages: Vec<Message> = self.system.iter().cloned().chain([user]).collect();
             self.format.prompt(&messages, &[], self.effort)?
         } else {
             self.format.next_turn(&[user], self.effort, self.thinking)
         };
-        let tokens = next.tokens(self.tokenizer)?;
-        let left = self.model.context().saturating_sub(self.tokens.len());
-        if tokens.len() >= left {
-            let needed = tokens.len();
+        let next = Input::read(&next, self.tokenizer, self.format.images())?;
+        let left = self.model.context().saturating_sub(self.read.len());
+        if next.len() >= left {
+            let needed = next.len();
             eprintln!("This needs {needed} tokens and the context has {left} left. /new starts another conversation.");
             return Ok(());
         }
 
         STOP.store(false, Ordering::SeqCst);
         ANSWERING.store(true, Ordering::SeqCst);
-        self.tokens.extend(tokens);
+        self.read.extend(next);
         let result = self.write_answer();
         ANSWERING.store(false, Ordering::SeqCst);
         result
@@ -82,7 +110,7 @@ impl Chat<'_> {
         let mut printer = Printer::new();
         let mut ended = false;
         let mut answer = Vec::new();
-        let done = generate(self.model, &self.tokens, &self.sampling, usize::MAX, &mut |token| {
+        let done = generate(self.model, &self.read, &self.sampling, usize::MAX, &mut |token| {
             if STOP.load(Ordering::SeqCst) {
                 return Ok(false);
             }
@@ -96,13 +124,13 @@ impl Chat<'_> {
             }
             Ok(!ended)
         })?;
-        self.tokens.extend(answer);
+        self.read.extend(answer.into());
         self.thinking = parser.thinking();
         for event in parser.finish() {
             printer.print(event)?;
         }
         printer.end()?;
-        let (used, context) = (self.tokens.len(), self.model.context());
+        let (used, context) = (self.read.len(), self.model.context());
         let speed = done.speed();
         let why = match () {
             () if ended => "",

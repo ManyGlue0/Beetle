@@ -5,14 +5,16 @@ mod npy;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 use monopoly_core::chat::{Effort, Message, Role};
 use monopoly_core::{Gguf, Header, Sampling, Tokenizer, Value};
 use monopoly_cuda::{Gpu, Limits, check};
 use monopoly_qwen4::{KvFormats, Options};
-use monopoly_runtime::ChatFormat;
+use monopoly_qwen4::vision::Vision;
+use monopoly_runtime::{ChatFormat, Image, ImageReader, Input};
 use monopoly_server::Server;
 
 /// One inference engine for several families of large models.
@@ -163,6 +165,9 @@ struct Load {
     /// Layers whose experts stay in RAM, where the CPU computes them; as few as needed if not given
     #[arg(long)]
     cpu_layers: Option<usize>,
+    /// Take images too, with the encoder in this file (mmproj-*.gguf); the one beside the model if none is named
+    #[arg(long, value_name = "FILE", num_args = 0..=1, require_equals = true)]
+    images: Option<Option<PathBuf>>,
     /// VRAM to use, in GiB; all that is free if not given
     #[arg(long)]
     vram: Option<f64>,
@@ -172,8 +177,14 @@ struct Load {
 }
 
 impl Load {
-    fn options(&self) -> Options {
-        Options {
+    fn options(&self) -> Result<Options> {
+        let images = match &self.images {
+            Some(None) => Some(encoder_beside(&self.model)?),
+            Some(Some(file)) => Some(file.clone()),
+            None => None,
+        };
+        Ok(Options {
+            images,
             context: self.ctx,
             kv: self.kv,
             streams: 1,
@@ -183,8 +194,26 @@ impl Load {
             cpu_layers: self.cpu_layers,
             vram: self.vram.map(|gib| (gib * (1u64 << 30) as f64) as usize),
             record: !self.no_record,
+        })
+    }
+}
+
+/// The file with the image encoder for a model, in its folder or the one above, where the encoder is if several
+/// quantizations share it.
+fn encoder_beside(model: &Path) -> Result<PathBuf> {
+    let folder = std::path::absolute(model)?;
+    for folder in folder.ancestors().skip(1).take(2) {
+        let files = std::fs::read_dir(folder)?.filter_map(|entry| Some(entry.ok()?.path()));
+        let name = |path: &Path| path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+        let mut found: Vec<PathBuf> =
+            files.filter(|path| name(path).starts_with("mmproj") && name(path).ends_with(".gguf")).collect();
+        // half the size of F32, and as good
+        found.sort_by_key(|path| (!name(path).contains("bf16"), !name(path).contains("f16"), name(path)));
+        if let Some(file) = found.into_iter().next() {
+            return Ok(file);
         }
     }
+    bail!("there is no mmproj-*.gguf beside the model; name the file of its image encoder with --images=FILE")
 }
 
 #[derive(Subcommand)]
@@ -218,6 +247,13 @@ enum Dev {
         #[arg(long, default_value_t = Effort::High)]
         think: Effort,
     },
+    /// Write the embeddings of an image's tokens as a NumPy file, img_embd.npy, and time the encoder
+    Image {
+        model: PathBuf,
+        encoder: PathBuf,
+        image: PathBuf,
+        out: PathBuf,
+    },
     /// Print a text file's token ids as JSON
     Tokenize {
         model: PathBuf,
@@ -233,12 +269,12 @@ enum Dev {
 fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Run { load, prompt, n, sampling } => {
-            let mut engine = generate::load(&load.model, &load.options())?;
+            let mut engine = generate::load(&load.model, &load.options()?)?;
             let sampling = sampling.get(engine.model());
             generate::run(&mut engine, &prompt, n, &sampling)
         }
         Command::Chat { load, system, think, sampling } => {
-            let mut engine = generate::load(&load.model, &load.options())?;
+            let mut engine = generate::load(&load.model, &load.options()?)?;
             let (format, tokenizer) = (engine.chat()?, engine.tokenizer().clone());
             let effort = think.unwrap_or(format.default_effort());
             let known: Vec<String> = format.efforts().iter().map(Effort::to_string).collect();
@@ -250,7 +286,8 @@ fn main() -> Result<()> {
                 model: &mut engine,
                 format: &format,
                 tokenizer: &tokenizer,
-                tokens: Vec::new(),
+                read: Input::default(),
+                images: Vec::new(),
                 thinking: false,
             }
             .run()
@@ -258,7 +295,7 @@ fn main() -> Result<()> {
         Command::Serve { load, parallel, server, sampling } => serve(&load, parallel, server, &sampling),
         Command::Bench { load, prompts, n, profile } => {
             ensure!(!prompts.is_empty() && !prompts.contains(&0), "prompts of 0 tokens");
-            let mut engine = generate::load(&load.model, &load.options())?;
+            let mut engine = generate::load(&load.model, &load.options()?)?;
             if profile {
                 return generate::profile(&mut engine, prompts[0], 8);
             }
@@ -282,7 +319,7 @@ fn serve(load: &Load, parallel: usize, args: ServerArgs, sampling: &SamplingArgs
         loop_guard: !args.no_loop_guard,
         log: !args.quiet,
     })?;
-    let mut engine = generate::load(&load.model, &Options { streams: parallel, ..load.options() })?;
+    let mut engine = generate::load(&load.model, &Options { streams: parallel, ..load.options()? })?;
     let (format, tokenizer) = (Arc::new(engine.chat()?), engine.tokenizer().clone());
     println!("listening on http://{}/v1, Ctrl+C ends the server", server.address()?);
     server.run(&mut engine, format, tokenizer)
@@ -301,7 +338,7 @@ fn model_name(path: &Path) -> String {
 fn dev(command: Dev) -> Result<()> {
     match command {
         Dev::Logits { load, text, out, n, steps } => {
-            let mut engine = generate::load(&load.model, &load.options())?;
+            let mut engine = generate::load(&load.model, &load.options()?)?;
             let mut tokens = engine.tokenizer().encode_text(&std::fs::read_to_string(text)?)?;
             tokens.truncate(n);
             let logits = if steps {
@@ -325,6 +362,23 @@ fn dev(command: Dev) -> Result<()> {
             let list = |key: &str| request[key].as_array().cloned().unwrap_or_default();
             let messages = list("messages").iter().map(Message::from_json).collect::<Result<Vec<_>>>()?;
             print!("{}", monopoly_qwen4::chat::prompt(&messages, &list("tools"), think)?.text);
+        }
+        Dev::Image { model, encoder, image, out } => {
+            let gpu = monopoly_qwen4::gpu(Limits::default())?;
+            let config = monopoly_qwen4::Config::from_gguf(&Header::read_part(model)?)?;
+            let vision = Vision::load(&gpu, &encoder, &config)?;
+            let image = Image::decode(&std::fs::read(image)?)?;
+            let start = Instant::now();
+            let image = vision.reader.prepare(&image);
+            println!("{image:?}, {} tokens, prepared in {:.1} ms", image.tokens(), start.elapsed().as_secs_f64() * 1e3);
+            let mut values = Vec::new();
+            for _ in 0..3 {
+                let start = Instant::now();
+                values = vision.encode(&gpu, &image)?;
+                println!("encoded in {:.1} ms", start.elapsed().as_secs_f64() * 1e3);
+            }
+            std::fs::create_dir_all(&out)?;
+            npy::write(&out.join("img_embd.npy"), "<f4", &[image.tokens(), config.n_embd], &values)?;
         }
         Dev::Tokenize { model, text, special } => {
             // the first file of a split model is enough

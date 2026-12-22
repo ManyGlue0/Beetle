@@ -9,6 +9,7 @@ mod host;
 mod memory;
 mod nvml;
 pub mod ops;
+mod pool;
 pub mod sampler;
 
 use std::collections::HashMap;
@@ -21,6 +22,7 @@ use cudarc::driver::sys::CUdevice_attribute as Attr;
 use cudarc::driver::{CudaContext, CudaEvent, CudaGraph, CudaStream, result, sys};
 
 use budget::Budget;
+use pool::Pool;
 pub use cudarc;
 pub use host::{HostFn, SideCopy};
 pub use memory::{DevBuf, HostBuf, Plain, as_bytes};
@@ -117,6 +119,7 @@ pub struct KernelTime {
 
 pub struct Gpu {
     pub info: DeviceInfo,
+    pool: Arc<Pool>,
     vram: Arc<Budget>,
     pinned: Arc<Budget>,
     /// Where small reads land: a kernel copies into it right behind the work before it. A copy into ordinary memory
@@ -171,6 +174,7 @@ impl Gpu {
         let stream = ctx.new_stream()?;
         let mut gpu = Self {
             landing: Mutex::new(HostBuf::new(&stream, &pinned, SMALL_READ)?),
+            pool: Pool::new(stream.clone()),
             stream,
             info,
             vram,
@@ -213,7 +217,7 @@ impl Gpu {
     /// Zeroed device memory.
     pub fn alloc(&self, bytes: usize) -> Result<DevBuf> {
         self.not_recording()?;
-        let buf = DevBuf::new(&self.stream, &self.vram, bytes)?;
+        let buf = DevBuf::new(&self.pool, &self.vram, bytes)?;
         self.clear(&buf)?;
         Ok(buf)
     }
@@ -234,10 +238,15 @@ impl Gpu {
         HostBuf::new(&self.stream, &self.pinned, bytes)
     }
 
+    /// Memory for `copy_from`, pinned if the system lets us.
+    pub fn alloc_host(&self, bytes: usize) -> Result<HostBuf> {
+        HostBuf::pinned_if_possible(&self.stream, &self.pinned, bytes)
+    }
+
     /// A new buffer with a copy of `data`.
     pub fn upload<T: Plain>(&self, data: &[T]) -> Result<DevBuf> {
         self.not_recording()?;
-        let buf = DevBuf::new(&self.stream, &self.vram, size_of_val(data))?;
+        let buf = DevBuf::new(&self.pool, &self.vram, size_of_val(data))?;
         self.write(buf.ptr, data)?;
         Ok(buf)
     }

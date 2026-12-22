@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 
 use axum::http::Method;
 use monopoly_core::{Header, Value as Meta};
-use monopoly_runtime::{Begun, Drafted, Row};
+use monopoly_runtime::{Begun, Drafted, Input, Row};
 use tower::ServiceExt;
 
 use super::*;
@@ -76,19 +76,20 @@ impl Model for Echo {
         &self.streams[stream].0
     }
 
-    fn reusable(&self, stream: usize, prompt: &[u32]) -> usize {
+    fn reusable(&self, stream: usize, prompt: &Input) -> usize {
         let known = &self.streams[stream].0;
-        if prompt.starts_with(known) { known.len() } else { 0 }
+        if prompt.tokens.starts_with(known) { known.len() } else { 0 }
     }
 
     fn begin(
         &mut self,
         row: Row,
-        prompt: &[u32],
+        prompt: &Input,
         keep: bool,
         _: &mut dyn FnMut(usize) -> bool,
     ) -> Result<Option<Begun>> {
         let reused = self.reusable(row.stream, prompt);
+        let prompt = &prompt.tokens[..];
         // what goes on inside of an answer keeps its script, from where the reasoning ends
         if keep {
             let text = self.tokenizer.decode(prompt);
@@ -142,7 +143,7 @@ fn options() -> Options {
 /// The server, and the streams of every pass of its model.
 fn start(streams: usize, options: Options) -> (Router, mpsc::UnboundedReceiver<Vec<usize>>) {
     let tokenizer = Arc::new(tokenizer());
-    let format = Arc::new(monopoly_qwen4::chat::Chat::new(tokenizer.clone()).unwrap());
+    let format = Arc::new(monopoly_qwen4::chat::Chat::new(tokenizer.clone(), None).unwrap());
     let (service, queue) = Service::new(options, CONTEXT, format.clone(), tokenizer.clone());
     let (passes, seen) = mpsc::unbounded_channel();
     std::thread::spawn(move || {

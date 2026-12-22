@@ -8,14 +8,14 @@ use std::time::Instant;
 
 use anyhow::Result;
 use monopoly_core::{Sampling, Tokenizer};
-use monopoly_runtime::{Drafted, Markers, Model, Row};
+use monopoly_runtime::{Drafted, Input, Markers, Model, Row};
 use tokio::sync::OwnedSemaphorePermit;
 
 use crate::answer::{Answer, Done, Next, Out};
 
 /// A request, ready for the model.
 pub struct Job {
-    pub prompt: Vec<u32>,
+    pub prompt: Input,
     pub sampling: Sampling,
     pub answer: Answer,
     /// Its place among the requests the server takes at once.
@@ -72,12 +72,13 @@ impl Worker<'_> {
     fn begin(&mut self, stream: usize, job: Job) -> Option<Active> {
         // what drafting did before belongs to others
         self.model.drafted(stream);
-        let (prompt, n) = (job.prompt.clone(), job.prompt.len());
-        self.read(stream, Active { job, prompt: n, log: Log::new() }, &prompt, true)
+        let n = job.prompt.len();
+        self.read(stream, Active { job, prompt: n, log: Log::new() }, true)
     }
 
-    /// Read a prompt and take the token after it. Returns the request if it goes on.
-    fn read(&mut self, stream: usize, mut active: Active, prompt: &[u32], first: bool) -> Option<Active> {
+    /// Read the request's prompt and take the token after it. Returns the request if it goes on. `first`: nothing of
+    /// the answer is in the prompt yet.
+    fn read(&mut self, stream: usize, mut active: Active, first: bool) -> Option<Active> {
         if self.ending.load(Ordering::Relaxed) {
             return self.fail(active, "the server is ending");
         }
@@ -93,14 +94,14 @@ impl Worker<'_> {
             return None;
         }
         // the next prompt of a conversation goes on from this one, not from one with a piece of the answer
-        let begun = match self.model.begin(row, prompt, first, &mut |_| wanted()) {
+        let begun = match self.model.begin(row, &active.job.prompt, first, &mut |_| wanted()) {
             Ok(Some(begun)) => begun,
             Ok(None) => return self.fail(active, "nobody waits for the answer"),
             Err(e) => return self.fail(active, &format!("{e:#}")),
         };
         if first {
             active.log.begun = Some((Instant::now(), begun.reused));
-            let _ = active.job.answer.out.send(Out::Begun { prompt: prompt.len(), cached: begun.reused });
+            let _ = active.job.answer.out.send(Out::Begun { prompt: active.prompt, cached: begun.reused });
         }
         let next = active.job.answer.push(self.tokenizer, begun.token);
         self.go_on(stream, active, begun.token, next)
@@ -173,15 +174,14 @@ impl Worker<'_> {
             Ok(Next::Done) => self.done(stream, active),
             Ok(Next::Close) => {
                 let close = self.markers.think_end;
-                let mut prompt = self.model.tokens(stream).to_vec();
-                prompt.extend([token, close]);
+                active.job.prompt.tokens = [self.model.tokens(stream), &[token, close]].concat();
                 active.job.answer.closed = true;
                 // it would open it again right away
                 active.job.sampling.ban = Some(self.markers.think);
                 match active.job.answer.push(self.tokenizer, close) {
                     Ok(Next::Done) => self.done(stream, active),
                     Err(e) => self.fail(active, &format!("{e:#}")),
-                    Ok(_) => self.read(stream, active, &prompt, false),
+                    Ok(_) => self.read(stream, active, false),
                 }
             }
         }

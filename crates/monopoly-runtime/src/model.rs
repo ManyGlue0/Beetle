@@ -3,6 +3,8 @@
 use anyhow::Result;
 use monopoly_core::Sampling;
 
+use crate::Input;
+
 /// A stream that writes, and how its next tokens are chosen.
 #[derive(Clone, Copy, Debug)]
 pub struct Row<'a> {
@@ -46,7 +48,7 @@ pub trait Model {
     fn tokens(&self, stream: usize) -> &[u32];
 
     /// How many tokens of `prompt` a stream would not have to read again.
-    fn reusable(&self, stream: usize, prompt: &[u32]) -> usize;
+    fn reusable(&self, stream: usize, prompt: &Input) -> usize;
 
     /// Make `prompt` the sequence of a stream, reading only what it does not know yet, and choose the token after it.
     /// With `keep` the stream can come back to this prompt when a later one goes on differently. `reading` is called
@@ -54,7 +56,7 @@ pub trait Model {
     fn begin(
         &mut self,
         row: Row,
-        prompt: &[u32],
+        prompt: &Input,
         keep: bool,
         reading: &mut dyn FnMut(usize) -> bool,
     ) -> Result<Option<Begun>>;

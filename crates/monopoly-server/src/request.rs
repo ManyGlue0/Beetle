@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use monopoly_core::Sampling;
 use monopoly_core::chat::{Effort, Message, Role, Utf8Stream, python_json};
 use monopoly_core::sampling::MAX_WINDOW;
+use monopoly_runtime::Input;
 use serde_json::{Value, json};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::mpsc::UnboundedSender;
@@ -135,17 +136,20 @@ fn tools(body: &Value) -> Result<(Vec<Value>, bool)> {
     }
 }
 
-fn completion_prompt(service: &Service, body: &Value) -> Result<Vec<u32>> {
+fn completion_prompt(service: &Service, body: &Value) -> Result<Input> {
     let prompt = match field(body, "prompt").context("no prompt")? {
         Value::Array(all) if all.len() == 1 && !all[0].is_number() => &all[0],
         prompt => prompt,
     };
     let token = |v: &Value| v.as_u64().filter(|&t| t < service.tokenizer.n_vocab() as u64).map(|t| t as u32);
-    match prompt {
-        Value::String(text) => service.tokenizer.encode_prompt(text, &[]),
-        Value::Array(all) => all.iter().map(token).collect::<Option<_>>().context("a prompt with an unknown token"),
+    let tokens = match prompt {
+        Value::String(text) => service.tokenizer.encode_prompt(text, &[])?,
+        Value::Array(all) => {
+            all.iter().map(token).collect::<Option<Vec<_>>>().context("a prompt with an unknown token")?
+        }
         _ => bail!("the prompt is neither text nor a list of tokens; there can be only one"),
-    }
+    };
+    Ok(tokens.into())
 }
 
 /// Everything about a request that needs no GPU.
@@ -187,7 +191,7 @@ pub fn read(
             let given = messages.iter().filter(|m| m.role != Role::Assistant).map(|m| m.text.clone());
             guard = Some(LoopGuard::new(given.chain(tools.iter().map(python_json)).collect::<Vec<_>>().join("\n")));
         }
-        let prompt = format.prompt(&messages, &tools, effort)?.tokens(&service.tokenizer)?;
+        let prompt = Input::read(&format.prompt(&messages, &tools, effort)?, &service.tokenizer, format.images())?;
         (prompt, Reader::Chat(format.parser(&tools, effort)))
     } else {
         let text = Utf8Stream::default();
