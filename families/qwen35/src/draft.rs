@@ -18,6 +18,8 @@ use crate::state::{Slots, State};
 /// How long a pass takes without drafts, in units of what each draft adds: on an RTX 3090, 25 ms and 3.4 for a model of
 /// 17 GB. Most of the first is reading the weights, and most of the second computing with them.
 const PASS: f32 = 7.5;
+/// And what one more stream in a pass adds to it, which needs no drafting head.
+const ROW: f32 = 0.5;
 
 pub struct Drafting {
     /// Most drafts per pass.
@@ -42,6 +44,19 @@ impl Engine {
         // the drafts are positions too, even those that are taken back
         let room = |count| self.streams[row.stream].tokens.len() + 1 + count <= self.state.positions;
         row.most > 1 && row.allowed.is_none() && self.drafting.as_ref().is_some_and(|d| room(d.most))
+    }
+
+    /// Whether these rows get more tokens for the time from a pass with drafts each than from one pass for all.
+    pub(crate) fn drafts_pay(&self, rows: &[Row]) -> bool {
+        let Some(d) = self.drafting.as_ref().filter(|_| rows.iter().all(|row| self.can_draft(row))) else {
+            return false;
+        };
+        let expected = rows.iter().map(|row| self.streams[row.stream].pace.drafts(d.most, PASS));
+        let (tokens, time) = expected.fold((0.0, 0.0), |(tokens, time), (drafts, more)| {
+            (tokens + more, time + PASS + drafts as f32)
+        });
+        let together = rows.len() as f32;
+        tokens / time > together / (PASS + ROW * together)
     }
 
     /// A pass over the next token of a stream and drafts after it. `go_on`: start the pass after it too, if the caller
@@ -114,7 +129,7 @@ impl Engine {
         let d = self.drafting.as_ref().expect("no drafting head");
         let head = self.weights.head.as_ref().expect("no drafting head");
         let (t, stream) = (rows.len(), &self.streams[s]);
-        let n = if d.fixed { d.most } else { stream.pace.drafts(d.most, PASS) };
+        let n = if d.fixed { d.most } else { stream.pace.drafts(d.most, PASS).0 };
         let next = stream.tokens.len();
         gpu.write(b.tokens.ptr, rows)?;
         gpu.write(b.position.ptr, &[(next + 1 - t) as i32])?;

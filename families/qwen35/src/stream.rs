@@ -245,7 +245,14 @@ impl Model for Engine {
             self.settle(s)?;
         }
         let [row] = rows else {
-            return if rows.is_empty() { Ok(()) } else { self.step_together(rows, each) };
+            if rows.is_empty() {
+                return Ok(());
+            }
+            if !self.drafts_pay(rows) {
+                return self.step_together(rows, each);
+            }
+            let mut rows = rows.iter().enumerate();
+            return rows.try_for_each(|(i, row)| self.step_drafted(row, false, &mut |token| each(i, token)));
         };
         if self.can_draft(row) {
             return self.step_drafted(row, true, &mut |token| each(0, token));

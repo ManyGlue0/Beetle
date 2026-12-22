@@ -37,20 +37,20 @@ impl Pace {
         }
     }
 
-    /// The number of drafts, from 1 to `most`, that gives the most tokens for the time. `pass`: how long a pass takes
-    /// without drafts, in units of what each draft adds.
-    pub fn drafts(&self, most: usize, pass: f32) -> usize {
-        let (mut best, mut count) = (0.0, 1);
+    /// The number of drafts, from 1 to `most`, that gives the most tokens for the time, and how many tokens a pass with
+    /// them is likely to give. `pass`: how long a pass takes without drafts, in units of what each draft adds.
+    pub fn drafts(&self, most: usize, pass: f32) -> (usize, f32) {
+        let (mut best, mut choice) = (0.0, (1, 1.0));
         let (mut tokens, mut chance) = (1.0, 1.0);
         for (i, right) in self.right.iter().take(most).enumerate() {
             chance *= right;
             tokens += chance;
             let speed = tokens / (pass + (i + 1) as f32);
             if speed > best {
-                (best, count) = (speed, i + 1);
+                (best, choice) = (speed, (i + 1, tokens));
             }
         }
-        count
+        choice
     }
 }
 
@@ -64,11 +64,11 @@ mod tests {
         // what `passes` of a text lead to, in which so many tokens in a row can be guessed
         let mut read = |passes: usize, easy: usize| {
             for _ in 0..passes {
-                let drafts = pace.drafts(7, 7.5);
+                let drafts = pace.drafts(7, 7.5).0;
                 assert!((1..=7).contains(&drafts));
                 pace.learn(drafts, drafts.min(easy));
             }
-            pace.drafts(7, 7.5)
+            pace.drafts(7, 7.5).0
         };
         assert_eq!(read(100, 7), 7);
         assert_eq!(read(200, 0), 1);

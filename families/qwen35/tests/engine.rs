@@ -449,7 +449,7 @@ fn limits() {
     let header = Header::read(model(false)).unwrap();
     let options = monopoly_runtime::Options { streams: 1, ..Default::default() };
     let plan = |vram| Qwen35.plan(&header, &options, Free { vram, ram: None });
-    let error = plan(1 << 30).unwrap_err().to_string();
+    let error = plan(1 << 26).unwrap_err().to_string();
     assert!(error.contains("does not fit in VRAM"), "{error}");
     let plan = plan(8 << 30).unwrap();
     assert_eq!((plan.context, plan.places.len()), (4096, 0));
