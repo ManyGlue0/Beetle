@@ -147,11 +147,40 @@ impl Header {
         Self::new(kv, tensors, vec![path.as_ref().to_path_buf()])
     }
 
+    /// The family of the model a file belongs to, without reading the rest of its header.
+    pub fn read_arch(path: impl AsRef<Path>) -> Result<String> {
+        let file = open(path.as_ref())?;
+        let len = file.metadata()?.len();
+        let mut r = Reader { r: BufReader::new(file), pos: 0, len };
+        let (_, n_kv) = r.start()?;
+        for _ in 0..n_kv {
+            let (key, value) = r.entry()?;
+            if key == "general.architecture" {
+                return value.as_str().map(str::to_owned).context("general.architecture is not a text");
+            }
+        }
+        bail!("no general.architecture")
+    }
+
+    /// Read the headers of a model from its files, opened by `open` in their order. Of a file somewhere else, no more
+    /// than the header is read.
+    pub fn read_from<R: Read>(paths: Vec<PathBuf>, mut open: impl FnMut(usize) -> Result<(R, u64)>) -> Result<Self> {
+        Self::join(paths, |shard, path| {
+            let (r, len) = open(shard)?;
+            let r = BufReader::with_capacity(1 << 16, r);
+            parse_header(r, len, shard, true).with_context(|| format!("reading {}", path.display()))
+        })
+    }
+
     fn read_files(paths: Vec<PathBuf>, check_len: bool) -> Result<Self> {
+        Self::join(paths, |shard, path| read_header(&open(path)?, path, shard, check_len))
+    }
+
+    fn join(paths: Vec<PathBuf>, mut read: impl FnMut(usize, &Path) -> Result<RawHeader>) -> Result<Self> {
         let mut kv = HashMap::new();
         let mut tensors = Vec::new();
         for (shard, path) in paths.iter().enumerate() {
-            let (shard_kv, mut t) = read_header(&open(path)?, path, shard, check_len)?;
+            let (shard_kv, mut t) = read(shard, path)?;
             if shard == 0 {
                 kv = shard_kv;
             }
@@ -430,7 +459,7 @@ fn open(path: &Path) -> Result<File> {
 }
 
 /// `foo-00002-of-00004` gives `("foo", 4)`; None without the pattern, an error when its numbers make no sense.
-fn split_pattern(stem: &str) -> Result<Option<(&str, usize)>> {
+pub fn split_name(stem: &str) -> Result<Option<(&str, usize)>> {
     const TAIL: usize = "-00001-of-00002".len();
     let bytes = stem.as_bytes();
     let Some(cut) = bytes.len().checked_sub(TAIL).filter(|&c| c > 0) else { return Ok(None) };
@@ -449,7 +478,7 @@ fn split_pattern(stem: &str) -> Result<Option<(&str, usize)>> {
 /// All files of the model `path` belongs to.
 fn shard_paths(path: &Path) -> Result<Vec<PathBuf>> {
     let name = path.file_name().and_then(|n| n.to_str()).with_context(|| format!("bad path {}", path.display()))?;
-    let Some((base, total)) = split_pattern(name.strip_suffix(".gguf").unwrap_or(name))? else {
+    let Some((base, total)) = split_name(name.strip_suffix(".gguf").unwrap_or(name))? else {
         return Ok(vec![path.to_path_buf()]);
     };
     let paths: Vec<PathBuf> =
@@ -485,6 +514,27 @@ impl<R: Read> Reader<R> {
 
     fn u64(&mut self) -> Result<u64> {
         Ok(u64::from_le_bytes(self.bytes()?))
+    }
+
+    /// The start of a file: how many tensors and metadata keys it has.
+    fn start(&mut self) -> Result<(u64, u64)> {
+        ensure!(&self.bytes::<4>()? == b"GGUF", "not a GGUF file");
+        let version = self.u32()?;
+        ensure!((2..=3).contains(&version), "GGUF version {version} is not supported");
+        let (n_tensors, n_kv) = (self.u64()?, self.u64()?);
+        ensure!(
+            n_tensors <= MAX_COUNT && n_kv <= MAX_COUNT,
+            "implausible header: {n_tensors} tensors, {n_kv} metadata keys"
+        );
+        Ok((n_tensors, n_kv))
+    }
+
+    /// A metadata key with its value.
+    fn entry(&mut self) -> Result<(String, Value)> {
+        let key = self.string()?;
+        let ty = self.u32()?;
+        let value = self.value(ty, 0).with_context(|| format!("metadata `{key}`"))?;
+        Ok((key, value))
     }
 
     fn string(&mut self) -> Result<String> {
@@ -538,19 +588,10 @@ fn read_header(file: &File, path: &Path, shard: usize, check_len: bool) -> Resul
 /// Parse the header of a file of `len` bytes. With `check_len` every tensor must lie inside it.
 fn parse_header(r: impl Read, len: u64, shard: usize, check_len: bool) -> Result<RawHeader> {
     let mut r = Reader { r, pos: 0, len };
-    ensure!(&r.bytes::<4>()? == b"GGUF", "not a GGUF file");
-    let version = r.u32()?;
-    ensure!((2..=3).contains(&version), "GGUF version {version} is not supported");
-    let (n_tensors, n_kv) = (r.u64()?, r.u64()?);
-    ensure!(
-        n_tensors <= MAX_COUNT && n_kv <= MAX_COUNT,
-        "implausible header: {n_tensors} tensors, {n_kv} metadata keys"
-    );
+    let (n_tensors, n_kv) = r.start()?;
     let mut kv = HashMap::with_capacity(n_kv.min(MAX_PREALLOC) as usize);
     for _ in 0..n_kv {
-        let key = r.string()?;
-        let ty = r.u32()?;
-        let value = r.value(ty, 0).with_context(|| format!("metadata `{key}`"))?;
+        let (key, value) = r.entry()?;
         kv.insert(key, value);
     }
     let align = match kv.get("general.alignment") {
@@ -724,12 +765,12 @@ mod tests {
 
     #[test]
     fn split_names() {
-        assert_eq!(split_pattern("modèle-00001-of-00002").unwrap(), Some(("modèle", 2)));
+        assert_eq!(split_name("modèle-00001-of-00002").unwrap(), Some(("modèle", 2)));
         for stem in ["mmproj-BF16", "a-1-of-2", "ééééééééééééééééé", "x€€€€€-of-€€€€€", "-00001-of-00002"] {
-            assert_eq!(split_pattern(stem).unwrap(), None, "{stem}");
+            assert_eq!(split_name(stem).unwrap(), None, "{stem}");
         }
         for stem in ["m-00001-of-00000", "m-00000-of-00002", "m-00003-of-00002", "m-00001-of-10000"] {
-            assert!(split_pattern(stem).is_err(), "{stem}");
+            assert!(split_name(stem).is_err(), "{stem}");
         }
     }
 

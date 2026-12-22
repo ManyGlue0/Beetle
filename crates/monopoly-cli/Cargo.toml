@@ -19,6 +19,7 @@ monopoly-core.workspace = true
 monopoly-cpu.workspace = true
 monopoly-cuda.workspace = true
 monopoly-families.workspace = true
+monopoly-hub.workspace = true
 monopoly-runtime.workspace = true
 monopoly-server.workspace = true
 monopoly-store.workspace = true

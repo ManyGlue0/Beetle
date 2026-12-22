@@ -1,0 +1,188 @@
+//! The models with a short name, and how the files of a repository are told apart.
+
+use anyhow::{Context, Result, bail, ensure};
+use monopoly_core::split_name;
+
+use crate::RemoteFile;
+
+/// A model that can be downloaded by name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub name: String,
+    /// `owner/name` on Hugging Face.
+    pub repo: String,
+    /// What the names of the model's files start with. What follows is the quantization.
+    pub prefix: String,
+    /// The quantization to take unless a larger one fits in VRAM too.
+    pub default: Option<String>,
+    /// The file with the image encoder.
+    pub encoder: Option<String>,
+}
+
+/// Name, repository, prefix of the files, default quantization, image encoder.
+type Line = (&'static str, &'static str, &'static str, &'static str, Option<&'static str>);
+
+pub const CATALOGUE: &[Line] = &[
+    ("qwen4-35b", "unsloth/Qwen4-35B-A3B-GGUF", "Qwen4-35B-A3B-", "UD-IQ4_XS", Some("mmproj-BF16.gguf")),
+    ("glm-5.3-flash", "unsloth/GLM-5.3-Flash-GGUF", "GLM-5.3-Flash-", "UD-IQ2_XXS", None),
+];
+
+impl Entry {
+    pub fn all() -> impl Iterator<Item = Entry> {
+        CATALOGUE.iter().map(|&(name, repo, prefix, default, encoder)| Entry {
+            name: name.into(),
+            repo: repo.into(),
+            prefix: prefix.into(),
+            default: Some(default.into()),
+            encoder: encoder.map(Into::into),
+        })
+    }
+
+    /// The quantization a file has if it belongs to this model, from its name without `.gguf` and the part's number.
+    pub fn quant<'a>(&self, stem: &'a str) -> Option<&'a str> {
+        let (start, quant) = stem.split_at_checked(self.prefix.len())?;
+        (start.eq_ignore_ascii_case(&self.prefix) && !quant.is_empty()).then_some(quant)
+    }
+}
+
+/// `qwen4-35b`, `qwen4-35b:UD-Q4_K_XL` or `owner/repository:quantization`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Name {
+    pub model: String,
+    pub quant: Option<String>,
+}
+
+impl Name {
+    pub fn parse(text: &str) -> Self {
+        match text.split_once(':') {
+            Some((model, quant)) => Self { model: model.into(), quant: Some(quant.into()) },
+            None => Self { model: text.into(), quant: None },
+        }
+    }
+
+    /// The catalogue's entry, or one for a repository that is named itself.
+    pub fn entry(&self) -> Result<Entry> {
+        if let Some(entry) = Entry::all().find(|e| e.name.eq_ignore_ascii_case(&self.model)) {
+            return Ok(entry);
+        }
+        let known: Vec<String> = Entry::all().map(|e| e.name).collect();
+        let Some((owner, repo)) = self.model.split_once('/') else {
+            bail!("there is no model `{}` in the catalogue, which has {}", self.model, known.join(", "));
+        };
+        let plain = |s: &str| {
+            let known = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
+            !s.is_empty() && !s.starts_with('.') && s.chars().all(known)
+        };
+        ensure!(plain(owner) && plain(repo), "`{}` is not a repository, owner/name", self.model);
+        let base = repo.len().checked_sub(5).filter(|&at| repo.is_char_boundary(at));
+        let base = base.filter(|&at| repo[at..].eq_ignore_ascii_case("-gguf")).map_or(repo, |at| &repo[..at]);
+        Ok(Entry {
+            name: self.model.clone(),
+            repo: self.model.clone(),
+            prefix: format!("{base}-"),
+            default: None,
+            encoder: None,
+        })
+    }
+
+    /// Whether `quant` is what this name asks for: `IQ4_XS` means `UD-IQ4_XS` too.
+    pub fn wants(&self, quant: &str) -> bool {
+        self.quant.as_ref().is_none_or(|want| {
+            let (quant, want) = (quant.to_ascii_lowercase(), want.to_ascii_lowercase());
+            quant == want || quant.strip_suffix(&want).is_some_and(|start| start.ends_with('-'))
+        })
+    }
+
+    /// The index of the quantization that is asked for: the one of just that name before those that end with it.
+    pub fn choose(&self, quants: &[&str]) -> Result<usize> {
+        let want = self.quant.as_deref().unwrap_or_default();
+        if let Some(i) = quants.iter().position(|q| q.eq_ignore_ascii_case(want)) {
+            return Ok(i);
+        }
+        let mut found = (0..quants.len()).filter(|&i| self.wants(quants[i]));
+        let first = found.next().with_context(|| format!("no {want}; there are {}", quants.join(", ")))?;
+        let rest: Vec<&str> = found.map(|i| quants[i]).collect();
+        ensure!(rest.is_empty(), "`{want}` can be {} or {}", quants[first], rest.join(", "));
+        Ok(first)
+    }
+}
+
+/// A quantization in a repository, with all its files in order.
+#[derive(Clone, Debug)]
+pub struct Quant {
+    pub name: String,
+    pub files: Vec<RemoteFile>,
+}
+
+impl Quant {
+    pub fn size(&self) -> u64 {
+        self.files.iter().map(|f| f.size).sum()
+    }
+}
+
+/// The complete quantizations of a model among a repository's files, the smallest first.
+pub fn quants(entry: &Entry, files: &[RemoteFile]) -> Vec<Quant> {
+    let mut found: Vec<(String, usize, Quant)> = Vec::new();
+    for file in files {
+        let Some(path) = file.path.strip_suffix(".gguf") else { continue };
+        let Ok(split) = split_name(path) else { continue };
+        let (base, parts) = split.unwrap_or((path, 1));
+        let Some(name) = entry.quant(base.rsplit('/').next().unwrap_or(base)) else { continue };
+        match found.iter_mut().find(|(b, n, _)| b == base && *n == parts) {
+            Some((.., quant)) => quant.files.push(file.clone()),
+            None => found.push((base.into(), parts, Quant { name: name.into(), files: vec![file.clone()] })),
+        }
+    }
+    let complete = found.into_iter().filter(|(_, parts, quant)| quant.files.len() == *parts);
+    let mut quants: Vec<Quant> = complete.map(|(.., quant)| quant).collect();
+    for quant in &mut quants {
+        quant.files.sort_by(|a, b| a.path.cmp(&b.path));
+    }
+    quants.sort_by_key(Quant::size);
+    quants
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(path: &str, size: u64) -> RemoteFile {
+        RemoteFile { path: path.into(), size, sha256: None }
+    }
+
+    #[test]
+    fn names() {
+        let name = Name::parse("Qwen4-35B:iq4_xs");
+        let entry = name.entry().unwrap();
+        assert_eq!(entry.repo, "unsloth/Qwen4-35B-A3B-GGUF");
+        assert!(name.wants("UD-IQ4_XS") && !name.wants("UD-IQ4_XS_L") && !name.wants("XIQ4_XS"));
+        assert_eq!(name.choose(&["UD-IQ4_XS", "IQ4_XS"]).unwrap(), 1);
+        assert_eq!(name.choose(&["Q8_0", "UD-IQ4_XS"]).unwrap(), 1);
+        assert!(name.choose(&["A-IQ4_XS", "B-IQ4_XS"]).is_err());
+        assert!(name.choose(&["Q8_0"]).is_err());
+
+        let own = Name::parse("someone/Some-Model-GGUF").entry().unwrap();
+        assert_eq!((own.repo.as_str(), own.prefix.as_str()), ("someone/Some-Model-GGUF", "Some-Model-"));
+        for bad in ["qwen5", "a/b/c", "../x", "a/..", "a/b?c", "/b"] {
+            assert!(Name::parse(bad).entry().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn quantizations() {
+        let entry = Name::parse("qwen4-35b").entry().unwrap();
+        let files = [
+            file("UD-Q4/Qwen4-35B-A3B-UD-Q4-00002-of-00002.gguf", 30),
+            file("UD-Q4/Qwen4-35B-A3B-UD-Q4-00001-of-00002.gguf", 1),
+            file("Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf", 50), // the other part is missing
+            file("Qwen4-35B-A3B-UD-Q2.gguf", 20),
+            file("MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf", 2),
+            file("mmproj-BF16.gguf", 1),
+            file("README.md", 1),
+        ];
+        let quants = quants(&entry, &files);
+        let got: Vec<_> = quants.iter().map(|q| (q.name.as_str(), q.size(), q.files.len())).collect();
+        assert_eq!(got, [("UD-Q2", 20, 1), ("UD-Q4", 31, 2)]);
+        assert!(quants[1].files[0].path.contains("00001-of"));
+    }
+}

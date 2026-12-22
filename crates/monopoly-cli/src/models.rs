@@ -1,0 +1,225 @@
+//! Models by name: finding them on this machine, and downloading them.
+
+use std::io::{IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail, ensure};
+use monopoly_core::{Header, gib};
+use monopoly_cuda::{Gpu, Limits};
+use monopoly_hub::{Entry, Hub, Name, Quant, RemoteFile};
+use monopoly_runtime::{Free, Options, Place};
+
+/// Whether a family runs this architecture.
+fn known(arch: &str) -> bool {
+    monopoly_families::FAMILIES.iter().any(|f| f.architectures().contains(&arch))
+}
+
+/// What is free on this machine.
+pub fn free() -> Result<Free> {
+    Ok(Free { vram: Gpu::new(0, &[], Limits::default())?.free_vram()?, ram: monopoly_cpu::free_ram() })
+}
+
+/// The file of a model given by path or by name. A person can have it downloaded if it is not here yet.
+pub fn find(model: &Path, folders: &[PathBuf]) -> Result<PathBuf> {
+    let text = model.to_string_lossy();
+    if let Some(path) = monopoly_hub::resolve(&text, folders, &known)? {
+        return Ok(path);
+    }
+    ensure!(
+        std::io::stdin().is_terminal() && std::io::stderr().is_terminal(),
+        "{text} is not on this machine; `monopoly pull {text}` downloads it"
+    );
+    eprintln!("{text} is not on this machine.");
+    pull(&text, folders, false, Then::Ask)?.context("not downloaded")
+}
+
+/// Print the models that are here, and those that could be.
+pub fn list(folders: &[PathBuf]) {
+    let models = monopoly_hub::scan(folders, &known);
+    let width = models.iter().map(|m| m.name().len()).max().unwrap_or(0);
+    for model in &models {
+        println!("{:width$}  {:6.1} GiB  {}", model.name(), gib(model.size as usize), model.path.display());
+    }
+    let here = |entry: &Entry| models.iter().any(|m| entry.quant(&m.stem).is_some());
+    let missing: Vec<Entry> = Entry::all().filter(|entry| !here(entry)).collect();
+    if models.is_empty() {
+        let folders: Vec<String> = folders.iter().map(|f| f.display().to_string()).collect();
+        println!("no models in {}", folders.join(" or "));
+    }
+    if !missing.is_empty() {
+        println!("\nto download with `monopoly pull`:");
+        for entry in missing {
+            println!("{}  from huggingface.co/{}", entry.name, entry.repo);
+        }
+    }
+}
+
+/// What to do once it is clear which files to download.
+#[derive(PartialEq)]
+pub enum Then {
+    Download,
+    /// Only if the person at the terminal agrees.
+    Ask,
+    /// Leave it at telling which.
+    Stop,
+}
+
+/// Download a model into the first folder and give its file; None if it was only to tell which one.
+pub fn pull(text: &str, folders: &[PathBuf], images: bool, then: Then) -> Result<Option<PathBuf>> {
+    let name = Name::parse(text);
+    let entry = name.entry()?;
+    let mut folder = folders.first().context("no folder for models")?.clone();
+    folder.extend(entry.repo.split('/'));
+    let hub = Hub::default();
+    let all = hub.files(&entry.repo)?;
+    let quants: Vec<Quant> = monopoly_hub::quants(&entry, &all);
+    ensure!(!quants.is_empty(), "{} has no GGUF files named {}*", entry.repo, entry.prefix);
+    let quant = match name.quant {
+        Some(_) => {
+            let quant = &quants[name.choose(&quants.iter().map(|q| q.name.as_str()).collect::<Vec<_>>())?];
+            monopoly_families::of(&hub.header(&entry.repo, quant)?)?;
+            quant
+        }
+        None => suitable(&hub, &entry, &quants)?,
+    };
+    let mut files = quant.files.clone();
+    if images {
+        files.push(encoder(&entry, &all)?);
+    }
+
+    let size: u64 = files.iter().map(|f| f.size).sum();
+    let (label, gibs) = (&quant.name, gib(size as usize));
+    println!("{label} of {}, {gibs:.1} GiB, into {}", entry.repo, folder.display());
+    if then == Then::Stop {
+        return Ok(None);
+    }
+    if then == Then::Ask {
+        eprint!("Download it? [y/N] ");
+        std::io::stderr().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        ensure!(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"), "not downloaded");
+    }
+    download(&hub, &entry.repo, &files, &folder)?;
+    Ok(Some(folder.join(files[0].path.split('/').collect::<PathBuf>())))
+}
+
+/// The largest quantization whose experts all fit in VRAM, without giving up drafts for it. If the one the catalogue
+/// recommends doesn't either, that one if it runs here, else the largest that does.
+fn suitable<'a>(hub: &Hub, entry: &Entry, quants: &'a [Quant]) -> Result<&'a Quant> {
+    // the kernels need quantized weights
+    let quants: Vec<&Quant> = quants.iter().filter(|q| !["BF16", "F16", "F32"].contains(&q.name.as_str())).collect();
+    let names = || quants.iter().map(|q| q.name.as_str()).collect::<Vec<_>>().join(", ");
+    let default = entry.default.as_ref().and_then(|name| quants.iter().position(|q| q.name == *name));
+    let Some(default) = default else {
+        ensure!(quants.len() == 1, "say which one, as in {}:{}; there are {}", entry.name, quants[0].name, names());
+        return Ok(quants[0]);
+    };
+    let Ok(free) = free() else { return Ok(quants[default]) };
+    eprintln!("looking for the version that suits this machine, with {:.1} GiB of VRAM free", gib(free.vram));
+    // None if it does not run here, else whether the experts are all in VRAM, and whether there are drafts
+    let fits = |quant: &Quant| -> Result<Option<(bool, bool)>> {
+        let model: Header = hub.header(&entry.repo, quant).with_context(|| format!("looking at {}", quant.name))?;
+        let family = monopoly_families::of(&model)?;
+        let plan = family.plan(&model, &Options { streams: 1, ..Options::default() }, free);
+        Ok(plan.ok().map(|plan| (plan.count(Place::Cpu) + plan.count(Place::Disk) == 0, plan.head)))
+    };
+    match fits(quants[default])? {
+        Some((true, drafts)) => {
+            let (mut low, mut high) = (default, quants.len()); // low fits, high does not
+            while high - low > 1 {
+                let middle = (low + high) / 2;
+                if fits(quants[middle])? == Some((true, drafts)) { low = middle } else { high = middle }
+            }
+            Ok(quants[low])
+        }
+        Some((false, _)) => Ok(quants[default]),
+        None => {
+            for quant in quants[..default].iter().rev() {
+                if fits(quant)?.is_some() {
+                    return Ok(quant);
+                }
+            }
+            bail!("no version of {} runs with the memory that is free here; there are {}", entry.name, names())
+        }
+    }
+}
+
+fn encoder(entry: &Entry, files: &[RemoteFile]) -> Result<RemoteFile> {
+    let named = files.iter().find(|f| Some(&f.path) == entry.encoder.as_ref());
+    let any = || files.iter().find(|f| f.path.starts_with("mmproj") && f.path.ends_with("F16.gguf"));
+    named.or_else(any).cloned().with_context(|| format!("{} has no image encoder", entry.repo))
+}
+
+fn download(hub: &Hub, repo: &str, files: &[RemoteFile], folder: &Path) -> Result<()> {
+    let there = |f: &&RemoteFile| std::fs::metadata(folder.join(&f.path)).is_ok_and(|m| m.len() == f.size);
+    let missing: u64 = files.iter().filter(|f| !there(f)).map(|f| f.size).sum();
+    if missing == 0 {
+        println!("it is there already");
+        return Ok(());
+    }
+    // parts of an earlier download count as missing here: they take their room as they arrive
+    let started = files.iter().any(|f| folder.join(format!("{}.chunks", f.path)).exists());
+    if let Some(space) = monopoly_hub::free_space(folder).filter(|&space| space < missing && !started) {
+        bail!("{:.1} GiB are missing, but the disk has room for {:.1}", gib(missing as usize), gib(space as usize));
+    }
+    let all: u64 = files.iter().map(|f| f.size).sum();
+    let (done, ended) = (AtomicU64::new(0), AtomicBool::new(false));
+    let start = Instant::now();
+    let result = std::thread::scope(|scope| {
+        if std::io::stderr().is_terminal() {
+            scope.spawn(|| show(&done, all, &ended));
+        }
+        let result = hub.download(repo, files, folder, &done);
+        ended.store(true, Relaxed);
+        result
+    });
+    result?;
+    println!("downloaded and checked in {}", time(start.elapsed().as_secs_f64()));
+    Ok(())
+}
+
+/// Keep a line about the progress up to date until it `ended`.
+fn show(done: &AtomicU64, all: u64, ended: &AtomicBool) {
+    const STEP: Duration = Duration::from_millis(250);
+    let (mut last, mut speed, mut steps) = (0, 0.0, 0);
+    let mut started = false;
+    while !ended.load(Relaxed) {
+        std::thread::sleep(STEP);
+        let now = done.load(Relaxed);
+        // what was there from an earlier time arrives all at once
+        if started {
+            let current = (now - last) as f64 / STEP.as_secs_f64();
+            steps += 1;
+            speed += (current - speed) / f64::from(steps.min(40));
+        }
+        started |= now > 0;
+        last = now;
+        let line = if now >= all {
+            "checking the files".to_owned()
+        } else {
+            let left = if speed > 0.0 { time((all - now) as f64 / speed) } else { "?".into() };
+            let [now, all] = [now, all].map(|bytes| gib(bytes as usize));
+            format!("{now:.2} of {all:.2} GiB, {:.1} MB/s, {left} left", speed / 1e6)
+        };
+        eprint!("\r{line:60}");
+    }
+    eprint!("\r{:60}\r", "");
+}
+
+fn time(seconds: f64) -> String {
+    let s = seconds.round() as u64;
+    match s {
+        0..60 => format!("{s} s"),
+        60..3600 => format!("{}:{:02} min", s / 60, s % 60),
+        _ => format!("{}:{:02} h", s / 3600, s % 3600 / 60),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn times() {
+    assert_eq!([4.4, 75.0, 7500.0].map(time), ["4 s", "1:15 min", "2:05 h"]);
+}

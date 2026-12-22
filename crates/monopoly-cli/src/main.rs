@@ -1,8 +1,10 @@
 mod chat;
 mod generate;
+mod models;
 mod npy;
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,13 +15,17 @@ use clap::{Args, Parser, Subcommand};
 use monopoly_core::chat::{Effort, Message, Role};
 use monopoly_core::{Gguf, Header, Sampling, Tokenizer, Value, gib};
 use monopoly_cuda::{Gpu, Limits, check};
-use monopoly_runtime::{Free, Image, Input, Options, Place};
+use monopoly_runtime::{Image, Input, Options, Place};
 use monopoly_server::Server;
 
 /// One inference engine for several families of large models.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
+    /// Folders with models, of which the first takes the downloads; ~/.monopoly/models if none is given. Several are
+    /// separated as in PATH
+    #[arg(long, global = true, env = "MONOPOLY_MODELS", value_name = "FOLDERS", hide_env_values = true)]
+    models: Option<OsString>,
     #[command(subcommand)]
     command: Command,
 }
@@ -87,10 +93,24 @@ enum Command {
         #[arg(long, default_value_t = 1)]
         parallel: usize,
     },
+    /// Download a model
+    Pull {
+        /// A name from the catalogue, as `list` shows them, or a repository on Hugging Face, owner/name. After a colon
+        /// the quantization, as in qwen4-35b:UD-Q4_K_XL; the largest that suits this machine if not given
+        model: String,
+        /// Its image encoder too
+        #[arg(long)]
+        images: bool,
+        /// Only tell which files it would be
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Show the models on this machine
+    List,
     /// Copy the experts of a model that is read from the disk while it runs into one file beside it, from which they
     /// load faster
     Pack {
-        /// A GGUF file; any part of a split one
+        /// Its name, its folder or its GGUF file
         model: PathBuf,
         /// Where to write them; only a file beside the model is found when it is loaded
         #[arg(short)]
@@ -164,7 +184,7 @@ struct ServerArgs {
 /// How to load a model.
 #[derive(Args)]
 struct Load {
-    /// A GGUF file; any part of a split one
+    /// Its name, as `list` shows them, its folder or its GGUF file
     model: PathBuf,
     /// Tokens of context; as many as fit if not given
     #[arg(long)]
@@ -324,8 +344,40 @@ enum Dev {
     Codecs { model: PathBuf },
 }
 
+impl Command {
+    /// The model a command is for, by name or path.
+    fn model(&mut self) -> Option<&mut PathBuf> {
+        match self {
+            Self::Run { load, .. }
+            | Self::Chat { load, .. }
+            | Self::Serve { load, .. }
+            | Self::Bench { load, .. }
+            | Self::Plan { load, .. }
+            | Self::Dev(Dev::Logits { load, .. } | Dev::Replay { load, .. }) => Some(&mut load.model),
+            Self::Pack { model, .. }
+            | Self::Dev(
+                Dev::Render { model, .. }
+                | Dev::Image { model, .. }
+                | Dev::Tokenize { model, .. }
+                | Dev::Codecs { model },
+            ) => Some(model),
+            // `inspect` is for files of any kind
+            Self::Pull { .. } | Self::List | Self::Dev(Dev::Inspect { .. }) => None,
+        }
+    }
+}
+
 fn main() -> Result<()> {
-    match Cli::parse().command {
+    let Cli { models, mut command } = Cli::parse();
+    let mut folders: Vec<PathBuf> = models.iter().flat_map(std::env::split_paths).collect();
+    folders.retain(|folder| !folder.as_os_str().is_empty());
+    if folders.is_empty() {
+        folders.extend(monopoly_hub::default_folder());
+    }
+    if let Some(model) = command.model() {
+        *model = models::find(model, &folders)?;
+    }
+    match command {
         Command::Run { load, prompt, n, sampling } => {
             let mut engine = generate::load(&load.model, &load.options()?)?;
             let sampling = sampling.get(engine.file());
@@ -360,6 +412,17 @@ fn main() -> Result<()> {
             generate::bench(&mut *engine, &prompts, n, runs as usize)
         }
         Command::Plan { load, parallel } => plan(&load, parallel),
+        Command::Pull { model, images, dry_run } => {
+            let then = if dry_run { models::Then::Stop } else { models::Then::Download };
+            if let Some(path) = models::pull(&model, &folders, images, then)? {
+                println!("{}\n`monopoly chat {model}` talks with it", path.display());
+            }
+            Ok(())
+        }
+        Command::List => {
+            models::list(&folders);
+            Ok(())
+        }
         Command::Pack { model, output } => pack(&model, output),
         Command::Dev(command) => dev(command),
     }
@@ -391,10 +454,7 @@ fn plan(load: &Load, parallel: usize) -> Result<()> {
     let family = monopoly_families::of(&model)?;
     let options = Options { streams: parallel, ..load.options()? };
     options.check(family)?;
-    let free = Free {
-        vram: Gpu::new(0, &[], Limits::default())?.free_vram()?,
-        ram: monopoly_cpu::free_ram(),
-    };
+    let free = models::free()?;
     let plan = family.plan(&model, &options, free)?;
 
     let size: u64 = model.tensors.iter().map(|t| t.n_bytes).sum();
@@ -466,9 +526,8 @@ fn pack(model: &Path, output: Option<PathBuf>) -> Result<()> {
 /// The name of a model's file, without the number of its part.
 fn model_name(path: &Path) -> String {
     let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-    let part = name.len().checked_sub("-00001-of-00002".len()).and_then(|at| name.split_at_checked(at));
-    match part {
-        Some((name, part)) if part.starts_with('-') && part.get(6..10) == Some("-of-") => name.to_owned(),
+    match monopoly_core::split_name(&name) {
+        Ok(Some((name, _))) => name.to_owned(),
         _ => name,
     }
 }

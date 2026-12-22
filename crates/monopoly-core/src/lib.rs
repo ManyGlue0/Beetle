@@ -10,7 +10,7 @@ mod tokenizer;
 mod types;
 mod writer;
 
-pub use gguf::{Gguf, Header, TensorInfo, Value};
+pub use gguf::{Gguf, Header, TensorInfo, Value, split_name};
 pub use sampling::Sampling;
 pub use tokenizer::Tokenizer;
 pub use types::GgmlType;

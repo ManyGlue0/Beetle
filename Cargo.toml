@@ -14,6 +14,7 @@ monopoly-core = { path = "crates/monopoly-core" }
 monopoly-cpu = { path = "crates/monopoly-cpu" }
 monopoly-cuda = { path = "crates/monopoly-cuda" }
 monopoly-nvcc = { path = "crates/monopoly-nvcc" }
+monopoly-hub = { path = "crates/monopoly-hub" }
 monopoly-runtime = { path = "crates/monopoly-runtime" }
 monopoly-store = { path = "crates/monopoly-store" }
 monopoly-server = { path = "crates/monopoly-server" }
