@@ -21,7 +21,7 @@ Monopoly will bring these engines together:
 ## Building
 
 Needs Rust, the CUDA toolkit (tested with 12.9) and, on Windows, the Visual Studio C++ build tools. To run it, an RTX 20
-or GTX 16 card or later with a driver for CUDA 12.4 or later.
+or GTX 16 card or later with a driver for CUDA 12.4 or later. Developed on Windows; on Linux it was tested in WSL.
 
 ```
 cargo build --release

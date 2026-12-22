@@ -132,13 +132,15 @@ The planner takes the free VRAM and RAM, reserves the context, and then:
 Qwen4 can be in the first two places and GLM in the third so far. `monopoly plan <model>` prints the result without
 loading anything, with the read speed of the model's disk if experts come from there, and flags override each choice.
 
-**Open: mixing `Cpu` and `Stream`.** When an expert is already in RAM, running it on the CPU may beat copying it to the
-GPU. No engine does this today. Whether it helps must be measured on GLM before the planner is allowed to choose it.
+**Not mixed: `Cpu` and `Stream`.** When an expert is already in RAM, running it on the CPU might beat copying it to the
+GPU. For GLM there is little to gain: about 18% of the 336 experts a token uses come from RAM. That is some 450 MB,
+which PCIe 4 copies in roughly 20 ms of a token's 270, largely while the disk is still reading others. This is an
+estimate from the counts, not a measurement of experts on the CPU.
 
 **Expert store.** GLM-SSD's two-tier cache is the base: frequency-based eviction, a learned profile of hot experts,
 prefetch of the next layer's likely experts, demand reads ahead of prefetches, and an optional repacked file with one
 read per expert. It is already independent of the model apart from three tensor names. Reads go through one interface
-with two backends: unbuffered overlapped reads on Windows (exists), `O_DIRECT` with io_uring on Linux (new).
+with two backends: unbuffered overlapped reads on Windows, `O_DIRECT` reads from several threads on Linux.
 
 **Budgets.** Every device and pinned allocation is charged to a budget and refused beyond it, as in the newest
 GLM-SSD. Its hard cap on resident RAM is a Windows call, and Linux needs an equivalent (**open**).
@@ -185,7 +187,10 @@ GLM-SSD's benchmark suite, which locks budgets and requires identical tokens bet
    be archived.
 4. **GLM-5.3-Flash.** Expert store on Windows, then the port with MTP. The family interface settles here. Done;
    GLM-SSD can be archived.
-5. **One planner.** Linux SSD reads, all three modes for both families, `pull` and the catalogue.
+5. **One planner.** Linux SSD reads, `pull` and the catalogue. Done, but for two things. Qwen4 cannot stream yet, which
+   only PCs with too little RAM for it would need; it comes after DeepSeek, the next user of the expert store. And
+   Linux was checked in WSL: all tests pass, Qwen4 and GLM run, but the models were on a Windows disk, so the speed of
+   the reads is not known.
 6. **Inkling 2.** With the DFlash2 and DSpark drafters, LoRA and training. InklingEngine can be archived.
 7. **DeepSeek V4 Flash.** Host side rewritten in Rust. DeepSeek-SSD can be archived.
 8. **A small dense model**, written from the "adding a family" guide alone, to test that the guide and the core hold up.
