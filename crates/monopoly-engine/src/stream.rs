@@ -11,11 +11,11 @@ use anyhow::{Context, Result, ensure};
 use monopoly_core::sampling::sample_allowed;
 use monopoly_core::{Gguf, Tokenizer};
 use monopoly_cuda::{DevBuf, Gpu};
-use monopoly_runtime::{Begun, ChatFormat, Drafted, Input, Model, Pace, Rarity, Row, Span};
+use monopoly_runtime::{Begun, ChatFormat, Drafted, Input, Model, Pace, Rarity, Reading, Row, Scores, Span};
 
 use crate::draft::PassRows;
 use crate::engine::{Engine, Work};
-use crate::network::Network;
+use crate::network::{Config, Network};
 use crate::pass::Tokens;
 
 /// How far from the end of a prompt the reasoning can start: what an answer without any begins with is longer.
@@ -272,6 +272,7 @@ impl<N: Network> Model for Engine<N> {
     ) -> Result<Option<Begun>> {
         let s = row.stream;
         ensure!(s < self.streams.len(), "there is no stream {s}");
+        ensure!(!self.config().both_ways(), "this model answers questions and writes nothing");
         ensure!(!prompt.is_empty(), "an empty prompt");
         let context = self.state.rooms.positions;
         ensure!(prompt.len() <= context, "the prompt has {} tokens and the context {context}", prompt.len());
@@ -316,6 +317,10 @@ impl<N: Network> Model for Engine<N> {
         stream.rarity.add(token);
         each(0, token);
         Ok(())
+    }
+
+    fn decide(&mut self, readings: &[Reading]) -> Result<Scores> {
+        self.decide_all(readings)
     }
 
     fn drafted(&mut self, stream: usize) -> Drafted {

@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, ensure};
 use monopoly_core::{Header, Value};
-use monopoly_cuda::attention::Heads;
+use monopoly_cuda::attention::{Heads, Sets};
 use monopoly_cuda::kv::KvFormats;
 use monopoly_cuda::shortconv::ShortConv;
 use monopoly_engine::{Memory, Mixture, Rope, Shape};
@@ -36,6 +36,8 @@ pub struct Config {
     pub conv: usize,
     /// For attention to everything, and with a window where that has another.
     ropes: Vec<Rope>,
+    /// Attention to everything is also to what follows.
+    both_ways: bool,
 }
 
 impl monopoly_engine::Config for Config {
@@ -45,8 +47,8 @@ impl monopoly_engine::Config for Config {
         let key = |s: &str| format!("{arch}.{s}");
         let int = |s: &str| g.u64(&key(s)).map(|v| v as usize);
         let float = |s: &str| g.f64(&key(s)).map(|v| v as f32);
-        let causal = !matches!(g.get(&key("attention.causal")), Some(Value::Bool(false)));
-        ensure!(causal, "this model makes decisions and does not write");
+        let both_ways = matches!(g.get(&key("attention.causal")), Some(Value::Bool(false)));
+        ensure!(!both_ways || arch == "lfm3", "an LFM2 model that reads both ways");
 
         let (n_embd, n_layer) = (int("embedding_length")?, int("block_count")?);
         let queries = int("attention.head_count")?;
@@ -87,6 +89,7 @@ impl monopoly_engine::Config for Config {
             heads: Heads::new(queries, queries, size, n_rot, rms_eps),
             conv: int("shortconv.l_cache")?,
             ropes,
+            both_ways,
         };
         c.check().context("the model's hyperparameters are outside what the kernels can run")?;
         Ok(c)
@@ -111,6 +114,10 @@ impl monopoly_engine::Config for Config {
             parts: (2 * self.n_ff).max(3 * self.n_embd),
             drafting: Vec::new(),
         }
+    }
+
+    fn both_ways(&self) -> bool {
+        self.both_ways
     }
 
     /// The convolution's, the attention's, the feed-forward block's, the experts'.
@@ -140,6 +147,9 @@ impl Config {
         for mixer in &c.mixers {
             if let Mixer::Attention { kv, .. } = *mixer {
                 c.heads_of(kv).check()?;
+                if c.both_ways {
+                    Sets::check(c.heads_of(kv))?;
+                }
                 heads.push(kv);
             }
         }

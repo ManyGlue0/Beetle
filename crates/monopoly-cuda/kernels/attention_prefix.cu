@@ -1,7 +1,7 @@
 // Prefill attention on the tensor cores for chunks whose tokens all attend to their whole causal prefix (cells
 // 0..position), or to the last `window` tokens of it: mp_attn_prefix_HD_G then mp_attn_prefix_combine. HD: the head size,
 // G query heads per KV head. Needs sm_80 (f16 m16n8k16 MMA, ldmatrix, cvt.f16x2); the host takes the per-token
-// path (mp_attn_split_HD_G) before that.
+// path (mp_attn_split_HD_G) before that. mp_attn_sets_HD_G is the same for a prompt that is read whole, both ways.
 #include "common.cuh"
 #include "kv.cuh"
 
@@ -67,18 +67,20 @@ __device__ __forceinline__ void st8(uint16_t* tile, int r, int col, const void* 
 // them, up to the tile's last position; `first` is the first one that any token of the chunk attends to (prefix_first).
 // Per row (token x, head h) part[((x n_head + h) NS + sp)][HD] = sum p v and ml[..] = (max score, sum p)
 // with scores in log2 units (q pre-scaled by scale log2 e). Rows whose position is before the chunk keep (-inf, 0).
+// SETS: the T tokens are a whole prompt, from cell 0 on. Token x attends to the first `shared` cells and to those from
+// own[2 x] up to own[2 x + 1], wherever it is itself; there is no window.
 __device__ __forceinline__ int prefix_first(int pos, int window) { return window ? max(0, pos - window + 1) : 0; }
 
-template <int HD, int G>
+template <int HD, int G, bool SETS = false>
 __device__ __forceinline__ void attn_pf(const float* __restrict__ q, const void* __restrict__ kc, const void* __restrict__ vc, int kf, int vf,
                                         const int* __restrict__ posp, float* __restrict__ part, float* __restrict__ ml, int T, int n_kv,
-                                        int NS, int CH, float scale, int window, int wrap) {
+                                        int NS, int CH, float scale, int window, int wrap, const int* __restrict__ own = nullptr, int shared = 0) {
     using namespace fa;
     constexpr int TQ = R / G;
     __shared__ __align__(16) uint16_t sQ[R * HD], sK[BC * HD], sV[BC * HD];
     const int kvh = blockIdx.y, sp = blockIdx.z, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t4 = lane & 3;
     const int pos0 = *posp, t0 = blockIdx.x * TQ, n_head = n_kv * G;
-    const int pmax = pos0 + min(t0 + TQ, T) - 1;
+    const int pmax = SETS ? T - 1 : pos0 + min(t0 + TQ, T) - 1;
     const int c0 = prefix_first(pos0, window) + sp * CH, lo = prefix_first(pos0 + t0, window);
     if (c0 > pmax) return;
     const int c1 = min(c0 + CH, pmax + 1);
@@ -93,6 +95,12 @@ __device__ __forceinline__ void attn_pf(const float* __restrict__ q, const void*
     // this thread's rows: 16 warp + g (a) and + 8 (b)
     const int ra = 16 * warp + g, rb = ra + 8;
     const int pa = pos0 + min(t0 + ra / G, T - 1), pb = pos0 + min(t0 + rb / G, T - 1);
+    const int2 oa = SETS ? reinterpret_cast<const int2*>(own)[pa] : make_int2(0, 0);
+    const int2 ob = SETS ? reinterpret_cast<const int2*>(own)[pb] : make_int2(0, 0);
+    const auto hidden = [&](int c, int p, int2 o) {
+        if (SETS) return c >= shared && (c < o.x || c >= o.y);
+        return c > p || (window && c <= p - window);
+    };
     constexpr int NV = HD / 8;
     float o[NV][4];
 #pragma unroll
@@ -121,15 +129,15 @@ __device__ __forceinline__ void attn_pf(const float* __restrict__ q, const void*
             mma(s[0], a, b[0], b[1]);
             mma(s[1], a, b[2], b[3]);
         }
-        // causal mask, online softmax (log2 units); the row max over the quad sharing the row
+        // mask, online softmax (log2 units); the row max over the quad sharing the row
         float xa = -INFINITY, xb = -INFINITY;
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
 #pragma unroll
             for (int e = 0; e < 2; ++e) {
                 const int c = cb + 8 * j + 2 * t4 + e;
-                if (c > pa || (window && c <= pa - window)) s[j][e] = -INFINITY;
-                if (c > pb || (window && c <= pb - window)) s[j][2 + e] = -INFINITY;
+                if (hidden(c, pa, oa)) s[j][e] = -INFINITY;
+                if (hidden(c, pb, ob)) s[j][2 + e] = -INFINITY;
                 xa = fmaxf(xa, s[j][e]);
                 xb = fmaxf(xb, s[j][2 + e]);
             }
@@ -201,14 +209,27 @@ MP_ATTN_PREFIX(64, 2)
 MP_ATTN_PREFIX(64, 4)
 MP_ATTN_PREFIX(64, 8)
 
-// Grid (n_head, T), hd threads: token z (position *posp + z) merges its chunks of mp_attn_prefix_HD_G,
+#define MP_ATTN_SETS(HD, G)                                                                                                     \
+    MP_KERNEL void __launch_bounds__(128, 2)                                                                                \
+        mp_attn_sets_##HD##_##G(const float* __restrict__ q, const void* __restrict__ kc, const void* __restrict__ vc, int kf, int vf, \
+                                const int* __restrict__ posp, float* __restrict__ part, float* __restrict__ ml, int T, int n_kv, \
+                                int NS, int CH, float scale, const int* __restrict__ own, int shared) {                     \
+        attn_pf<HD, G, true>(q, kc, vc, kf, vf, posp, part, ml, T, n_kv, NS, CH, scale, 0, 0, own, shared);                 \
+    }
+MP_ATTN_SETS(128, 1)
+MP_ATTN_SETS(128, 2)
+MP_ATTN_SETS(128, 4)
+MP_ATTN_SETS(128, 8)
+
+// Grid (n_head, T), hd threads: token z (position *posp + z) merges its chunks of mp_attn_prefix_HD_G, or with `sets` all
+// chunks of mp_attn_sets_HD_G:
 // out[z][h] = attention * sigmoid(gate), if there is one: gate + z g_row + h g_head, and g_value
 // values on for each of a head's.
 MP_KERNEL void mp_attn_prefix_combine(const float* __restrict__ part, const float* __restrict__ ml, const float* __restrict__ gate, int g_row,
                                       int g_head, int g_value, float* __restrict__ out, const int* __restrict__ posp, int n_head, int NS, int CH, int hd,
-                                      int window) {
+                                      int window, int sets) {
     const int h = blockIdx.x, z = blockIdx.y, i = threadIdx.x;
-    const int first = prefix_first(*posp, window), pos = *posp + z;
+    const int first = prefix_first(*posp, window), pos = sets ? gridDim.y - 1 : *posp + z;
     const int s0 = (prefix_first(pos, window) - first) / CH, s1 = (pos - first) / CH;
     const size_t o0 = ((size_t)z * n_head + h) * NS;
     float M = -INFINITY;

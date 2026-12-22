@@ -3,6 +3,7 @@
 //! and takes tokens through a layer (`Network`); a model that guesses tokens ahead is a `Drafter`.
 
 mod chain;
+mod decide;
 pub mod dflash;
 mod draft;
 mod engine;

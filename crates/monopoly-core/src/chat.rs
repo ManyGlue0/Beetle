@@ -10,6 +10,7 @@ use base64::Engine as _;
 use serde_json::{Map, Value};
 
 use crate::Tokenizer;
+pub use crate::python::python_json;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
@@ -114,7 +115,11 @@ fn content(content: &Value) -> Result<(String, Vec<ImageFile>)> {
 fn image(part: &Value) -> Result<Vec<u8>> {
     let place = [&part["image_url"], &part["image"], &part["url"]].into_iter().find(|v| !v.is_null());
     let place = place.context("an image part without an image_url")?;
-    let url = place["url"].as_str().or(place.as_str()).context("an image_url without a url")?;
+    data_url(place["url"].as_str().or(place.as_str()).context("an image_url without a url")?)
+}
+
+/// The file in a `data:` URL.
+pub fn data_url(url: &str) -> Result<Vec<u8>> {
     let data = url.strip_prefix("data:").context("an image that is not a data: URL; others are not fetched")?;
     let (kind, data) = data.split_once(',').context("a data: URL without data")?;
     ensure!(kind.ends_with(";base64"), "a data: URL that is not in base64");
@@ -280,19 +285,6 @@ impl Utf8Stream {
         let text = String::from_utf8_lossy(&self.0[..n]).into_owned();
         self.0.drain(..n);
         text
-    }
-}
-
-/// JSON as Python's `json.dumps(v, ensure_ascii=False)` writes it, which is what chat templates give the models.
-pub fn python_json(v: &Value) -> String {
-    let list = |items: Vec<String>| items.join(", ");
-    match v {
-        Value::Object(m) => {
-            let item = |(k, v): (&String, &Value)| format!("{}: {}", Value::from(k.as_str()), python_json(v));
-            format!("{{{}}}", list(m.iter().map(item).collect()))
-        }
-        Value::Array(a) => format!("[{}]", list(a.iter().map(python_json).collect())),
-        _ => v.to_string(),
     }
 }
 

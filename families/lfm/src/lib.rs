@@ -2,6 +2,7 @@
 
 pub mod chat;
 pub mod config;
+mod decisions;
 mod family;
 pub mod model;
 

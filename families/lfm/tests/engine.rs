@@ -2,11 +2,12 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
-use monopoly_core::{Gguf, Value};
+use monopoly_core::{Gguf, Sampling, Value};
 use monopoly_lfm::{Engine, Options};
-use monopoly_testing::{Build, adapters, alone, begin, going_back, text};
+use monopoly_runtime::{Model, Reading, Row, Slot};
+use monopoly_testing::{Build, adapters, alone, apart, begin, going_back, input, text};
 
 const D: usize = 384;
 const FF: usize = 640;
@@ -24,15 +25,17 @@ enum Version {
     Moe,
     /// Heads of 128 with gates and norms after the blocks, windows, two rope bases, and convolutions over 7 tokens.
     Lfm3,
+    /// The same, but it reads both ways and only answers questions.
+    D1,
 }
 
-use Version::{Lfm2, Lfm3, Moe};
+use Version::{D1, Lfm2, Lfm3, Moe};
 
 /// KV heads of each layer, 0 for a convolution, and whether its attention has a window.
 const LAYERS: [(usize, bool); 6] = [(0, false), (2, true), (0, false), (0, false), (2, false), (0, false)];
 
 fn model(version: Version) -> PathBuf {
-    static PATHS: [OnceLock<PathBuf>; 3] = [const { OnceLock::new() }; 3];
+    static PATHS: [OnceLock<PathBuf>; 4] = [const { OnceLock::new() }; 4];
     PATHS[version as usize].get_or_init(|| write(version, HashMap::new())).clone()
 }
 
@@ -42,11 +45,11 @@ fn write(version: Version, merged: HashMap<String, Vec<f32>>) -> PathBuf {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("small-{version:?}{of}.gguf"));
     let mut b = Build::new(5);
     b.merged = merged;
-    let newer = version == Lfm3;
+    let newer = matches!(version, Lfm3 | D1);
     let (arch, heads, size, conv) = match version {
         Lfm2 => ("lfm2", 8, 64, 3),
         Moe => ("lfm2moe", 8, 64, 3),
-        Lfm3 => ("lfm3", 4, 128, 7),
+        Lfm3 | D1 => ("lfm3", 4, 128, 7),
     };
     b.file.kv("general.architecture", Value::Str(arch.into()));
     for (key, v) in [
@@ -81,6 +84,9 @@ fn write(version: Version, merged: HashMap<String, Vec<f32>>) -> PathBuf {
         let windows = LAYERS.map(|(_, window)| Value::Bool(window)).to_vec();
         b.file.kv("lfm3.attention.sliding_window_pattern", Value::Arr(windows));
         b.values("rope_freqs.weight", &[size / 2], 4.0, 1.0);
+    }
+    if version == D1 {
+        b.file.kv("lfm3.attention.causal", Value::Bool(false));
     }
     b.vocabulary("lfm2", VOCAB, &[]);
 
@@ -175,6 +181,56 @@ fn prompts_go_on_from_what_is_known() {
     let mut e = load(Lfm2, small);
     begin(&mut e, 0, &text(50, 1, VOCAB));
     assert_eq!(begin(&mut e, 0, &text(50, 1, VOCAB)[..10]).0, 9);
+}
+
+/// The scores of two answers at some tokens.
+fn decide(e: &mut Engine, tokens: &[u32], shared: usize, ends: &[usize], at: &[usize]) -> Vec<Vec<f32>> {
+    let labels: Arc<[Vec<u32>]> = [vec![3], vec![5, 9]].into();
+    let slots = at.iter().map(|&at| Slot { at, labels: labels.clone() }).collect();
+    let reading = Reading { prompt: input(tokens), shared, ends: ends.to_vec(), slots };
+    e.decide(&[reading]).unwrap().remove(0)
+}
+
+#[test]
+fn questions_in_order() {
+    let _alone = alone();
+    let mut e = load(Lfm2, Options { chunk: Some(64), ..Options::default() });
+    let about = text(200, 1, VOCAB);
+    for seed in [2, 3, 2] {
+        let prompt = [&about[..], &text(90, seed, VOCAB)].concat();
+        let scores = decide(&mut e, &prompt, 200, &[290], &[289]);
+        // what they are about was read before, for the first question or for this one
+        let mut fresh = load(Lfm2, Options::default());
+        begin(&mut fresh, 0, &prompt);
+        let logits = fresh.logits().unwrap();
+        let want = [logits[3], logits[5].max(logits[9])];
+        assert!(apart(&scores[0], &want) < 0.05, "{:?} and {want:?}", scores[0]);
+    }
+}
+
+#[test]
+fn questions_both_ways() {
+    let _alone = alone();
+    let mut e = load(D1, Options::default());
+    let prompt = text(300, 1, VOCAB);
+    let (ends, at) = ([190, 300], [150, 189, 299]);
+    let scores = decide(&mut e, &prompt, 100, &ends, &at);
+    assert_eq!(scores.len(), 3);
+    assert_eq!(decide(&mut e, &prompt, 100, &ends, &at), scores);
+    // a place sees what comes after it
+    let mut other = prompt.clone();
+    other[180] = (other[180] + 1) % 256;
+    let changed = decide(&mut e, &other, 100, &ends, &at);
+    assert!((0..3).all(|i| changed[i] != scores[i]));
+    // it matters what all questions read
+    let alone = decide(&mut e, &prompt, 1, &ends, &at);
+    assert_ne!(alone, scores);
+
+    let row = Row { stream: 0, sampling: &Sampling::GREEDY, allowed: None, most: 1 };
+    assert!(e.begin(row, &input(&prompt), false, &mut |_| true).is_err());
+    let slots = vec![Slot { at: 600, labels: [vec![1]].into() }];
+    let long = Reading { prompt: input(&text(601, 1, VOCAB)), shared: 1, ends: vec![601], slots };
+    assert!(e.decide(&[long]).is_err());
 }
 
 #[test]

@@ -18,6 +18,8 @@ pub struct Reader {
     pub(crate) std: [f32; 3],
     /// How large images are cut, if they are.
     pub(crate) tiling: Option<Tiling>,
+    /// An image with more pixels is brought down to so many first.
+    pub(crate) first: usize,
 }
 
 /// How the size is chosen to which an image is resized.
@@ -46,6 +48,12 @@ impl ImageReader for Reader {
     }
 
     fn prepare(&self, image: &Image) -> Prepared {
+        let pixels = image.width * image.height;
+        if pixels > self.first {
+            let scale = (self.first as f64 / pixels as f64).sqrt();
+            let [width, height] = [image.width, image.height].map(|n| ((n as f64 * scale) as usize).max(1));
+            return self.prepare(&self.resize(image, width, height));
+        }
         let (width, height) = match self.size {
             Size::Sides => self.by_sides(image.width, image.height),
             Size::Shape => self.by_shape(image.width, image.height),
@@ -205,6 +213,7 @@ mod tests {
         mean: [0.5; 3],
         std: [0.5; 3],
         tiling: None,
+        first: usize::MAX,
     };
 
     #[test]

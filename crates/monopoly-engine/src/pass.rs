@@ -6,7 +6,7 @@
 //! and writes the sums anyway.
 
 use anyhow::Result;
-use monopoly_cuda::attention::{Attention, Cache, Cells, Heads, Places, Prefix};
+use monopoly_cuda::attention::{Attention, Cache, Cells, Heads, Places, Prefix, Sets};
 use monopoly_cuda::gated::{self, Step};
 use monopoly_cuda::ops;
 use monopoly_cuda::shortconv::{Rows, ShortConv};
@@ -32,6 +32,16 @@ pub struct Pass<'a, N> {
     pub eps: f32,
     /// The images of the stream; only those among the tokens matter.
     pub images: &'a [ImageRows],
+    /// Which tokens see each other, if they do not only see those before them.
+    pub sets: Option<&'a Seen>,
+}
+
+/// What the tokens of a prompt that is read both ways attend to where there is no window.
+pub enum Seen {
+    /// The table that `Sets::own` is, and the number of tokens that all read.
+    Sets { own: DevBuf, shared: usize },
+    /// For GPUs that cannot do that: `Sets::cells`.
+    Listed { list: DevBuf, count: DevBuf },
 }
 
 /// Which tokens a pass is over.
@@ -153,6 +163,16 @@ impl<N: Network> Pass<'_, N> {
         let position = b.position.ptr;
         step.products(b.x.ptr, &step.attention_in(w, h, m))?;
         step.remember(w, h, cache, Places { position, rope: &self.state.ropes[rope].all }, m)?;
+        match self.sets.filter(|_| window == 0) {
+            Some(&Seen::Sets { ref own, shared }) => {
+                return step.attend_sets(w, h, cache, Sets { position, own: own.ptr, shared }, m, b.y.ptr);
+            }
+            Some(Seen::Listed { list, count }) => {
+                let cells = Cells::Listed { list: list.ptr, count: count.ptr, stride: self.t };
+                return step.attend(w, h, cache, cells, m, b.y.ptr);
+            }
+            None => {}
+        }
         match self.prefix() {
             Some(end) => step.attend_prefix(w, h, cache, Prefix { position, end, window }, m, b.y.ptr),
             None => step.attend(w, h, cache, Cells::Spans(b.spans(window)), m, b.y.ptr),
@@ -189,6 +209,26 @@ impl<N: Network> Pass<'_, N> {
         let output = &self.net.trunk().output;
         Step { q8: self.b.q8.q8().at(i * output.k), t: 1, single: true, ..self.step() }.product(output, logits)?;
         self.soften(logits, 1)
+    }
+
+    /// After `finish`: make the input of the output matrix that of only some tokens, which are given in order.
+    pub fn gather(&self, tokens: &[usize]) -> Result<()> {
+        let (q, k) = (self.b.q8.q8(), self.net.trunk().output.k);
+        debug_assert!(tokens.is_sorted_by(|a, b| a < b));
+        // a row never takes the place of one that is still to move
+        tokens.iter().enumerate().filter(|(i, at)| i != *at).try_for_each(|(i, &at)| {
+            let (from, to) = (q.at(at * k), q.at(i * k));
+            self.gpu.copy(to.values, from.values, k)?;
+            self.gpu.copy(to.scales, from.scales, k / 32 * 4)
+        })
+    }
+
+    /// The logits of rows `first..first + n` after `gather`.
+    pub fn gathered(&self, first: usize, n: usize, logits: u64) -> Result<()> {
+        let output = &self.net.trunk().output;
+        let single = n == 1;
+        Step { q8: self.b.q8.q8().at(first * output.k), t: n, single, ..self.step() }.product(output, logits)?;
+        self.soften(logits, n)
     }
 
     /// The logits of the last token.

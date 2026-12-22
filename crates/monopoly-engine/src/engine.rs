@@ -61,7 +61,7 @@ pub struct Short {
 pub struct Engine<N: Network> {
     // they refer to the buffers below, so they go first
     graphs: RefCell<HashMap<Work, Graph>>,
-    batch: Option<Scratch>,
+    pub(crate) batch: Option<Scratch>,
     pub(crate) short: Short,
     pub(crate) single: Scratch,
     pub(crate) drafting: Option<Drafting<N>>,
@@ -413,7 +413,7 @@ impl<N: Network> Engine<N> {
 
     pub fn pass<'a>(&'a self, b: &'a Scratch, t: usize, rows: Tokens<'a>) -> Pass<'a, N> {
         let eps = self.net.trunk().eps;
-        Pass { gpu: &self.gpu, net: &self.net, state: &self.state, b, t, rows, eps, images: &[] }
+        Pass { gpu: &self.gpu, net: &self.net, state: &self.state, b, t, rows, eps, images: &[], sets: None }
     }
 
     /// Something else than a step is about to run.
@@ -436,7 +436,7 @@ impl<N: Network> Engine<N> {
     }
 
     /// Make room for chunks of `tokens`.
-    fn ensure_batch(&mut self, tokens: usize) -> Result<()> {
+    pub(crate) fn ensure_batch(&mut self, tokens: usize) -> Result<()> {
         // a scratch for one token would select the kernels for decoding
         let cap = tokens.max(2);
         if self.batch.as_ref().is_none_or(|b| b.cap < cap) {

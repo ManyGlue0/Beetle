@@ -12,7 +12,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::Service;
 use crate::answer::{Answer, LoopGuard, Out, Reader};
 use crate::constraint::{Constraint, Grammars};
-use crate::worker::Job;
+use crate::worker::Writing;
 
 /// How the client wants its answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -168,7 +168,7 @@ pub fn read(
     chat: bool,
     out: UnboundedSender<Out>,
     place: OwnedSemaphorePermit,
-) -> Result<(Job, Form)> {
+) -> Result<(Writing, Form)> {
     ensure!(body.is_object(), "the request is not a JSON object");
     ensure!(count(body, "n")?.unwrap_or(1) == 1, "there can be only one answer (n = 1)");
     let logprobs = field(body, "logprobs").is_some_and(|v| *v != Value::Bool(false));
@@ -240,7 +240,8 @@ pub fn read(
         stream: flag(body, "stream")?.unwrap_or(false),
         usage: flag(&body["stream_options"], "include_usage")?.unwrap_or(false),
     };
-    Ok((Job { prompt, sampling: sampling(body, &options.sampling, options.seed)?, answer, _place: place }, form))
+    let sampling = sampling(body, &options.sampling, options.seed)?;
+    Ok((Writing { prompt, sampling, answer, _place: place }, form))
 }
 
 #[cfg(test)]

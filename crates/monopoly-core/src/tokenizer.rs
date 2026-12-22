@@ -73,6 +73,8 @@ const TYPE_USER_DEFINED: u64 = 4;
 pub struct Tokenizer {
     tokens: Vec<String>,
     special: Vec<bool>,
+    /// Those of them that are not ones the vocabulary was given for words of its own.
+    controls: Vec<u32>,
     ids: HashMap<String, u32>,
     /// (left, right) symbols to (rank, merged symbol). A symbol is a token id, or from `tokens.len()` on an
     /// intermediate that the vocabulary lacks.
@@ -118,9 +120,11 @@ impl Tokenizer {
         let tokens: Vec<String> =
             g.arr("tokenizer.ggml.tokens")?.iter().map(|v| v.as_str().unwrap_or_default().to_owned()).collect();
         let mut special = vec![false; tokens.len()];
+        let mut controls = Vec::new();
         if let Some(types) = g.get("tokenizer.ggml.token_type").and_then(Value::as_arr) {
-            for (s, t) in special.iter_mut().zip(types) {
+            for (i, (s, t)) in special.iter_mut().zip(types).enumerate() {
                 *s = matches!(t.as_u64(), Some(TYPE_CONTROL | TYPE_USER_DEFINED));
+                controls.extend((t.as_u64() == Some(TYPE_CONTROL)).then_some(i as u32));
             }
         }
         let mut ids = HashMap::with_capacity(tokens.len());
@@ -178,6 +182,7 @@ impl Tokenizer {
             whole_tokens: pre.whole_tokens,
             tokens,
             special,
+            controls,
             ids,
             merges,
             fallback,
@@ -199,6 +204,19 @@ impl Tokenizer {
     /// Control and user-defined tokens, such as `<|im_start|>`.
     pub fn is_special(&self, id: u32) -> bool {
         self.special.get(id as usize).copied().unwrap_or(false)
+    }
+
+    /// The strings of the control tokens.
+    pub fn controls(&self) -> impl Iterator<Item = &str> {
+        self.controls.iter().map(|&id| self.tokens[id as usize].as_str())
+    }
+
+    /// The token that a text is alone.
+    pub fn single(&self, text: &str) -> Option<u32> {
+        match self.encode_text(text).ok()?[..] {
+            [token] => Some(token),
+            _ => None,
+        }
     }
 
     /// Encode text that is only text: special-token strings in it stay ordinary characters.

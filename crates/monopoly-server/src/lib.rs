@@ -1,4 +1,5 @@
-//! An HTTP server with the OpenAI API: `/v1/chat/completions`, `/v1/completions`, `/v1/models` and `/health`.
+//! An HTTP server with the OpenAI API: `/v1/chat/completions`, `/v1/completions`, `/v1/models` and `/health`, and
+//! for models that answer questions instead of writing the System One API: `/v1/systemone`.
 //!
 //! It answers this machine without a key and other machines only with one, unless told otherwise.
 
@@ -26,11 +27,11 @@ use futures_util::StreamExt;
 use monopoly_core::{Sampling, Tokenizer};
 use monopoly_runtime::{ChatFormat, Model};
 use serde_json::{Value, json};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 use constraint::Grammars;
 use reply::Reply;
-use worker::{Job, Worker};
+use worker::{Job, Question, Worker};
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -158,6 +159,7 @@ fn router(service: Arc<Service>) -> Router {
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(|state, headers, body| answer(state, headers, body, true)))
         .route("/v1/completions", post(|state, headers, body| answer(state, headers, body, false)))
+        .route("/v1/systemone", post(decide))
         .layer(from_fn_with_state(service.clone(), admit))
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
         .with_state(service);
@@ -218,12 +220,15 @@ async fn admit(State(service): State<Arc<Service>>, request: Request, next: Next
 }
 
 async fn models(State(service): State<Arc<Service>>) -> Json<Value> {
+    let kinds = if service.format.images().is_some() { &["text", "image"][..] } else { &["text"] };
+    let gives = if service.format.decisions().is_some() { "decisions" } else { "text" };
     let model = json!({
         "id": service.options.name,
         "object": "model",
         "created": 0,
         "owned_by": "monopoly",
         "context_length": service.context,
+        "architecture": {"input_modalities": kinds, "output_modalities": [gives]},
     });
     Json(json!({"object": "list", "data": [model]}))
 }
@@ -252,8 +257,13 @@ async fn answer(State(service): State<Arc<Service>>, headers: HeaderMap, body: B
     try_answer(service, headers, body, chat).await.unwrap_or_else(|error| error)
 }
 
-async fn try_answer(service: Arc<Service>, headers: HeaderMap, body: Body, chat: bool) -> Result<Response, Response> {
-    if !is_json(&headers) {
+/// The body of a request, and its place among those that are taken at once.
+async fn take(
+    service: &Service,
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<(Vec<u8>, OwnedSemaphorePermit), Response> {
+    if !is_json(headers) {
         return Err(error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "the Content-Type is not application/json"));
     }
     let busy = || error(StatusCode::SERVICE_UNAVAILABLE, "too many requests are waiting already");
@@ -265,18 +275,54 @@ async fn try_answer(service: Arc<Service>, headers: HeaderMap, body: Body, chat:
     };
     // only now, so that slow senders do not take the places of others
     let place = service.places.clone().try_acquire_owned().map_err(|_| busy())?;
+    Ok((body, place))
+}
+
+/// Do what a request needs before the GPU, on a thread that may take its time.
+async fn prepare<T: Send + 'static>(
+    body: Vec<u8>,
+    read: impl FnOnce(&Value) -> Result<T> + Send + 'static,
+) -> Result<T, Response> {
+    let read = move || read(&serde_json::from_slice(&body).context("the request is not JSON")?);
+    let failed = |_| error(StatusCode::INTERNAL_SERVER_ERROR, "the request could not be prepared");
+    let read = tokio::task::spawn_blocking(read).await.map_err(failed)?;
+    read.map_err(|e| error(StatusCode::BAD_REQUEST, format!("{e:#}")))
+}
+
+fn send(service: &Service, job: Job) -> Result<(), Response> {
+    service.jobs.send(job).map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "the server is ending"))
+}
+
+async fn decide(State(service): State<Arc<Service>>, headers: HeaderMap, body: Body) -> Response {
+    try_decide(service, headers, body).await.unwrap_or_else(|error| error)
+}
+
+async fn try_decide(service: Arc<Service>, headers: HeaderMap, body: Body) -> Result<Response, Response> {
+    if service.format.decisions().is_none() {
+        return Err(error(StatusCode::NOT_IMPLEMENTED, "this model writes, it does not answer questions by itself"));
+    }
+    let (body, place) = take(&service, &headers, body).await?;
+    let shared = service.clone();
+    let ask = move |body: &Value| shared.format.decisions().expect("checked above").ask(body, shared.context);
+    let asked = prepare(body, ask).await?;
+    let (tokens, (out, answers)) = (asked.tokens(), oneshot::channel());
+    send(&service, Job::Decide(Question { asked, out, _place: place }))?;
+    let failed = |why: &str| error(StatusCode::INTERNAL_SERVER_ERROR, why);
+    let answers = answers.await.map_err(|_| failed("the server is ending"))?;
+    let answers = answers.map_err(|e| failed(&format!("{e:#}")))?;
+    let usage = json!({"input_tokens": tokens, "output_tokens": 0});
+    Ok(Json(json!({"model": service.options.name, "answers": answers, "usage": usage})).into_response())
+}
+
+async fn try_answer(service: Arc<Service>, headers: HeaderMap, body: Body, chat: bool) -> Result<Response, Response> {
+    if service.format.decisions().is_some() {
+        return Err(error(StatusCode::NOT_IMPLEMENTED, "this model answers questions, at /v1/systemone"));
+    }
+    let (body, place) = take(&service, &headers, body).await?;
     let (out, from) = mpsc::unbounded_channel();
     let shared = service.clone();
-    let read = move || {
-        let body: Value = serde_json::from_slice(&body).context("the request is not JSON")?;
-        request::read(&shared, &body, chat, out, place)
-    };
-    let failed = |_| error(StatusCode::INTERNAL_SERVER_ERROR, "the request could not be prepared");
-    let (job, form) = tokio::task::spawn_blocking(read)
-        .await
-        .map_err(failed)?
-        .map_err(|e| error(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
-    service.jobs.send(job).map_err(|_| error(StatusCode::SERVICE_UNAVAILABLE, "the server is ending"))?;
+    let (job, form) = prepare(body, move |body| request::read(&shared, body, chat, out, place)).await?;
+    send(&service, Job::Write(Box::new(job)))?;
     let reply = Reply {
         form,
         id: format!("{}-{:016x}", if chat { "chatcmpl" } else { "cmpl" }, unique()),

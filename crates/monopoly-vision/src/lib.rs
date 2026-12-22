@@ -225,6 +225,7 @@ impl Vision {
             mean: three("image_mean")?,
             std: three("image_std")?,
             tiling,
+            first: model.u64("clip.vision.image_input_max_pixels").map_or(usize::MAX, |n| n.max(1) as usize),
         };
 
         let grid = model.tensor("v.position_embd.weight").map_or(1, |t| t.n_rows().isqrt());

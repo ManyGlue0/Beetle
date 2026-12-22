@@ -3,8 +3,11 @@
 use std::collections::VecDeque;
 
 use axum::http::Method;
+use monopoly_core::chat::{Effort, Message, Prompt};
 use monopoly_core::{Header, Value as Meta};
-use monopoly_runtime::{Begun, Drafted, Input, Row};
+use monopoly_runtime::{
+    AnswerParser, Asked, Begun, Decisions, Drafted, ImageReader, Input, Markers, Reading, Row, Scores,
+};
 use tower::ServiceExt;
 
 use super::*;
@@ -119,9 +122,79 @@ impl Model for Echo {
         Ok(())
     }
 
+    /// Finds the first answer as likely as the prompt is long.
+    fn decide(&mut self, readings: &[Reading]) -> Result<Scores> {
+        Ok(readings.iter().map(|r| vec![vec![r.prompt.len() as f32]]).collect())
+    }
+
     fn drafted(&mut self, _: usize) -> Drafted {
         Drafted::default()
     }
+}
+
+/// Turns a chat format into that of a model that answers questions, about which it only tells how long they are.
+struct Oracle(Arc<dyn ChatFormat>);
+
+impl ChatFormat for Oracle {
+    fn efforts(&self) -> &[Effort] {
+        self.0.efforts()
+    }
+
+    fn default_effort(&self) -> Effort {
+        self.0.default_effort()
+    }
+
+    fn prompt(&self, messages: &[Message], tools: &[Value], effort: Effort) -> Result<Prompt> {
+        self.0.prompt(messages, tools, effort)
+    }
+
+    fn next_turn(&self, messages: &[Message], effort: Effort, open: bool) -> Prompt {
+        self.0.next_turn(messages, effort, open)
+    }
+
+    fn parser(&self, tools: &[Value], effort: Effort) -> Box<dyn AnswerParser> {
+        self.0.parser(tools, effort)
+    }
+
+    fn markers(&self) -> &Markers {
+        self.0.markers()
+    }
+
+    fn images(&self) -> Option<&dyn ImageReader> {
+        None
+    }
+
+    fn decisions(&self) -> Option<&dyn Decisions> {
+        Some(self)
+    }
+}
+
+impl Decisions for Oracle {
+    fn ask(&self, request: &Value, _: usize) -> Result<Asked> {
+        let n = request["state"].as_str().context("no state")?.len();
+        let reading = Reading { prompt: vec![1; n].into(), shared: 1, ends: vec![n], slots: Vec::new() };
+        Ok(Asked { readings: vec![reading], answers: Box::new(|scores| json!({"q": scores[0][0][0]})) })
+    }
+}
+
+#[tokio::test]
+async fn questions() {
+    let json = [("content-type", "application/json")];
+    let (app, _) = start(1, options());
+    let request = json!({"state": "abcd", "questions": {}});
+    let ask_it = async |app: &Router, path: &str, body: &Value| {
+        let (status, text) = send(app, Method::POST, path, &json, body.to_string()).await;
+        (status, serde_json::from_str::<Value>(&text).unwrap())
+    };
+    assert_eq!(ask_it(&app, "/v1/systemone", &request).await.0, 501);
+
+    let (app, _) = start_as(1, options(), |format| Arc::new(Oracle(format)));
+    let (status, answer) = ask_it(&app, "/v1/systemone", &request).await;
+    assert_eq!((status, &answer["answers"], &answer["usage"]["input_tokens"]), (200, &json!({"q": 4.0}), &json!(4)));
+    assert_eq!(ask_it(&app, "/v1/systemone", &json!({})).await.0, 400);
+    assert_eq!(ask_it(&app, "/v1/chat/completions", &chat("Hi", json!({}))).await.0, 501);
+    let (_, models) = send(&app, Method::GET, "/v1/models", &[], String::new()).await;
+    assert!(models.contains(r#""output_modalities":["decisions"]"#), "{models}");
 }
 
 fn options() -> Options {
@@ -142,8 +215,17 @@ fn options() -> Options {
 
 /// The server, and the streams of every pass of its model.
 fn start(streams: usize, options: Options) -> (Router, mpsc::UnboundedReceiver<Vec<usize>>) {
+    start_as(streams, options, |format| format)
+}
+
+/// The same with another format, made of the usual one.
+fn start_as(
+    streams: usize,
+    options: Options,
+    with: impl FnOnce(Arc<dyn ChatFormat>) -> Arc<dyn ChatFormat>,
+) -> (Router, mpsc::UnboundedReceiver<Vec<usize>>) {
     let tokenizer = Arc::new(tokenizer());
-    let format = Arc::new(monopoly_qwen4::chat::Chat::new(tokenizer.clone(), None).unwrap());
+    let format = with(Arc::new(monopoly_qwen4::chat::Chat::new(tokenizer.clone(), None).unwrap()));
     let (service, queue) = Service::new(options, CONTEXT, format.clone(), tokenizer.clone());
     let (passes, seen) = mpsc::unbounded_channel();
     std::thread::spawn(move || {

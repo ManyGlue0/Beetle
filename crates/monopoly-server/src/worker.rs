@@ -6,15 +6,30 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use monopoly_core::{Sampling, Tokenizer};
-use monopoly_runtime::{Drafted, Input, Markers, Model, Row};
-use tokio::sync::OwnedSemaphorePermit;
+use monopoly_runtime::{Asked, Drafted, Input, Markers, Model, Row};
+use serde_json::Value;
+use tokio::sync::{OwnedSemaphorePermit, oneshot};
 
 use crate::answer::{Answer, Done, Next, Out};
 
 /// A request, ready for the model.
-pub struct Job {
+pub enum Job {
+    Write(Box<Writing>),
+    Decide(Question),
+}
+
+/// Questions to a model that answers those.
+pub struct Question {
+    pub asked: Asked,
+    pub out: oneshot::Sender<Result<Value>>,
+    /// Its place among the requests the server takes at once.
+    pub _place: OwnedSemaphorePermit,
+}
+
+/// A request for something to write.
+pub struct Writing {
     pub prompt: Input,
     pub sampling: Sampling,
     pub answer: Answer,
@@ -24,7 +39,7 @@ pub struct Job {
 
 /// A request on a stream.
 struct Active {
-    job: Job,
+    job: Box<Writing>,
     prompt: usize,
     log: Log,
 }
@@ -57,6 +72,13 @@ impl Worker<'_> {
                         Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
                     }
                 };
+                let job = match job {
+                    Job::Write(job) => job,
+                    Job::Decide(question) => {
+                        self.decide(question);
+                        continue;
+                    }
+                };
                 // where the least has to be read, or else on the stream left alone for the longest time
                 let free = (0..n).filter(|&s| streams[s].is_none());
                 let known = |s: usize| self.model.reusable(s, &job.prompt);
@@ -67,6 +89,25 @@ impl Worker<'_> {
             }
             self.pass(&mut streams);
         }
+    }
+
+    fn decide(&mut self, question: Question) {
+        let Question { asked, out, .. } = question;
+        if out.is_closed() {
+            return;
+        }
+        let (start, tokens) = (Instant::now(), asked.tokens());
+        let answers = match self.ending.load(Ordering::Relaxed) {
+            true => Err(anyhow!("the server is ending")),
+            false => self.model.decide(&asked.readings).map(asked.answers),
+        };
+        if self.log {
+            match &answers {
+                Ok(_) => println!("{} questions: {tokens} tokens, {:.1} ms", now(), start.elapsed().as_secs_f64() * 1e3),
+                Err(e) => println!("{} failed: {e:#}", now()),
+            }
+        }
+        let _ = out.send(answers);
     }
 
     /// The next job. The model goes on loading until there is one.
@@ -82,7 +123,7 @@ impl Worker<'_> {
         }
     }
 
-    fn begin(&mut self, stream: usize, job: Job) -> Option<Active> {
+    fn begin(&mut self, stream: usize, job: Box<Writing>) -> Option<Active> {
         // what drafting did before belongs to others
         self.model.drafted(stream);
         let n = job.prompt.len();

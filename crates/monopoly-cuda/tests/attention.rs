@@ -1,7 +1,9 @@
 //! Attention against plain arithmetic: heads of every size and grouping, gates, windows and cache formats.
 
 use monopoly_core::codecs::F32;
-use monopoly_cuda::attention::{Attention, Cache, Cells, Gate, Heads, Places, Prefix, SPAN, Scratch, chunks, rope_table};
+use monopoly_cuda::attention::{
+    Attention, Cache, Cells, Gate, Heads, Places, Prefix, SPAN, Scratch, Sets, chunks, rope_table,
+};
 use monopoly_cuda::gated::{Step, Tokens};
 use monopoly_cuda::kv::{KvFormat, KvFormats};
 use monopoly_cuda::ops::{Matrix, Q8Buf};
@@ -115,17 +117,19 @@ fn attention_of(case: Case) {
         q.chunks(size).enumerate().map(|(i, x)| prepared(x, &q_norm, i / queries)).collect();
     let keys: Vec<f32> = k.chunks(size).enumerate().flat_map(|(i, x)| prepared(x, &k_norm, i / kv)).collect();
     let first = T - LAST;
-    let attend = |token: usize, head: usize, keys: &[Vec<f32>], values: &[Vec<f32>]| -> Vec<f32> {
-        let from = if window == 0 { 0 } else { (token + 1).saturating_sub(window) };
+    let before = |token: usize| -> Vec<usize> {
+        (if window == 0 { 0 } else { (token + 1).saturating_sub(window) }..token + 1).collect()
+    };
+    let attend = |token: usize, head: usize, cells: &[usize], keys: &[Vec<f32>], values: &[Vec<f32>]| -> Vec<f32> {
         let row = |c: usize| c * kv + head / (queries / kv);
         let q = &turned[token * queries + head];
         let score = |c: usize| q.iter().zip(&keys[row(c)]).map(|(a, b)| a * b).sum::<f32>() * h.scale;
-        let scores: Vec<f32> = (from..=token).map(score).collect();
+        let scores: Vec<f32> = cells.iter().map(|&c| score(c)).collect();
         let best = scores.iter().fold(f32::MIN, |m, &s| m.max(s));
         let weights: Vec<f32> = scores.iter().map(|s| (s - best).exp()).collect();
         let sum: f32 = weights.iter().sum();
         let value = |i: usize| {
-            let v: f32 = (from..=token).zip(&weights).map(|(c, w)| w * values[row(c)][i]).sum();
+            let v: f32 = cells.iter().zip(&weights).map(|(&c, w)| w * values[row(c)][i]).sum();
             let i = if kind == Kind::Heads { 0 } else { i };
             let gate = gate[(token * queries + head) * size + i];
             v / sum * if kind == Kind::Plain { 1.0 } else { sigmoid(gate) }
@@ -164,6 +168,9 @@ fn attention_of(case: Case) {
     let position = gpu.alloc(4).unwrap();
     let y = gpu.alloc(T * d * 4).unwrap();
 
+    // 40 tokens that all read, and two sets
+    let (shared, ends) = (40, [57, T]);
+    let own = Sets::table(shared, &ends);
     // tokens `from..from + t` in one pass
     let run = |cache: Cache, single: bool, stream: usize, from: usize, t: usize, table: Option<&[i32]>| {
         let n = chunks(&gpu, kv, if single { 1 } else { 2 });
@@ -192,6 +199,20 @@ fn attention_of(case: Case) {
         gpu.write(position.ptr, &[from as i32]).unwrap();
         step.remember(&w, h, cache, Places { position: position.ptr, rope: &rope }, &m).unwrap();
         let mut outs = Vec::new();
+        if t == T {
+            let (list, counts) = Sets::cells(shared, &own);
+            let [list, counts] = [list, counts].map(|v| gpu.upload(&v).unwrap());
+            let cells = Cells::Listed { list: list.ptr, count: counts.ptr, stride: T };
+            step.attend(&w, h, cache, cells, &m, y.ptr).unwrap();
+            outs.push(gpu.read::<f32>(m.out, t * h.values()).unwrap());
+            if step.has_prefix() {
+                let own = gpu.upload(own.as_flattened()).unwrap();
+                let sets = Sets { position: position.ptr, own: own.ptr, shared };
+                step.attend_sets(&w, h, cache, sets, &m, y.ptr).unwrap();
+                outs.push(gpu.read::<f32>(m.out, t * h.values()).unwrap());
+            }
+            return outs;
+        }
         if step.has_prefix() {
             let p = Prefix { position: position.ptr, end: from + t, window };
             step.attend_prefix(&w, h, cache, p, &m, y.ptr).unwrap();
@@ -231,11 +252,31 @@ fn attention_of(case: Case) {
         rows
     };
     let (keys, values) = (rows(&kc, formats.keys, &keys), rows(&vc, formats.values, &v));
-    let want: Vec<f32> =
-        (first * queries..T * queries).flat_map(|i| attend(i / queries, i % queries, &keys, &values)).collect();
+    let wanted = |from: usize, cells: &dyn Fn(usize) -> Vec<usize>| -> Vec<f32> {
+        (from..T)
+            .flat_map(|token| {
+                let cells = cells(token);
+                (0..queries).flat_map(|head| attend(token, head, &cells, &keys, &values)).collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    let want = wanted(first, &before);
     // the tensor cores calculate in f16
     for (out, tolerance) in outs.iter().rev().zip([1e-4, 5e-3]) {
         close(&what, out, &want, tolerance);
+    }
+
+    // the whole prompt at once, both ways
+    if window == 0 && Sets::check(h).is_ok() {
+        let want = wanted(0, &|token| match token {
+            0..40 => (0..T).collect(),
+            40..57 => (0..57).collect(),
+            _ => (0..40).chain(57..T).collect(),
+        });
+        let outs = run(cache, false, 0, 0, T, None);
+        for (out, tolerance) in outs.iter().zip([1e-4, 5e-3]) {
+            close(&format!("{what}: sets"), out, &want, tolerance);
+        }
     }
 
     // one by one, and for two streams at once

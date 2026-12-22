@@ -1,9 +1,9 @@
 //! A loaded model, as the server and the terminal use it.
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use monopoly_core::Sampling;
 
-use crate::Input;
+use crate::{Input, Reading, Scores};
 
 /// A stream that writes, and how its next tokens are chosen.
 #[derive(Clone, Copy, Debug)]
@@ -65,6 +65,12 @@ pub trait Model {
     /// gets the index of the row and the token. There can be several for a row, until it returns false for one, and
     /// none if other rows had to go first. A stream that is left out has to `begin` again before it can go on.
     fn decode(&mut self, rows: &[Row], each: &mut dyn FnMut(usize, u32) -> bool) -> Result<()>;
+
+    /// Read these prompts and tell how likely their answers are, if the model is made for that (`ChatFormat::decisions`).
+    /// The first stream is used for it.
+    fn decide(&mut self, _readings: &[Reading]) -> Result<Scores> {
+        bail!("this model writes, it does not answer questions by itself")
+    }
 
     /// How drafting went on a stream since this was last asked.
     fn drafted(&mut self, stream: usize) -> Drafted;

@@ -127,7 +127,11 @@ pub fn run(engine: &mut dyn Engine, prompt: &str, n: usize, sampling: &Sampling)
     engine.remember()
 }
 
-/// About `n` tokens of prose.
+/// `n` tokens of prose.
+pub fn long_text(tokenizer: &Tokenizer, n: usize) -> Result<String> {
+    Ok(tokenizer.decode(&long_prompt(tokenizer, n)?))
+}
+
 pub fn long_prompt(tokenizer: &Tokenizer, n: usize) -> Result<Vec<u32>> {
     const SENTENCES: [&str; 6] = [
         "The river runs past the old mill, where the miller keeps a ledger of every sack of grain.",

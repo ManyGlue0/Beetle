@@ -26,10 +26,12 @@ use anyhow::{Context, Result};
 use monopoly_core::chat::{Effort, Message, Prompt, Role, in_call_order, python_json};
 use monopoly_core::{Header, Tokenizer};
 use monopoly_runtime::{
-    AnswerParser, CallForm, ChatFormat, Image, ImageReader, Markers, Prepared, TagParser, function_tags, python_calls,
+    AnswerParser, CallForm, ChatFormat, Decisions, Image, ImageReader, Markers, Prepared, TagParser, function_tags, python_calls,
 };
 use monopoly_vision::{Reader, Tiles};
 use serde_json::Value;
+
+use crate::decisions::Judge;
 
 /// What stands for a part of an image: LFM3's token, and the one before, which LFM3 has too.
 pub const IMAGE_TOKENS: [&str; 2] = ["<|image|>", "<image>"];
@@ -106,7 +108,8 @@ pub struct Chat {
     style: Style,
     markers: Markers,
     call_end: u32,
-    images: Option<Images>,
+    images: Option<Arc<Images>>,
+    judge: Option<Judge>,
 }
 
 /// How the model takes images.
@@ -156,8 +159,10 @@ impl Chat {
             before_call: Vec::new(),
             ends: vec![end, id("<|endoftext|>")?],
         };
-        let images = images.map(|reader| Images { reader, tokenizer: tokenizer.clone() });
-        Ok(Self { call_end: id(call_end)?, style, markers, images, tokenizer })
+        let images = images.map(|reader| Arc::new(Images { reader, tokenizer: tokenizer.clone() }));
+        let reader = images.clone().map(|images| images as Arc<dyn ImageReader>);
+        let judge = Judge::new(model, tokenizer.clone(), reader, style.image())?;
+        Ok(Self { call_end: id(call_end)?, style, markers, images, judge, tokenizer })
     }
 }
 
@@ -193,7 +198,11 @@ impl ChatFormat for Chat {
     }
 
     fn images(&self) -> Option<&dyn ImageReader> {
-        self.images.as_ref().map(|images| images as _)
+        self.images.as_deref().map(|images| images as _)
+    }
+
+    fn decisions(&self) -> Option<&dyn Decisions> {
+        self.judge.as_ref().map(|judge| judge as _)
     }
 }
 

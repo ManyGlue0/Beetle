@@ -266,6 +266,12 @@ impl Input {
         self.images.extend(more.images.into_iter().map(|p| Placed { first: n + p.first, ..p }));
     }
 
+    /// Its first `n` tokens, which end between two images.
+    pub fn first(&self, n: usize) -> Self {
+        let images = self.images.iter().filter(|p| p.first < n).cloned().collect();
+        Self { tokens: self.tokens[..n].to_vec(), images }
+    }
+
     /// Where its images are.
     pub fn spans(&self) -> impl Iterator<Item = Span> {
         self.images.iter().map(|&Placed { first, ref image }| Span {

@@ -24,6 +24,7 @@ const SMALL_CHUNK: usize = 512;
 /// and the allocator's slack.
 const RESERVE: usize = if cfg!(windows) { 1000 * MIB } else { 300 * MIB };
 
+#[derive(Clone)]
 pub struct Options {
     /// Positions of each stream's context; as many as fit if not given.
     pub context: Option<usize>,
@@ -114,8 +115,29 @@ fn footprint<'a, C: Config>(
     })
 }
 
+/// Most context for a model that reads a prompt at once, if not told otherwise: that takes much more room per token.
+const WHOLE: usize = 32_768;
+
 /// How a model is loaded with so much free memory.
 pub fn plan<N: Network>(model: &Header, cfg: &N::Config, options: &Options, free: Free) -> Result<Plan> {
+    if !cfg.both_ways() {
+        return plan_with::<N>(model, cfg, options, free);
+    }
+    let of = |context: usize| {
+        let whole = Options { context: Some(context), chunk: Some(context), ..options.clone() };
+        plan_with::<N>(model, cfg, &whole, free)
+    };
+    let most = options.context.unwrap_or(cfg.shape(options.kv).context.min(WHOLE));
+    let mut plan = of(most);
+    let mut context = most / 2;
+    while plan.is_err() && options.context.is_none() && context >= SMALL_CHUNK {
+        plan = of(context);
+        context /= 2;
+    }
+    plan
+}
+
+fn plan_with<N: Network>(model: &Header, cfg: &N::Config, options: &Options, free: Free) -> Result<Plan> {
     let shape = cfg.shape(options.kv);
     let drafter = N::drafter_shape(model, cfg, options)?;
     let vram = free.vram.min(options.vram.unwrap_or(usize::MAX));

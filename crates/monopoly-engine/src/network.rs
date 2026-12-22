@@ -24,6 +24,12 @@ pub trait Config: Sized {
     /// What a layer needs between its kernels: values per token of each part. Lists of parts that are not in use at the
     /// same time share the room. `chunks` tells how many chunks of cells an attention over so many KV heads has.
     fn scratch(&self, chunks: &dyn Fn(usize) -> usize) -> Vec<Vec<usize>>;
+
+    /// Whether the layers without a window attend to the tokens after each too. Such a model writes nothing. It reads a
+    /// prompt as a whole, or not at all.
+    fn both_ways(&self) -> bool {
+        false
+    }
 }
 
 /// What the engine has to know of a model.

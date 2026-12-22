@@ -1,4 +1,5 @@
 mod chat;
+mod decide;
 mod generate;
 mod models;
 mod npy;
@@ -16,7 +17,7 @@ use clap::{Args, Parser, Subcommand};
 use monopoly_core::chat::{Effort, Message, Role};
 use monopoly_core::{Gguf, Header, Sampling, Tokenizer, Value, gib};
 use monopoly_cuda::{Gpu, Limits, check};
-use monopoly_runtime::{Image, Input, Options, Place};
+use monopoly_runtime::{Engine, Image, Input, Options, Place};
 use monopoly_server::Server;
 
 /// How many of the last tokens a penalty is for, as in llama.cpp.
@@ -59,6 +60,13 @@ enum Command {
         think: Option<Effort>,
         #[command(flatten)]
         sampling: SamplingArgs,
+    },
+    /// Ask a model that answers questions instead of writing, such as d1, and get how likely each answer is
+    Decide {
+        #[command(flatten)]
+        load: Load,
+        #[command(flatten)]
+        questions: decide::Questions,
     },
     /// Serve a model with the OpenAI API
     Serve {
@@ -371,6 +379,7 @@ impl Command {
         match self {
             Self::Run { load, .. }
             | Self::Chat { load, .. }
+            | Self::Decide { load, .. }
             | Self::Serve { load, .. }
             | Self::Bench { load, .. }
             | Self::Plan { load, .. }
@@ -402,11 +411,20 @@ fn main() -> Result<()> {
     match command {
         Command::Run { load, prompt, n, sampling } => {
             let mut engine = generate::load(&load.model, &load.options()?)?;
+            ensure_writes(&*engine)?;
             let sampling = sampling.get(engine.file());
             generate::run(&mut *engine, &prompt, n, &sampling)
         }
+        Command::Decide { load, questions } => {
+            let mut options = load.options()?;
+            if options.images.is_none() && !questions.image.is_empty() {
+                options.images = Some(encoder_beside(&load.model)?);
+            }
+            decide::decide(&mut *generate::load(&load.model, &options)?, &questions)
+        }
         Command::Chat { load, system, think, sampling } => {
             let mut engine = generate::load(&load.model, &load.options()?)?;
+            ensure_writes(&*engine)?;
             let (format, tokenizer) = (engine.chat()?, engine.tokenizer().clone());
             let effort = think.unwrap_or(format.default_effort());
             let known: Vec<String> = format.efforts().iter().map(Effort::to_string).collect();
@@ -428,6 +446,10 @@ fn main() -> Result<()> {
         Command::Bench { load, prompts, n, runs, profile } => {
             ensure!(!prompts.is_empty() && !prompts.contains(&0), "prompts of 0 tokens");
             let mut engine = generate::load(&load.model, &load.options()?)?;
+            if engine.chat()?.decisions().is_some() {
+                ensure!(!profile, "there is no profile of a model that answers questions");
+                return decide::bench(&mut *engine, &prompts, runs as usize);
+            }
             if profile {
                 return generate::profile(&mut *engine, prompts[0], 8);
             }
@@ -451,6 +473,13 @@ fn main() -> Result<()> {
     }
 }
 
+/// Refuse a model that only answers questions.
+fn ensure_writes(engine: &dyn Engine) -> Result<()> {
+    let answers = engine.chat()?.decisions().is_some();
+    ensure!(!answers, "this model answers questions and does not write; `monopoly decide` asks it");
+    Ok(())
+}
+
 fn serve(load: &Load, parallel: usize, args: ServerArgs, sampling: &SamplingArgs) -> Result<()> {
     let server = Server::bind(monopoly_server::Options {
         host: args.host,
@@ -467,7 +496,8 @@ fn serve(load: &Load, parallel: usize, args: ServerArgs, sampling: &SamplingArgs
     })?;
     let mut engine = generate::load(&load.model, &Options { streams: parallel, ..load.options()? })?;
     let (format, tokenizer) = (engine.chat()?, engine.tokenizer().clone());
-    println!("listening on http://{}/v1, Ctrl+C ends the server", server.address()?);
+    let path = if format.decisions().is_some() { "/systemone" } else { "" };
+    println!("listening on http://{}/v1{path}, Ctrl+C ends the server", server.address()?);
     server.run(&mut *engine, format, tokenizer)?;
     engine.remember()
 }

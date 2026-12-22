@@ -152,6 +152,49 @@ pub struct Prefix {
     pub window: usize,
 }
 
+/// Which cells the tokens of a prompt that is read whole attend to, also those after them: the first `shared`, and for
+/// token t those from `own[2 t]` up to `own[2 t + 1]` (i32). The prompt starts at cell 0.
+#[derive(Clone, Copy)]
+pub struct Sets {
+    pub position: u64,
+    pub own: u64,
+    pub shared: usize,
+}
+
+impl Sets {
+    /// Heads that `Step::attend_sets` is there for.
+    pub fn check(h: Heads) -> Result<()> {
+        let supported = h.size == 128 && [1, 2, 4, 8].contains(&h.group());
+        ensure!(supported, "reading both ways with {} heads of {} values over {}", h.queries, h.size, h.kv);
+        Ok(())
+    }
+
+    /// The table `own` of a prompt of which the first `shared` tokens are read by all, and by those the whole prompt.
+    /// The others are in sets that do not read each other: each ends where the next one starts, at one of `ends`.
+    pub fn table(shared: usize, ends: &[usize]) -> Vec<[i32; 2]> {
+        let end = ends.last().copied().unwrap_or(shared);
+        let mut table = vec![[0, end as i32]; shared];
+        for &end in ends {
+            let start = table.len();
+            table.resize(end, [start as i32, end as i32]);
+        }
+        table
+    }
+
+    /// The same as lists for GPUs without `has_prefix`: a row of cells for each token, as long as the prompt, and how
+    /// many each has.
+    pub fn cells(shared: usize, table: &[[i32; 2]]) -> (Vec<i32>, Vec<i32>) {
+        let (t, shared) = (table.len(), shared as i32);
+        let (mut cells, mut counts) = (Vec::with_capacity(t * t), Vec::with_capacity(t));
+        for (i, &[from, to]) in table.iter().enumerate() {
+            cells.extend((0..shared).chain(from.max(shared)..to));
+            counts.push((cells.len() - i * t) as i32);
+            cells.resize((i + 1) * t, 0);
+        }
+        (cells, counts)
+    }
+}
+
 /// Rows of the queries or the gate: value i of a head is at `ptr + y * row + h * head + i * value`, in values.
 struct HeadRows {
     ptr: u64,
@@ -235,7 +278,25 @@ impl Step<'_> {
         let (_, gate) = layout(w, h, m, t);
         gpu.launch("mp_attn_prefix_combine", (h.queries, t), hd, args![
             m.partial, m.partial_sums, gate.ptr, gate.row, gate.head, gate.value, m.out, p.position,
-            h.queries as i32, m.chunks as i32, width as i32, hd as i32, window,
+            h.queries as i32, m.chunks as i32, width as i32, hd as i32, window, 0i32,
+        ])?;
+        self.attention_out(w, h, m, y)
+    }
+
+    /// Attention of a whole prompt that is read both ways, where `has_prefix`; the output at `y`.
+    pub fn attend_sets(&self, w: &Attention, h: Heads, cache: Cache, s: Sets, m: &Scratch, y: u64) -> Result<()> {
+        let (gpu, t, hd, group) = (self.gpu, self.t, h.size, h.group());
+        let (kf, vf) = (cache.formats.keys as i32, cache.formats.values as i32);
+        let width = t.div_ceil(m.chunks).next_multiple_of(16).max(128);
+        let grid = (t.div_ceil(64 / group), h.kv, t.div_ceil(width));
+        gpu.launch(&format!("mp_attn_sets_{hd}_{group}"), grid, 128, args![
+            m.q, cache.k.of(self.stream()), cache.v.of(self.stream()), kf, vf, s.position, m.partial, m.partial_sums,
+            t as i32, h.kv as i32, m.chunks as i32, width as i32, h.scale, s.own, s.shared as i32,
+        ])?;
+        let (_, gate) = layout(w, h, m, t);
+        gpu.launch("mp_attn_prefix_combine", (h.queries, t), hd, args![
+            m.partial, m.partial_sums, gate.ptr, gate.row, gate.head, gate.value, m.out, s.position,
+            h.queries as i32, m.chunks as i32, width as i32, hd as i32, 0i32, 1i32,
         ])?;
         self.attention_out(w, h, m, y)
     }

@@ -2,6 +2,7 @@
 
 mod beside;
 mod chat;
+mod decide;
 mod family;
 pub mod function_tags;
 pub mod python_calls;
@@ -15,6 +16,7 @@ mod train;
 
 pub use beside::beside;
 pub use chat::{AnswerParser, Block, ChatFormat, Markers};
+pub use decide::{Asked, Decisions, Reading, Scores, Slot};
 pub use family::{Engine, Family, ImageEncoder, Options};
 pub use image::{Filter, Image, ImageReader, ImageRows, Input, Placed, Prepared, Span};
 pub use model::{Begun, Drafted, Model, Row};

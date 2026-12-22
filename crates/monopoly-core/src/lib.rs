@@ -6,6 +6,7 @@ pub mod codec_tables;
 pub mod codecs;
 pub mod gguf;
 pub mod lora;
+pub mod python;
 pub mod sampling;
 mod tokenizer;
 mod types;
