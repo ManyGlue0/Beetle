@@ -67,3 +67,18 @@ What is different on purpose:
   tok/s), because the experts of a second token have to be read too.
 
 Not ported: conversations saved to disk, and unloading the model when the server is idle.
+
+## Inkling 2 Mini, against InklingEngine 0.6.0
+
+Inkling-2-Mini UD-Q4_K_XL (16.4 GiB, whole in VRAM), greedy, q6 KV cache, December 2026.
+
+| | InklingEngine | Monopoly |
+|---|---|---|
+| Text of 5344 tokens as the prompt | 4157 tok/s | 3841 tok/s |
+| 200 tokens written after it | 121.1 tok/s | 118.9 tok/s |
+| 128 tokens written after a short prompt | 128 tok/s | 126.2 tok/s |
+| Prompt of 8192 tokens (`bench`) | 4218 tok/s | 4242 tok/s |
+| Four requests at once, together | 252 tok/s | 252 tok/s |
+
+- **Tokens:** the same text as InklingEngine for the prompts above, also past the sliding window's ring of 3072 tokens.
+- **Streams:** three at once write what each writes alone, except where two tokens are as good as equal.

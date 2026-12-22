@@ -206,7 +206,8 @@ struct Load {
 #[derive(Args)]
 #[command(next_help_heading = "Options of some families")]
 struct Special {
-    /// KV cache format; Qwen4: f16, q8, q6 or q4, or two of them for keys and values, as in q8:q4; GLM: f16 or q8
+    /// KV cache format; Qwen4 and Inkling: f16, q8, q6 or q4, or two of them for keys and values, as in q8:q4;
+    /// Inkling also q5; GLM: f16 or q8
     #[arg(long)]
     kv: Option<String>,
     /// Qwen4: let the guesses look at only so many of the last tokens, which leaves room for more context
@@ -459,12 +460,12 @@ fn plan(load: &Load, parallel: usize) -> Result<()> {
 
     let size: u64 = model.tensors.iter().map(|t| t.n_bytes).sum();
     let ram = free.ram.map_or(String::new(), |ram| format!(" and {:.1} GiB of RAM", gib(ram)));
-    println!("a {} model of {:.1} GiB, with {:.1} GiB of VRAM{ram} free", family.name(), gib(size as usize), gib(free.vram));
+    println!("{} model of {:.1} GiB, with {:.1} GiB of VRAM{ram} free", family.name(), gib(size as usize), gib(free.vram));
     let each = if parallel > 1 { " for each request" } else { "" };
-    let drafts = if plan.head { "with" } else { "without" };
+    let drafts = if plan.head { "with the head that guesses tokens" } else { "none" };
     println!("context   {} tokens{each}", plan.context);
     println!("prompts   in chunks of {} tokens", plan.chunk);
-    println!("drafts    {drafts} the head that guesses tokens");
+    println!("drafts    {drafts}");
     let [gpu, cpu, disk] = [Place::Gpu, Place::Cpu, Place::Disk].map(|place| plan.count(place));
     if disk > 0 {
         let names = family.streamed().context("a family that streams has experts")?;
