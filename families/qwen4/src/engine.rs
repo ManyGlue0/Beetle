@@ -8,10 +8,10 @@ use std::sync::Arc;
 use anyhow::{Context, Result, ensure};
 use monopoly_core::codecs;
 use monopoly_core::sampling::{Sampling, sample_allowed};
-use monopoly_core::{Gguf, Tokenizer};
+use monopoly_core::{Gguf, Header, Tokenizer};
 use monopoly_cuda::sampler::Sampler;
 use monopoly_cuda::{DevBuf, Gpu, Graph, Limits};
-use monopoly_runtime::Placed;
+use monopoly_runtime::{Footprint, Free, Place, Placed, Plan, Wishes};
 
 use crate::chat::Chat;
 use crate::config::Config;
@@ -19,15 +19,15 @@ use crate::draft::Drafting;
 use crate::kv::KvFormats;
 use crate::offload::{self, CPU_TOKENS, Offload};
 use crate::pass::{ImageRows, Pass, Tokens};
-use crate::plan::{Plan, Sizes, Wishes, plan};
 use crate::state::{Scratch, Shape, State};
 use crate::stream::Stream;
 use crate::vision::{Reader, Vision};
 use crate::weights::{ENGRAM_TABLE, Weights, expert_bytes, vram_bytes};
 
 const MIB: usize = 1 << 20;
-/// Contexts are whole multiples of this when they are as long as fits.
-const CONTEXT_STEP: usize = 4096;
+/// Tokens of a prompt that are processed at once, and with little room.
+const CHUNK: usize = 1024;
+const SMALL_CHUNK: usize = 512;
 /// Most tokens whose logits are all kept at once.
 const ALL_LOGITS: usize = 64;
 /// Most tokens of a short pass: over drafts to check, or over one token of several streams. The products have kernels
@@ -142,24 +142,75 @@ struct EngramTable {
     scale: f32,
 }
 
+impl Options {
+    fn drafts(&self, cfg: &Config) -> usize {
+        self.drafts.unwrap_or(if cfg.n_layer_mtp > 0 { DRAFTS } else { 0 })
+    }
+
+    fn wishes(&self, cfg: &Config) -> Wishes {
+        let decided = self.drafts.is_some() || cfg.n_layer_mtp == 0;
+        Wishes {
+            context: self.context,
+            chunk: self.chunk,
+            head: decided.then_some(self.drafts(cfg) > 0),
+            cpu_layers: self.cpu_layers,
+            ram: None,
+        }
+    }
+}
+
+/// What a model takes, or what is wrong with the options.
+fn footprint<'a>(model: &'a Header, cfg: &'a Config, options: &Options) -> Result<Footprint<'a>> {
+    let &Options { kv, streams, .. } = options;
+    ensure!(options.chunk != Some(0), "chunks of 0 tokens");
+    ensure!((1..=SHORT).contains(&streams), "{streams} streams (1 to {SHORT} are supported)");
+    let (drafts, has_head) = (options.drafts(cfg), cfg.n_layer_mtp > 0);
+    ensure!(drafts < SHORT, "{drafts} drafts per pass (up to {} are supported)", SHORT - 1);
+    ensure!(drafts == 0 || has_head, "this model has no head for drafting");
+    let window = options.draft_window.unwrap_or(0);
+    let window_ok = window % cfg.idx_block == 0 && (window == 0 || window >= 2 * cfg.idx_top_k);
+    let (smallest, step) = (2 * cfg.idx_top_k, cfg.idx_block);
+    ensure!(window_ok, "a draft window of {window} (at least {smallest}, in steps of {step})");
+    let context = options.context.unwrap_or(1);
+    ensure!((1..=cfg.context_length).contains(&context), "the model's context has {} tokens", cfg.context_length);
+
+    let experts: Vec<usize> = (0..cfg.n_layer).map(|l| expert_bytes(model, l)).collect();
+    let all_experts: usize = experts.iter().sum();
+    let rest = move |context: usize, chunk, head| {
+        // a stream has its state and the copy to come back to; the first one's is in the fixed part, as are the copies
+        // for taking back two drafts
+        let copies = (streams - 1) * 2 + drafts.saturating_sub(DRAFTS);
+        let of_head = if head { streams * State::bytes_per_stream(cfg, kv, true, window) } else { 0 };
+        let states = copies * State::bytes_per_stream(cfg, kv, false, 0) + of_head;
+        let per_position = streams * State::bytes_per_position(cfg, kv, head, window);
+        vram_bytes(model, cfg, head) - all_experts + reserve(chunk) + states + context * per_position
+    };
+    Ok(Footprint {
+        experts,
+        rest: Box::new(rest),
+        ram: 0,
+        chunks: [CHUNK, SMALL_CHUNK],
+        longest: cfg.context_length,
+        places: &[Place::Gpu, Place::Cpu],
+    })
+}
+
+/// How a model is loaded with so much free memory.
+pub(crate) fn plan(model: &Header, cfg: &Config, options: &Options, free: Free) -> Result<Plan> {
+    let images = match &options.images {
+        Some(path) => Header::read(path)?.tensors.iter().map(|t| t.n_bytes as usize).sum(),
+        None => 0,
+    };
+    let vram = free.vram.min(options.vram.unwrap_or(usize::MAX)).saturating_sub(images);
+    footprint(model, cfg, options)?.plan(&options.wishes(cfg), Free { vram, ..free })
+}
+
 impl Engine {
     /// `progress` is called with the number of layers loaded and of all layers.
     pub fn load(model: Gguf, options: &Options, progress: &mut dyn FnMut(usize, usize)) -> Result<Self> {
         let cfg = Config::from_gguf(&model)?;
         let &Options { kv, streams, .. } = options;
-        ensure!(options.chunk != Some(0), "chunks of 0 tokens");
-        ensure!((1..=SHORT).contains(&streams), "{streams} streams (1 to {SHORT} are supported)");
-        let has_head = cfg.n_layer_mtp > 0;
-        let drafts = options.drafts.unwrap_or(if has_head { DRAFTS } else { 0 });
-        ensure!(drafts < SHORT, "{drafts} drafts per pass (up to {} are supported)", SHORT - 1);
-        ensure!(drafts == 0 || has_head, "this model has no head for drafting");
-        let window = options.draft_window.unwrap_or(0);
-        let window_ok = window % cfg.idx_block == 0 && (window == 0 || window >= 2 * cfg.idx_top_k);
-        let (smallest, step) = (2 * cfg.idx_top_k, cfg.idx_block);
-        ensure!(window_ok, "a draft window of {window} (at least {smallest}, in steps of {step})");
-        let context = options.context.unwrap_or(1);
-        ensure!((1..=cfg.context_length).contains(&context), "the model's context has {} tokens", cfg.context_length);
-
+        let drafts = options.drafts(&cfg);
         let tokenizer = Arc::new(Tokenizer::from_gguf(&model)?);
         let limits = Limits { vram: options.vram.unwrap_or(usize::MAX), ..Limits::default() };
         let gpu = crate::gpu(limits)?;
@@ -167,36 +218,15 @@ impl Engine {
         let free = || Ok::<_, anyhow::Error>(gpu.free_vram()?.min(gpu.vram().remaining()));
         let vision = options.images.as_ref().map(|path| Vision::load(&gpu, path, &cfg)).transpose()?;
         gpu.sync()?;
-        let per_position = |head| streams * State::bytes_per_position(&cfg, kv, head, window);
-        // a stream has its state and the copy to come back to; the first one's is in the fixed part, as are the copies
-        // for taking back two drafts
-        let reserve = |chunk, head| {
-            let copies = (streams - 1) * 2 + drafts.saturating_sub(DRAFTS);
-            reserve(chunk) + copies * State::bytes_per_stream(&cfg, kv, false, 0)
-                + if head { streams * State::bytes_per_stream(&cfg, kv, true, window) } else { 0 }
-        };
-        let experts: Vec<usize> = (0..cfg.n_layer).map(|l| expert_bytes(&model, l)).collect();
-        let all_experts: usize = experts.iter().sum();
-        let sizes = Sizes {
-            experts: &experts,
-            rest: &|context, chunk, head| {
-                vram_bytes(&model, &cfg, head) - all_experts + reserve(chunk, head) + context * per_position(head)
-            },
-        };
-        let wishes = Wishes {
-            context: options.context,
-            chunk: options.chunk,
-            head: if options.drafts.is_some() || !has_head { Some(drafts > 0) } else { None },
-            cpu_layers: options.cpu_layers,
-        };
-        let plan = plan(&sizes, &wishes, cfg.context_length, free()?)?;
-        plan.check_ram(&experts, monopoly_cpu::free_ram())?;
-        let Plan { chunk, head, ref in_ram } = plan;
-        let buffer = match experts.iter().zip(in_ram).filter(|(_, in_ram)| **in_ram).map(|(bytes, _)| *bytes).max() {
+        let footprint = footprint(&model, &cfg, options)?;
+        let free_now = Free { vram: free()?, ram: monopoly_cpu::free_ram() };
+        let Plan { chunk, head, ref places, .. } = footprint.plan(&options.wishes(&cfg), free_now)?;
+        let in_ram = footprint.experts.iter().zip(places).filter(|(_, place)| **place == Place::Cpu);
+        let buffer = match in_ram.map(|(bytes, _)| *bytes).max() {
             Some(bytes) => Some(gpu.alloc(offload::room(bytes, 3))?),
             None => None,
         };
-        let to_ram = (&in_ram[..], buffer.as_ref().map_or(0, |b| b.ptr));
+        let to_ram = (&places[..], buffer.as_ref().map_or(0, |b| b.ptr));
         let mut weights = Weights::load(&gpu, &model, &cfg, head, to_ram, &mut |done| progress(done, cfg.n_layer))?;
         let offload = match buffer {
             Some(buffer) => Some(Offload::new(&gpu, &cfg, &mut weights, buffer)?),
@@ -206,10 +236,12 @@ impl Engine {
         let context = match options.context {
             Some(n) => n,
             None => {
-                let room = free()?.saturating_sub(reserve(chunk, head)) / per_position(head);
-                (room / CONTEXT_STEP * CONTEXT_STEP).max(CONTEXT_STEP).min(cfg.context_length)
+                // now that the weights are there
+                let rest = vram_bytes(&model, &cfg, head) - footprint.experts.iter().sum::<usize>();
+                footprint.longest_within(free()? + rest, chunk, head)
             }
         };
+        drop(footprint);
         // the block scores need a whole number of blocks
         let positions = context.next_multiple_of(cfg.idx_block);
         let engram = match &cfg.engram {
@@ -226,7 +258,7 @@ impl Engine {
             }
             None => None,
         };
-        let state = State::new(&gpu, &cfg, Shape { kv, positions, streams, head, window })?;
+        let state = State::new(&gpu, &cfg, Shape { kv, positions, streams, head, window: options.draft_window.unwrap_or(0) })?;
         let batches = weights.batches();
         ensure!(batches || vision.is_none(), "images need formats with batched kernels, which not all weights have");
         Ok(Self {

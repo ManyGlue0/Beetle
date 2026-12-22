@@ -15,3 +15,8 @@ pub use sampling::Sampling;
 pub use tokenizer::Tokenizer;
 pub use types::GgmlType;
 pub use writer::Writer;
+
+/// A number of bytes in GiB.
+pub fn gib(bytes: usize) -> f64 {
+    bytes as f64 / (1u64 << 30) as f64
+}

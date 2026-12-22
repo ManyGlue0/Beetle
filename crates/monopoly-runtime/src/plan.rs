@@ -1,0 +1,267 @@
+//! What goes where when a model is loaded.
+
+use anyhow::{Context, Result, bail, ensure};
+use monopoly_core::gib;
+
+/// Context to make room for if the model cannot have all it wants.
+const CONTEXT: usize = 32768;
+/// Contexts are whole multiples of this when they are as long as fits.
+const CONTEXT_STEP: usize = 4096;
+/// RAM to leave to the system and to other programs.
+const SPARE_RAM: usize = 2 << 30;
+/// The same when experts from the disk may take all the rest.
+const SPARE_BESIDE_DISK: usize = 4 << 30;
+
+/// Where the routed experts of a layer are.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Place {
+    /// All in VRAM.
+    Gpu,
+    /// All in RAM, where the CPU computes them.
+    Cpu,
+    /// On the disk. The ones used most are in VRAM and RAM too, and the GPU computes them.
+    Disk,
+}
+
+/// Memory that is free, in bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct Free {
+    pub vram: usize,
+    /// None if the system does not tell.
+    pub ram: Option<usize>,
+}
+
+/// What a model takes.
+pub struct Footprint<'a> {
+    /// Bytes of the routed experts of each layer that has some.
+    pub experts: Vec<usize>,
+    /// VRAM for everything else, with a context, a chunk, and with or without the head that drafts.
+    pub rest: Box<dyn Fn(usize, usize, bool) -> usize + 'a>,
+    /// RAM for something else than experts.
+    pub ram: usize,
+    /// Tokens of a prompt to process at once: the best number, and a smaller one for when room is short.
+    pub chunks: [usize; 2],
+    /// The longest context the model knows.
+    pub longest: usize,
+    /// Whether its experts can be in RAM for the CPU, and on the disk.
+    pub places: &'static [Place],
+}
+
+/// What the user asks for; the rest is chosen.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Wishes {
+    pub context: Option<usize>,
+    pub chunk: Option<usize>,
+    /// Whether to draft.
+    pub head: Option<bool>,
+    pub cpu_layers: Option<usize>,
+    /// RAM for experts from the disk.
+    pub ram: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Plan {
+    /// As long as fits if nothing else was asked for.
+    pub context: usize,
+    pub chunk: usize,
+    /// The head that drafts is loaded.
+    pub head: bool,
+    /// By layer with experts.
+    pub places: Vec<Place>,
+    /// Bytes of VRAM for everything but the experts, and for those that stay there.
+    pub rest: usize,
+    pub in_vram: usize,
+    /// Bytes of the experts that the CPU computes.
+    pub in_ram: usize,
+    /// Bytes of VRAM and of RAM for the experts that are on the disk.
+    pub cache: [usize; 2],
+}
+
+impl Footprint<'_> {
+    /// VRAM for the experts. Those in RAM share a buffer that holds one layer's.
+    fn in_vram(&self, places: &[Place]) -> usize {
+        let of = |place| self.experts.iter().zip(places).filter(move |(_, p)| **p == place).map(|(bytes, _)| *bytes);
+        of(Place::Gpu).sum::<usize>() + of(Place::Cpu).max().unwrap_or(0)
+    }
+
+    fn in_ram(&self, places: &[Place]) -> usize {
+        self.experts.iter().zip(places).filter(|(_, p)| **p == Place::Cpu).map(|(bytes, _)| bytes).sum()
+    }
+
+    /// The longest context with which the rest takes no more than `room` bytes.
+    pub fn longest_within(&self, room: usize, chunk: usize, head: bool) -> usize {
+        let fits = |steps: usize| (self.rest)(steps * CONTEXT_STEP, chunk, head) <= room;
+        let (mut most, mut too_many) = (1, self.longest / CONTEXT_STEP + 1);
+        while most + 1 < too_many {
+            let middle = (most + too_many) / 2;
+            if fits(middle) { most = middle } else { too_many = middle }
+        }
+        (most * CONTEXT_STEP).min(self.longest)
+    }
+
+    /// Decide what gives way for a model that does not fit. The CPU costs the most speed after the disk, so before it
+    /// come smaller chunks of the prompt and the head that drafts.
+    pub fn plan(&self, wishes: &Wishes, free: Free) -> Result<Plan> {
+        let layers = self.experts.len();
+        let known = |place| self.places.contains(&place);
+        let context = wishes.context.unwrap_or(CONTEXT.min(self.longest));
+        let [chunk, small] = self.chunks.map(|chunk| wishes.chunk.unwrap_or(chunk));
+        let (head, last_head) = (wishes.head.unwrap_or(true), wishes.head.unwrap_or(false));
+        if let Some(n) = wishes.cpu_layers {
+            ensure!(n <= layers, "{n} layers on the CPU: the model has {layers}");
+        }
+        let on_cpu = |n: &usize| wishes.cpu_layers.is_none_or(|wanted| *n == wanted);
+
+        let mut plans = Vec::new();
+        if known(Place::Gpu) && on_cpu(&0) {
+            let all = [(chunk, head), (small, head), (chunk, last_head), (small, last_head)];
+            plans.extend(all.map(|(chunk, head)| (chunk, head, vec![Place::Gpu; layers])));
+        }
+        if known(Place::Cpu) {
+            plans.extend((1..=layers).filter(on_cpu).map(|n| (chunk, last_head, spread(layers, n))));
+        }
+        let vram = |(chunk, head, places): &(usize, bool, Vec<Place>)| {
+            (self.rest)(context, *chunk, *head) + self.in_vram(places)
+        };
+        let fits = plans.iter().find(|plan| vram(plan) <= free.vram);
+        let ram = fits.map_or(0, |(_, _, places)| self.in_ram(places));
+        let enough_ram = ram == 0 || free.ram.is_none_or(|free| self.ram + ram + SPARE_RAM <= free);
+
+        let (chunk, head, places) = match fits {
+            Some(plan) if enough_ram => plan.clone(),
+            _ if known(Place::Disk) && wishes.cpu_layers.is_none() => {
+                let places = vec![Place::Disk; layers];
+                let options = [(chunk, last_head, places.clone()), (small, last_head, places)];
+                let Some(plan) = options.iter().find(|plan| vram(plan) < free.vram) else {
+                    bail!(
+                        "all but the experts takes {:.1} GiB of VRAM, and {:.1} GiB are free (a shorter context takes \
+                         less)",
+                        gib(vram(&options[1])),
+                        gib(free.vram)
+                    );
+                };
+                plan.clone()
+            }
+            Some((_, _, places)) => bail!(
+                "{} layers have to stay in RAM and take {:.1} GiB, and only {:.1} GiB are free, some of which the \
+                 system needs. A shorter context or smaller KV formats leave more of the model in VRAM.",
+                places.iter().filter(|place| **place == Place::Cpu).count(),
+                gib(ram),
+                gib(free.ram.unwrap_or(0))
+            ),
+            None => bail!(
+                "the model does not fit in VRAM: with a context of {context} tokens it takes {:.1} GiB, and {:.1} GiB \
+                 are free",
+                gib(plans.iter().map(vram).min().unwrap_or(0)),
+                gib(free.vram)
+            ),
+        };
+        let (in_vram, in_ram) = (self.in_vram(&places), self.in_ram(&places));
+        // experts on the disk have more use for the room than a context that is longer than needed
+        let context = if wishes.context.is_none() && !places.contains(&Place::Disk) {
+            self.longest_within(free.vram.saturating_sub(in_vram), chunk, head)
+        } else {
+            context
+        };
+        let rest = (self.rest)(context, chunk, head);
+        let cache = if places.contains(&Place::Disk) {
+            let left = |free: usize| free.saturating_sub(self.ram + SPARE_BESIDE_DISK);
+            let ram = wishes.ram.or(free.ram.map(left));
+            [free.vram - rest, ram.context("the free RAM is not known, so say how much to use with --ram")?]
+        } else {
+            [0; 2]
+        };
+        Ok(Plan { context, chunk, head, rest, in_vram, in_ram, cache, places })
+    }
+}
+
+impl Plan {
+    /// Layers whose experts are at `place`.
+    pub fn count(&self, place: Place) -> usize {
+        self.places.iter().filter(|&&p| p == place).count()
+    }
+}
+
+/// `n` of `layers` layers for the CPU, evenly over the depth: the GPU then has work between them during which the
+/// experts of the next one can be copied.
+fn spread(layers: usize, n: usize) -> Vec<Place> {
+    let mut places = vec![Place::Gpu; layers];
+    (0..n).for_each(|i| places[(2 * i + 1) * layers / (2 * n)] = Place::Cpu);
+    places
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EVERYWHERE: &[Place] = &[Place::Gpu, Place::Cpu, Place::Disk];
+
+    /// 10 for the weights that stay, 5 for the head, 1 for 256 tokens of a chunk or 1024 of context.
+    fn footprint(places: &'static [Place]) -> Footprint<'static> {
+        let rest = |context, chunk, head| 10 + context / 1024 + chunk / 256 + if head { 5 } else { 0 };
+        Footprint { experts: vec![20; 4], rest: Box::new(rest), chunks: [1024, 512], longest: 1 << 18, places, ram: 0 }
+    }
+
+    #[test]
+    fn layers_are_spread() {
+        for n in 0..=40 {
+            assert_eq!(spread(40, n).iter().filter(|&&l| l == Place::Cpu).count(), n);
+        }
+        let chosen: Vec<usize> = (0..40).filter(|&l| spread(40, 4)[l] == Place::Cpu).collect();
+        assert_eq!(chosen, [5, 15, 25, 35]);
+    }
+
+    #[test]
+    fn what_gives_way_first() {
+        let model = footprint(&EVERYWHERE[..2]);
+        let get = |wishes: Wishes, vram| {
+            model.plan(&wishes, Free { vram, ram: None }).map(|p| (p.chunk, p.head, p.count(Place::Cpu))).ok()
+        };
+        let any = Wishes::default();
+        let all = 10 + 32 + 4 + 5 + 80;
+        assert_eq!(get(any, all), Some((1024, true, 0)));
+        assert_eq!(get(any, all - 1), Some((512, true, 0)));
+        assert_eq!(get(any, all - 3), Some((1024, false, 0)));
+        assert_eq!(get(any, all - 6), Some((512, false, 0)));
+        // the first layer in RAM only fills the buffer for it
+        assert_eq!(get(any, all - 8), Some((1024, false, 2)));
+        assert_eq!(get(any, all - 5 - 60), Some((1024, false, 4)));
+        assert_eq!(get(any, all - 5 - 61), None);
+        // what was asked for stays
+        assert_eq!(get(Wishes { head: Some(true), ..any }, all - 3), Some((1024, true, 2)));
+        assert_eq!(get(Wishes { chunk: Some(1024), ..any }, all - 1), Some((1024, false, 0)));
+        assert_eq!(get(Wishes { context: Some(1024), ..any }, all - 31), Some((1024, true, 0)));
+        assert_eq!(get(Wishes { cpu_layers: Some(3), ..any }, all), Some((1024, false, 3)));
+        assert_eq!(get(Wishes { cpu_layers: Some(0), ..any }, all - 8), None);
+        assert_eq!(get(Wishes { cpu_layers: Some(5), ..any }, all), None);
+    }
+
+    #[test]
+    fn the_disk_comes_last() {
+        let get = |places, vram, ram| footprint(places).plan(&Wishes::default(), Free { vram, ram });
+        let gib = 1 << 30;
+        // two layers in RAM take 40 bytes
+        let (vram, enough) = (10 + 32 + 4 + 60, 2 * gib + 40);
+        assert_eq!(get(EVERYWHERE, vram, Some(enough)).unwrap().count(Place::Cpu), 2);
+        assert_eq!(get(EVERYWHERE, vram, Some(enough - 1)).unwrap().count(Place::Disk), 4);
+        assert!(get(&EVERYWHERE[..2], vram, Some(enough - 1)).unwrap_err().to_string().contains("in RAM"));
+        // a model that only reads from the disk does so even if there is room
+        let plan = get(&EVERYWHERE[2..], 1000, Some(5 * gib)).unwrap();
+        assert_eq!((plan.count(Place::Disk), plan.cache), (4, [1000 - 46, gib]));
+        assert!(get(&EVERYWHERE[2..], 1000, None).is_err());
+        assert!(get(&EVERYWHERE[2..], 40, Some(5 * gib)).is_err());
+    }
+
+    #[test]
+    fn the_context_takes_what_is_left() {
+        let model = footprint(EVERYWHERE);
+        let get = |wishes, vram| model.plan(&wishes, Free { vram, ram: None }).unwrap();
+        let all = 10 + 32 + 4 + 5 + 80;
+        let any = Wishes::default();
+        assert_eq!(get(any, all).context, 32768);
+        assert_eq!(get(any, all + 9).context, 32768 + 2 * 4096);
+        assert_eq!(get(any, all + 9).rest, all - 80 + 8);
+        assert_eq!(get(any, 10000).context, 1 << 18);
+        assert_eq!(get(Wishes { context: Some(100), ..any }, 10000).context, 100);
+    }
+}

@@ -5,11 +5,12 @@ use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 
 /// Offsets, lengths and addresses of direct reads are multiples of this.
 pub const PAGE: usize = 4096;
@@ -29,7 +30,14 @@ pub fn open_direct(path: &Path, write: bool) -> Result<File> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         const O_DIRECT: i32 = 0o40000;
+        let buffered = options.clone();
         options.custom_flags(O_DIRECT);
+        // some file systems, such as one in RAM, know no direct reads
+        if let Err(e) = options.open(path)
+            && e.kind() == io::ErrorKind::InvalidInput
+        {
+            options = buffered;
+        }
     }
     options.open(path).with_context(|| format!("opening {}", path.display()))
 }
@@ -67,6 +75,32 @@ pub fn write_at(file: &File, offset: u64, buf: &[u8]) -> io::Result<()> {
         done += n;
     }
     Ok(())
+}
+
+/// Bytes per second that a file's disk reads in pieces of the size of experts from all over the file. It takes about
+/// half a second.
+pub fn speed(path: &Path) -> Result<f64> {
+    const PIECE: usize = 2 << 20;
+    let file = open_direct(path, false)?;
+    let pieces = file.metadata()?.len() / PIECE as u64;
+    ensure!(pieces > 0, "{} is too small to measure", path.display());
+    let next = AtomicU64::new(0);
+    let start = Instant::now();
+    let read = std::thread::scope(|s| {
+        let work = || -> io::Result<usize> {
+            let (mut buffer, mut bytes) = (Pages::new(PIECE), 0);
+            while start.elapsed() < Duration::from_millis(500) {
+                // steps by the golden ratio come near to no earlier piece
+                let i = next.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                let piece = ((u128::from(i) * u128::from(pieces)) >> 64) as u64;
+                bytes += read_at(&file, piece * PIECE as u64, buffer.get())?;
+            }
+            Ok(bytes)
+        };
+        let threads: Vec<_> = (0..8).map(|_| s.spawn(work)).collect();
+        threads.into_iter().map(|t| t.join().expect("reading does not panic")).sum::<io::Result<usize>>()
+    });
+    Ok(read? as f64 / start.elapsed().as_secs_f64())
 }
 
 /// Memory for direct reads and writes.

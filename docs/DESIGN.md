@@ -100,7 +100,8 @@ uses only these:
   and measurements.
 - **`ChatFormat`**: prompts, reasoning markers and tool calls.
 
-Still to come, with the planner: `describe`, which says what must live where before anything is loaded.
+- **`Family::plan`** tells what would go where with so much free memory, before anything is loaded. A family describes
+  itself with a `Footprint`, and the planner in `monopoly-runtime` decides.
 
 Calls are per pass, not per layer, so the indirection costs nothing measurable and a family is free to run a whole
 step as one CUDA graph. The prompt cache is the family's, because all but the simplest of these models carry recurrent
@@ -110,9 +111,9 @@ A dense model is a family whose `Footprint` has no experts. Its unit of offload 
 
 ## Placement
 
-`describe` returns a `Footprint`: resident bytes, bytes per context token, fixed state, scratch as a function of chunk
-size, host tables (Qwen4's n-gram table), and for each MoE layer the number of experts, how many a token uses and
-their size.
+A `Footprint` holds the bytes of each layer's experts, the VRAM for everything else as a function of the context, the
+chunk size and whether the drafting head is there, the RAM for other things than experts, and the places the family can
+have experts in.
 
 Each MoE layer gets one of three modes:
 
@@ -122,13 +123,14 @@ Each MoE layer gets one of three modes:
 | `Cpu` | all in RAM, computed by the CPU | one pass over the used experts in RAM | FlashQwen, InklingEngine |
 | `Stream` | on the SSD, cached in RAM and VRAM, computed by the GPU | a router sync, plus reads for the misses | GLM-SSD, DeepSeek-SSD |
 
-The planner measures free VRAM, free RAM and the model drive's read speed, reserves the context, and then:
+The planner takes the free VRAM and RAM, reserves the context, and then:
 
 1. If everything fits in VRAM, every layer is `Gpu`.
 2. If the rest fits in RAM, the fewest layers that make it fit become `Cpu`, spread over the depth as today.
 3. Otherwise the layers stream, and the caches take what is left of both budgets.
 
-`monopoly plan <model>` prints the result without loading anything, and flags override each choice.
+Qwen4 can be in the first two places and GLM in the third so far. `monopoly plan <model>` prints the result without
+loading anything, with the read speed of the model's disk if experts come from there, and flags override each choice.
 
 **Open: mixing `Cpu` and `Stream`.** When an expert is already in RAM, running it on the CPU may beat copying it to the
 GPU. No engine does this today. Whether it helps must be measured on GLM before the planner is allowed to choose it.

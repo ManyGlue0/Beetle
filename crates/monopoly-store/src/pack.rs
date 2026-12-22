@@ -166,7 +166,7 @@ pub fn pack(model: &Header, layers: &[Layer], path: &Path, mut progress: impl Fn
     if let Err(e) = out.set_len(total) {
         drop(out);
         let _ = std::fs::remove_file(&unfinished);
-        return Err(e).with_context(|| format!("{:.1} GiB for the experts", total as f64 / (1u64 << 30) as f64));
+        return Err(e).with_context(|| format!("{:.1} GiB for the experts", monopoly_core::gib(total as usize)));
     }
     let mut head = Pages::new(header_bytes(layers.len()));
     head.get().copy_from_slice(&header(layers, &offsets));

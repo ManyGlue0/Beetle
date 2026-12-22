@@ -3,12 +3,12 @@
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
-use monopoly_core::{Gguf, Tokenizer};
+use monopoly_core::{Gguf, Header, Tokenizer, gib};
 use monopoly_cuda::Gpu;
-use monopoly_runtime::{ChatFormat, Family};
+use monopoly_runtime::{ChatFormat, Family, Free, Plan};
 
 use crate::chat::Chat;
-use crate::config::ARCHITECTURE;
+use crate::config::{ARCHITECTURE, Config};
 use crate::pass::Routing;
 use crate::state::LatentFormat;
 use crate::weights::EXPERTS;
@@ -36,39 +36,48 @@ impl Family for Glm {
         Some(EXPERTS)
     }
 
+    fn plan(&self, model: &Header, options: &monopoly_runtime::Options, free: Free) -> Result<Plan> {
+        crate::engine::plan(model, &Config::from_gguf(model)?, &from(model, options)?, free)
+    }
+
     fn load(
         &self,
         model: Gguf,
         options: &monopoly_runtime::Options,
         progress: &mut dyn FnMut(&str, usize, usize),
     ) -> Result<Box<dyn monopoly_runtime::Engine>> {
-        let latents = match options.kv.as_deref() {
-            None => LatentFormat::default(),
-            Some("f16") => LatentFormat::F16,
-            Some("q8") => LatentFormat::Q8,
-            Some(other) => bail!("GLM models keep a KV cache as f16 or q8, not as {other}"),
-        };
-        let normal = Options::default();
-        let options = Options {
-            context: options.context,
-            latents,
-            streams: options.streams,
-            drafts: options.draft.unwrap_or(normal.drafts),
-            sweep: options.sweep.unwrap_or(normal.sweep),
-            chunk: options.chunk.unwrap_or(normal.chunk),
-            vram: options.vram,
-            ram: options.ram,
-            routing: Routing { margin: options.margin.unwrap_or(0.0), ordered: options.repeatable },
-            profile: model.paths[0].parent().map(|folder| folder.join(PROFILE)),
-            learn: !options.forget,
-            ..normal
-        };
+        let options = from(&model, options)?;
         Ok(Box::new(Engine::load(model, &options, progress)?))
     }
 
     fn chat(&self, tokenizer: Arc<Tokenizer>) -> Result<Arc<dyn ChatFormat>> {
         Ok(Arc::new(Chat::new(tokenizer)?))
     }
+}
+
+/// The options in this family's terms.
+fn from(model: &Header, options: &monopoly_runtime::Options) -> Result<Options> {
+    let latents = match options.kv.as_deref() {
+        None => LatentFormat::default(),
+        Some("f16") => LatentFormat::F16,
+        Some("q8") => LatentFormat::Q8,
+        Some(other) => bail!("GLM models keep a KV cache as f16 or q8, not as {other}"),
+    };
+    let normal = Options::default();
+    Ok(Options {
+        context: options.context,
+        latents,
+        streams: options.streams,
+        drafts: options.draft.unwrap_or(normal.drafts),
+        sweep: options.sweep.unwrap_or(normal.sweep),
+        chunk: options.chunk.unwrap_or(normal.chunk),
+        vram: options.vram,
+        ram: options.ram,
+        routing: Routing { margin: options.margin.unwrap_or(0.0), ordered: options.repeatable },
+        profile: model.paths[0].parent().map(|folder| folder.join(PROFILE)),
+        learn: !options.forget,
+        ..normal
+    })
 }
 
 impl monopoly_runtime::Engine for Engine {
@@ -93,7 +102,7 @@ impl monopoly_runtime::Engine for Engine {
     }
 
     fn summary(&self) -> String {
-        let [vram, ram] = self.store().capacity().map(|(_, bytes)| bytes as f64 / (1u64 << 30) as f64);
+        let [vram, ram] = self.store().capacity().map(|(_, bytes)| gib(bytes));
         let kv = match self.state.shape.latents {
             LatentFormat::F16 => "f16",
             LatentFormat::Q8 => "q8",
@@ -109,7 +118,7 @@ impl monopoly_runtime::Engine for Engine {
                 "experts: {:.0}% in VRAM, {:.0}% in RAM, {:.1} GiB from the disk, {:.1} s waiting for it",
                 share(s.in_vram),
                 share(s.in_ram),
-                s.bytes_read as f64 / (1u64 << 30) as f64,
+                gib(s.bytes_read as usize),
                 s.waited.as_secs_f64()
             )
         })

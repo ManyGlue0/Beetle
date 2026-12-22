@@ -181,8 +181,7 @@ impl Loader<'_> {
     /// A tensor's bytes as they are in the file.
     fn upload(&self, t: &TensorInfo) -> Result<u64> {
         let mut data = self.read.borrow_mut();
-        self.model.read(t, &mut data)?;
-        self.place(&data)
+        self.place(self.model.read(t, &mut data)?)
     }
 
     fn place(&self, data: &[u8]) -> Result<u64> {

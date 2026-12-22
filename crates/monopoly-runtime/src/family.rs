@@ -7,7 +7,7 @@ use anyhow::{Result, bail};
 use monopoly_core::{Gguf, Header, Tokenizer};
 use monopoly_cuda::Gpu;
 
-use crate::{ChatFormat, ImageReader, Model, Prepared};
+use crate::{ChatFormat, Free, ImageReader, Model, Plan, Prepared};
 
 /// Models with the same structure, run by the same code.
 pub trait Family: Sync {
@@ -24,6 +24,9 @@ pub trait Family: Sync {
     fn streamed(&self) -> Option<[&str; 3]> {
         None
     }
+
+    /// What would go where with so much free memory. The options are ones it knows.
+    fn plan(&self, model: &Header, options: &Options, free: Free) -> Result<Plan>;
 
     /// `progress` is called with what is being loaded, how much of it is done and how much there is. The options are
     /// ones it knows.

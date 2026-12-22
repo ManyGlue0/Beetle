@@ -6,7 +6,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use monopoly_core::{Gguf, Header, Tokenizer};
 use monopoly_cuda::{Gpu, Limits};
-use monopoly_runtime::{ChatFormat, Family, ImageEncoder, ImageReader, Prepared};
+use monopoly_runtime::{ChatFormat, Family, Free, ImageEncoder, ImageReader, Plan, Prepared};
 
 use crate::chat::Chat;
 use crate::vision::Vision;
@@ -27,24 +27,17 @@ impl Family for Qwen4 {
         &["kv", "draft-window", "cpu-layers", "images", "no-record"]
     }
 
+    fn plan(&self, model: &Header, options: &monopoly_runtime::Options, free: Free) -> Result<Plan> {
+        crate::engine::plan(model, &Config::from_gguf(model)?, &from(options)?, free)
+    }
+
     fn load(
         &self,
         model: Gguf,
         options: &monopoly_runtime::Options,
         progress: &mut dyn FnMut(&str, usize, usize),
     ) -> Result<Box<dyn monopoly_runtime::Engine>> {
-        let options = Options {
-            context: options.context,
-            kv: options.kv.as_deref().map(str::parse).transpose()?.unwrap_or_default(),
-            streams: options.streams,
-            drafts: options.draft,
-            draft_window: options.draft_window,
-            chunk: options.chunk,
-            cpu_layers: options.cpu_layers,
-            images: options.images.clone(),
-            vram: options.vram,
-            record: !options.no_record,
-        };
+        let options = from(options)?;
         Ok(Box::new(Engine::load(model, &options, &mut |done, all| progress("layers", done, all))?))
     }
 
@@ -57,6 +50,22 @@ impl Family for Qwen4 {
         let vision = Vision::load(&gpu, encoder, &Config::from_gguf(model)?)?;
         Ok(Box::new(Encoder { vision, gpu }))
     }
+}
+
+/// The options in this family's terms.
+fn from(options: &monopoly_runtime::Options) -> Result<Options> {
+    Ok(Options {
+        context: options.context,
+        kv: options.kv.as_deref().map(str::parse).transpose()?.unwrap_or_default(),
+        streams: options.streams,
+        drafts: options.draft,
+        draft_window: options.draft_window,
+        chunk: options.chunk,
+        cpu_layers: options.cpu_layers,
+        images: options.images.clone(),
+        vram: options.vram,
+        record: !options.no_record,
+    })
 }
 
 struct Encoder {

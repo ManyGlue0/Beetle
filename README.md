@@ -37,7 +37,8 @@ monopoly serve model.gguf --parallel 4 --images
 
 What does not fit is worked out when the model is loaded: smaller chunks of the prompt come first, then no drafting, then
 experts in RAM. `--ctx`, `--kv`, `--draft`, `--cpu-layers` and `--vram` decide it instead. `monopoly run --help`
-lists the options, with those that only some families have apart.
+lists the options, with those that only some families have apart. `monopoly plan model.gguf` tells what goes where
+without loading anything.
 
 GLM's experts are kept where they are used most: in VRAM, in RAM (`--ram` GiB) or on the SSD. Which ones those are is
 noted in `hot-experts.txt` beside the model, so that the next run starts with them; `--forget` leaves the file alone.

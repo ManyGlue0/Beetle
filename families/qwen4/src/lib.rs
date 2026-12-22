@@ -9,7 +9,6 @@ mod family;
 pub mod kv;
 mod offload;
 mod pass;
-mod plan;
 mod state;
 mod stream;
 #[cfg(test)]

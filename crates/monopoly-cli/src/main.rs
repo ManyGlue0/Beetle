@@ -8,12 +8,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 use monopoly_core::chat::{Effort, Message, Role};
-use monopoly_core::{Gguf, Header, Sampling, Tokenizer, Value};
+use monopoly_core::{Gguf, Header, Sampling, Tokenizer, Value, gib};
 use monopoly_cuda::{Gpu, Limits, check};
-use monopoly_runtime::{Image, Input, Options};
+use monopoly_runtime::{Free, Image, Input, Options, Place};
 use monopoly_server::Server;
 
 /// One inference engine for several families of large models.
@@ -78,6 +78,14 @@ enum Command {
         /// Time every kernel instead, with the first prompt
         #[arg(long)]
         profile: bool,
+    },
+    /// Tell how a model would be loaded, without loading it. The other commands' options change it
+    Plan {
+        #[command(flatten)]
+        load: Load,
+        /// Requests to answer at the same time
+        #[arg(long, default_value_t = 1)]
+        parallel: usize,
     },
     /// Copy the experts of a model that is read from the disk while it runs into one file beside it, from which they
     /// load faster
@@ -351,6 +359,7 @@ fn main() -> Result<()> {
             }
             generate::bench(&mut *engine, &prompts, n, runs as usize)
         }
+        Command::Plan { load, parallel } => plan(&load, parallel),
         Command::Pack { model, output } => pack(&model, output),
         Command::Dev(command) => dev(command),
     }
@@ -377,6 +386,51 @@ fn serve(load: &Load, parallel: usize, args: ServerArgs, sampling: &SamplingArgs
     engine.remember()
 }
 
+fn plan(load: &Load, parallel: usize) -> Result<()> {
+    let model = Header::read(&load.model)?;
+    let family = monopoly_families::of(&model)?;
+    let options = Options { streams: parallel, ..load.options()? };
+    options.check(family)?;
+    let free = Free {
+        vram: Gpu::new(0, &[], Limits::default())?.free_vram()?,
+        ram: monopoly_cpu::free_ram(),
+    };
+    let plan = family.plan(&model, &options, free)?;
+
+    let size: u64 = model.tensors.iter().map(|t| t.n_bytes).sum();
+    let ram = free.ram.map_or(String::new(), |ram| format!(" and {:.1} GiB of RAM", gib(ram)));
+    println!("a {} model of {:.1} GiB, with {:.1} GiB of VRAM{ram} free", family.name(), gib(size as usize), gib(free.vram));
+    let each = if parallel > 1 { " for each request" } else { "" };
+    let drafts = if plan.head { "with" } else { "without" };
+    println!("context   {} tokens{each}", plan.context);
+    println!("prompts   in chunks of {} tokens", plan.chunk);
+    println!("drafts    {drafts} the head that guesses tokens");
+    let [gpu, cpu, disk] = [Place::Gpu, Place::Cpu, Place::Disk].map(|place| plan.count(place));
+    if disk > 0 {
+        let names = family.streamed().context("a family that streams has experts")?;
+        let layers = monopoly_store::layers(&model, names)?;
+        let packed = monopoly_store::find(&model, &layers)?;
+        let file = packed.as_ref().map_or(&model.paths[0], |p| &p.path);
+        let speed = monopoly_store::disk::speed(file)?;
+        let [vram, ram] = plan.cache.map(gib);
+        println!("experts   on the disk, with room for {vram:.1} GiB of them in VRAM and {ram:.1} GiB in RAM");
+        println!("disk      reads {:.1} GiB/s", gib(speed as usize));
+        if speed < 1e9 {
+            println!("          That is slow: every token needs experts from there. Better move the model to an SSD.");
+        }
+        if packed.is_none() {
+            println!("          `monopoly pack` would copy the experts into one file, from which they load faster.");
+        }
+    } else if cpu > 0 {
+        println!("experts   of {gpu} layers in VRAM, of {cpu} in RAM, {:.1} GiB, for the CPU", gib(plan.in_ram));
+    } else {
+        println!("experts   all in VRAM");
+    }
+    let used = plan.rest + plan.in_vram + plan.cache[0];
+    println!("VRAM      {:.1} GiB, of which the experts take {:.1} GiB", gib(used), gib(used - plan.rest));
+    Ok(())
+}
+
 fn pack(model: &Path, output: Option<PathBuf>) -> Result<()> {
     let model = Header::read(model)?;
     let family = monopoly_families::of(&model)?;
@@ -393,7 +447,7 @@ fn pack(model: &Path, output: Option<PathBuf>) -> Result<()> {
     let path = output.unwrap_or_else(|| monopoly_store::packed_path(&model.paths[0]));
     ensure!(!path.exists(), "{} exists already", path.display());
     let (start, shown) = (Instant::now(), std::io::stderr().is_terminal());
-    let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+    let gib = |bytes: u64| gib(bytes as usize);
     let mut size = 0;
     let result = monopoly_store::pack(&model, &layers, &path, |done, all| {
         size = all;
@@ -512,6 +566,6 @@ fn inspect(model: &Header, all: bool) {
     }
     println!("\n{} tensors in {} files", model.tensors.len(), model.paths.len());
     for (ty, (n, bytes)) in formats {
-        println!("{ty:<8} {n:>5} tensors {:>9.2} GiB", bytes as f64 / (1u64 << 30) as f64);
+        println!("{ty:<8} {n:>5} tensors {:>9.2} GiB", gib(bytes as usize));
     }
 }

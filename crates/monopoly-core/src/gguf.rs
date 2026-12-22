@@ -302,21 +302,26 @@ impl Gguf {
         }
     }
 
-    /// Read a tensor into `out`, with several threads. For large tensors that are copied elsewhere only once this is
+    /// Read a tensor with several threads. `memory` is only there to be used again. For large tensors that are copied elsewhere only once this is
     /// much faster than going through the map, which takes a page fault every 4 KiB.
-    pub fn read(&self, t: &TensorInfo, out: &mut Vec<u8>) -> Result<()> {
+    pub fn read<'a>(&self, t: &TensorInfo, memory: &'a mut Vec<u8>) -> Result<&'a [u8]> {
         const PART: usize = 1 << 20;
-        out.resize(t.n_bytes as usize, 0);
+        let n = t.n_bytes as usize;
+        if memory.len() < n {
+            memory.resize(n, 0);
+        }
+        let out = &mut memory[..n];
         let part = out.len().div_ceil(READERS).next_multiple_of(PART);
         let read = |(i, out): (usize, &mut [u8])| read_at(&self.files[t.shard], t.offset + (i * part) as u64, out);
         let done = match out.len() <= part {
-            true => read((0, out)),
+            true => read((0, &mut *out)),
             false => std::thread::scope(|s| {
                 let threads: Vec<_> = out.chunks_mut(part).enumerate().map(|p| s.spawn(move || read(p))).collect();
                 threads.into_iter().try_for_each(|t| t.join().expect("reading does not panic"))
             }),
         };
-        done.with_context(|| format!("reading {}", t.name))
+        done.with_context(|| format!("reading {}", t.name))?;
+        Ok(out)
     }
 
     /// Ask the OS to read byte ranges (offset into `t`, length) all at once: random rows then load with concurrent

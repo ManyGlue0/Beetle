@@ -889,6 +889,7 @@ dependencies = [
  "clap",
  "ctrlc",
  "monopoly-core",
+ "monopoly-cpu",
  "monopoly-cuda",
  "monopoly-families",
  "monopoly-runtime",

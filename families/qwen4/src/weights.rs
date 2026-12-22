@@ -1,9 +1,12 @@
 //! The model's tensors on the GPU.
 
-use anyhow::{Result, ensure};
-use monopoly_core::{Gguf, TensorInfo, codecs};
+use std::cell::RefCell;
+
+use anyhow::{Result, bail, ensure};
+use monopoly_core::{Gguf, Header, TensorInfo, codecs};
 use monopoly_cuda::ops::Matrix;
 use monopoly_cuda::{DevBuf, Gpu};
+use monopoly_runtime::Place;
 
 use crate::config::Config;
 use crate::offload::Packed;
@@ -100,45 +103,50 @@ pub struct Weights {
 const EXPERTS: [&str; 3] = ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"];
 
 /// Bytes of a layer's routed experts.
-pub fn expert_bytes(model: &Gguf, layer: usize) -> usize {
+pub fn expert_bytes(model: &Header, layer: usize) -> usize {
     let tensor = |name| model.tensor(&format!("blk.{layer}.{name}.weight"));
     EXPERTS.into_iter().filter_map(tensor).map(|t| t.n_bytes as usize).sum()
 }
+
+const MIB: usize = 1 << 20;
 
 /// Tensors that stay in RAM.
 pub const EMBEDDINGS: &str = "token_embd.weight";
 pub const ENGRAM_TABLE: &str = "per_layer_token_embd.weight";
 
 /// Bytes of the tensors that go to VRAM, with or without the drafting head's.
-pub fn vram_bytes(model: &Gguf, cfg: &Config, head: bool) -> usize {
+pub fn vram_bytes(model: &Header, cfg: &Config, head: bool) -> usize {
     let of_head = format!("blk.{}.", cfg.n_layer);
     let on_gpu = |t: &&TensorInfo| {
         t.name != EMBEDDINGS && t.name != ENGRAM_TABLE && (head || !t.name.starts_with(&of_head))
     };
-    model.tensors.iter().filter(on_gpu).map(|t| t.n_bytes as usize).sum()
+    // CUDA rounds large buffers up; this is what it came to on average for Qwen4-35B
+    let room = |n: usize| if n < MIB { n } else { n + 2 * MIB / 5 };
+    model.tensors.iter().filter(on_gpu).map(|t| room(t.n_bytes as usize)).sum()
 }
 
 impl Weights {
-    /// `head`: the drafting head too. `in_ram`: the layers whose experts stay in RAM, and `buffer`, where they will be
-    /// on the GPU when they are needed there. `progress` is called with the number of layers done.
+    /// `head`: the drafting head too. `places`: where the experts of each layer are, and `buffer`, where those in
+    /// RAM will be on the GPU when they are needed there. `progress` is called with the number of layers done.
     pub fn load(
         gpu: &Gpu,
         model: &Gguf,
         cfg: &Config,
         head: bool,
-        (in_ram, buffer): (&[bool], u64),
+        (places, buffer): (&[Place], u64),
         progress: &mut dyn FnMut(usize),
     ) -> Result<Self> {
-        let loader = Loader { gpu, model, cfg };
+        let loader = Loader { gpu, model, cfg, read: RefCell::default() };
         let embeddings = loader.pinned(EMBEDDINGS)?;
         let mix_out = loader.mix("output_hc", false)?;
         let output = loader.matrix("output.weight")?;
         ensure!(!codecs::is_float(output.fmt), "output.weight is not quantized");
         let (mut layers, mut packed) = (Vec::with_capacity(cfg.n_layer), Vec::with_capacity(cfg.n_layer));
         for l in 0..cfg.n_layer {
-            let mut home = match in_ram[l] {
-                true => Some(Packed::new(gpu, expert_bytes(model, l), EXPERTS.len(), buffer)?),
-                false => None,
+            let mut home = match places[l] {
+                Place::Gpu => None,
+                Place::Cpu => Some(Packed::new(gpu, expert_bytes(model, l), EXPERTS.len(), buffer)?),
+                Place::Disk => bail!("Qwen4 models do not read experts from the disk"),
             };
             layers.push(loader.layer(l, home.as_mut())?);
             packed.push(home);
@@ -163,14 +171,15 @@ struct Loader<'a> {
     gpu: &'a Gpu,
     model: &'a Gguf,
     cfg: &'a Config,
+    /// Memory for what is read.
+    read: RefCell<[Vec<u8>; 2]>,
 }
 
 impl Loader<'_> {
     fn matrix(&self, name: &str) -> Result<Matrix> {
         let t = self.model.require(name)?;
-        let matrix = Matrix::load(self.gpu, self.model, t)?;
-        self.model.release(t);
-        Ok(matrix)
+        let data = &mut self.read.borrow_mut()[0];
+        Matrix::upload(self.gpu, t.ty.id(), t.row_len(), self.model.read(t, data)?)
     }
 
     fn pinned(&self, name: &str) -> Result<Matrix> {
@@ -195,15 +204,16 @@ impl Loader<'_> {
             let size = t.n_bytes as usize / experts;
             e * size..(e + 1) * size
         };
-        let pieces: Vec<&[u8]> =
-            (0..experts).flat_map(|e| tensors.iter().map(move |t| &self.model.data(t)[rows(t, e)])).collect();
+        let mut read = self.read.borrow_mut();
+        ensure!(tensors.len() <= read.len(), "{} tensors in one matrix", tensors.len());
+        let read = tensors.iter().zip(read.iter_mut()).map(|(t, memory)| Ok((*t, self.model.read(t, memory)?)));
+        let read = read.collect::<Result<Vec<_>>>()?;
+        let pieces: Vec<&[u8]> = (0..experts).flat_map(|e| read.iter().map(move |(t, data)| &data[rows(t, e)])).collect();
         let (fmt, k) = (tensors[0].ty.id(), tensors[0].row_len());
-        let matrix = match home {
-            Some(home) => home.stack(fmt, k, &pieces)?,
-            None => Matrix::stack(self.gpu, fmt, k, &pieces)?,
-        };
-        tensors.iter().for_each(|t| self.model.release(t));
-        Ok(matrix)
+        match home {
+            Some(home) => home.stack(fmt, k, &pieces),
+            None => Matrix::stack(self.gpu, fmt, k, &pieces),
+        }
     }
 
     fn mix(&self, prefix: &str, inject: bool) -> Result<Mix> {

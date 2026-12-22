@@ -6,10 +6,11 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use monopoly_core::sampling::{Sampling, sample_allowed};
-use monopoly_core::{Gguf, Tokenizer};
+use monopoly_core::{Gguf, Header, Tokenizer};
 use monopoly_cuda::ops::Rows;
 use monopoly_cuda::sampler::Sampler;
 use monopoly_cuda::{DevBuf, Gpu, Limits};
+use monopoly_runtime::{Footprint, Free, Place, Plan, Wishes};
 use monopoly_store::{Profile, Store};
 
 use crate::chat::Chat;
@@ -24,9 +25,6 @@ const F32: usize = size_of::<f32>();
 const MIB: usize = 1 << 20;
 /// VRAM to leave free: Windows moves memory out to RAM before the last of it is used.
 const VRAM_RESERVE: usize = 768 * MIB;
-/// RAM to leave free when nothing else is asked for.
-const RAM_RESERVE: usize = 4096 * MIB;
-const CONTEXT: usize = 32768;
 
 pub struct Options {
     /// Positions of each stream's context; if not given 32768, or all the model knows if that is less.
@@ -103,20 +101,55 @@ pub struct Engine {
     pub(crate) streams: Vec<Stream>,
 }
 
+/// What is left of the free VRAM.
+fn room(free: usize) -> usize {
+    free.saturating_sub(VRAM_RESERVE)
+}
+
+/// How a model is loaded with so much free memory.
+pub(crate) fn plan(model: &Header, cfg: &Config, options: &Options, free: Free) -> Result<Plan> {
+    let &Options { latents, streams, drafts, sweep, chunk, .. } = options;
+    ensure!(chunk > 0 && sweep > 0, "chunks of {chunk} tokens in sweeps of {sweep}");
+    let longest = cfg.context_length;
+    let context_ok = options.context.is_none_or(|n| (1..=longest).contains(&n));
+    ensure!(context_ok, "the model's context has {longest} tokens");
+    let layers = monopoly_store::layers(model, EXPERTS)?;
+    let layers = layers.iter().filter(|l| l.index < cfg.n_layer + drafts);
+    let rest = |context: usize, chunk, head| {
+        let positions = context.next_multiple_of(cfg.idx_pool);
+        vram_bytes(&model.tensors, cfg, head)
+            + State::bytes(cfg, Shape { latents, positions, streams, head })
+            + Scratch::bytes(cfg, positions, sweep.min(context), chunk, options.routing.ordered)
+            + SHORT * cfg.n_vocab * F32
+    };
+    let footprint = Footprint {
+        experts: layers.map(|l| l.shape.slot() * l.experts).collect(),
+        rest: Box::new(rest),
+        ram: options.copies * State::copy_bytes(cfg, drafts > 0),
+        chunks: [chunk; 2],
+        longest,
+        places: &[Place::Disk],
+    };
+    let wishes = Wishes {
+        context: options.context,
+        chunk: Some(chunk.min(sweep).min(options.context.unwrap_or(chunk))),
+        head: Some(drafts > 0),
+        cpu_layers: None,
+        ram: options.ram,
+    };
+    let vram = room(free.vram).min(options.vram.unwrap_or(usize::MAX));
+    footprint.plan(&wishes, Free { vram, ..free })
+}
+
 impl Engine {
     /// `progress` is called with what is being loaded, how much of it is done and how much there is.
     pub fn load(model: Gguf, options: &Options, progress: &mut dyn FnMut(&str, usize, usize)) -> Result<Self> {
         let cfg = Config::from_gguf(&model)?;
-        let &Options { latents, streams, drafts, sweep, chunk, copies, routing, readers, .. } = options;
+        let &Options { latents, streams, drafts, sweep, copies, routing, readers, .. } = options;
         ensure!((1..=SHORT).contains(&streams), "{streams} streams (1 to {SHORT} are supported)");
         ensure!(drafts <= 1, "{drafts} drafts per pass (1 is supported)");
         ensure!(drafts == 0 || cfg.n_layer_mtp > 0, "this model has no layer for drafting");
-        ensure!(chunk > 0 && sweep > 0, "chunks of {chunk} tokens in sweeps of {sweep}");
-        let context = options.context.unwrap_or(CONTEXT.min(cfg.context_length));
-        ensure!((1..=cfg.context_length).contains(&context), "the model's context has {} tokens", cfg.context_length);
-        let (sweep, head) = (sweep.min(context), drafts > 0);
-        let chunk = chunk.min(sweep);
-        let positions = context.next_multiple_of(cfg.idx_pool);
+        let head = drafts > 0;
 
         let tokenizer = Arc::new(Tokenizer::from_gguf(&model)?);
         let layers = monopoly_store::layers(&model, EXPERTS)?;
@@ -124,27 +157,11 @@ impl Engine {
         let packed = monopoly_store::find(&model, &layers)?;
         let profile = options.profile.as_deref().map(Profile::load).transpose()?.unwrap_or_default();
 
-        let shape = Shape { latents, positions, streams, head };
-        let ram = match options.ram {
-            Some(bytes) => bytes,
-            None => {
-                let free = monopoly_cpu::free_ram().context("the free RAM is not known, so say how much to use")?;
-                free.saturating_sub(RAM_RESERVE + copies * State::copy_bytes(&cfg, head))
-            }
-        };
         let gpu = crate::gpu(Limits { vram: options.vram.unwrap_or(usize::MAX), ..Limits::default() })?;
-        let free = || Ok::<_, anyhow::Error>(gpu.free_vram()?.saturating_sub(VRAM_RESERVE).min(gpu.vram().remaining()));
-        let needed = vram_bytes(&model.tensors, &cfg, head)
-            + State::bytes(&cfg, shape)
-            + Scratch::bytes(&cfg, positions, sweep, chunk, routing.ordered)
-            + SHORT * cfg.n_vocab * F32;
-        let room = free()?;
-        ensure!(
-            needed < room,
-            "all but the experts takes {} MiB of VRAM, and there are {} MiB (a shorter context or sweep takes less)",
-            needed / MIB,
-            room / MIB
-        );
+        let free = Free { vram: gpu.free_vram()?, ram: monopoly_cpu::free_ram() };
+        let Plan { context, chunk, cache: [_, ram], .. } = plan(&model, &cfg, options, free)?;
+        let (sweep, positions) = (sweep.min(context), context.next_multiple_of(cfg.idx_pool));
+        let shape = Shape { latents, positions, streams, head };
 
         let mut loaded = |done| progress("weights", done, cfg.n_layer + drafts);
         let weights = Weights::load(&gpu, &model, &cfg, head, &mut loaded)?;
@@ -153,7 +170,7 @@ impl Engine {
         let sampler = Sampler::new(&gpu)?;
         let (logits, chosen) = (gpu.alloc(SHORT * cfg.n_vocab * F32)?, gpu.alloc(SHORT * F32)?);
         gpu.sync()?;
-        let config = monopoly_store::Config { vram: free()?, ram, readers, profile };
+        let config = monopoly_store::Config { vram: room(gpu.free_vram()?).min(gpu.vram().remaining()), ram, readers, profile };
         let mut store = Store::new(&gpu, &model, layers, packed, config)?;
         store.expect()?;
         Ok(Self {
