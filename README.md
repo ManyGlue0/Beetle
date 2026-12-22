@@ -9,10 +9,11 @@ the experts of some layers stay in RAM, where the CPU computes them, and Qwen4 c
 GLM-5.3-Flash, with 89 GiB of experts streamed from an SSD, is as fast as in GLM-SSD and gives the same tokens. Inkling
 2 has everything InklingEngine has: both of its drafters, images, LoRA adapters and [training them](docs/TRAINING.md),
 and experts in RAM if VRAM is short. DeepSeek V4 Flash, 81 GiB and streamed from an SSD too, gives the same tokens as
-DeepSeek-SSD, reads prompts faster and writes about as fast or a little faster. The plan is in
+DeepSeek-SSD, reads prompts faster and writes about as fast or a little faster. The dense models from Qwen3.5 to 3.8
+are new here, with images, parallel requests and drafts: they have to fit in VRAM. The plan is in
 [docs/DESIGN.md](docs/DESIGN.md), and [docs/ADDING-A-FAMILY.md](docs/ADDING-A-FAMILY.md) tells how to add a family.
 
-Monopoly brings these engines together:
+Monopoly brings four engines together, and adds to them:
 
 | Family | Comes from |
 |---|---|
@@ -20,6 +21,7 @@ Monopoly brings these engines together:
 | Inkling 2 | [InklingEngine](https://github.com/ManyGlue0/InklingEngine) |
 | GLM-5.3-Flash | [GLM-SSD](https://github.com/ManyGlue0/GLM-SSD) |
 | DeepSeek V4 Flash | [DeepSeek-SSD](https://github.com/ManyGlue0/DeepSeek-SSD) |
+| Qwen3.5 to 3.8, the dense ones (tried: 3.5 with 0.8B and 3.8 with 27B) | written for Monopoly |
 
 ## Building
 

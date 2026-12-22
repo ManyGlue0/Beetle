@@ -3,8 +3,8 @@
 One inference engine for many model families. It replaces FlashQwen, InklingEngine, GLM-SSD and DeepSeek-SSD, and
 makes adding a family a matter of writing one crate instead of one engine.
 
-Status: milestones 1 to 7 are done, and the last one is next. All four families are as fast as in their engines
-([PORTS.md](PORTS.md)).
+Status: all milestones are done. The four ported families are as fast as in their engines, and the fifth, written for
+Monopoly, is measured against llama.cpp ([PORTS.md](PORTS.md)).
 Sections marked **open** are not decided yet.
 
 ## Decisions
@@ -58,12 +58,13 @@ crates/
   monopoly-runtime   planner, generation loop, prompt cache, parallel streams, speculative decoding,
                      the traits a family implements.
   monopoly-server    the OpenAI-compatible API, structured output, access rules.
+  monopoly-vision    the image encoder of the Qwen families.
   monopoly-hub       model catalogue, downloads of models and datasets, local model lookup.
   monopoly-train     from data in many forms to examples, and the training loop. The passes are the family's.
   monopoly-families  the list of the families.
   monopoly-cli       the `monopoly` program.
 families/
-  qwen4  glm5  inkling2  deepseek4      one crate each: config, weights, forward pass, kernels, chat format.
+  qwen4  glm  inkling  deepseek  qwen35      one crate each: config, weights, forward pass, kernels, chat format.
 ```
 
 A family depends on `core`, `cuda` and `runtime`, never on another family. Code two families need moves down into the
@@ -110,7 +111,8 @@ Calls are per pass, not per layer, so the indirection costs nothing measurable a
 step as one CUDA graph. The prompt cache is the family's, because all but the simplest of these models carry recurrent
 state, which cannot be rewound.
 
-A dense model is a family whose `Footprint` has no experts. Its unit of offload is a whole layer.
+A dense model is a family whose `Footprint` has no experts. It has to fit in VRAM: running some of its layers on the CPU
+is not there yet.
 
 ## Placement
 
@@ -196,7 +198,9 @@ GLM-SSD's benchmark suite, which locks budgets and requires identical tokens bet
    disk, so the speed of the reads is not known.
 6. **Inkling 2.** With the DFlash2 and DSpark drafters, images, LoRA and training. Done; InklingEngine can be archived.
 7. **DeepSeek V4 Flash.** Host side rewritten in Rust. Done; DeepSeek-SSD can be archived.
-8. **A small dense model**, written from the [guide](ADDING-A-FAMILY.md) alone, to test that the guide and the core hold up.
+8. **A small dense model**, written from the [guide](ADDING-A-FAMILY.md), to test that the guide and the core hold up.
+   Done, with Qwen3.5 to 3.8. Its layers are gated DeltaNets and attention as in Qwen4, so those and Qwen4's image
+   encoder moved to the core. What the guide had left out is in it now.
 
 ## Risks
 

@@ -1,7 +1,7 @@
 # How the ports compare with their originals
 
-Each family is measured against the engine it comes from, on the same machine and with the same model file, one run of
-each after the other. The rules are in [DESIGN.md](DESIGN.md#checking-a-port).
+Each family is measured against the engine it comes from, or llama.cpp if it comes from none, on the same machine and
+with the same model file, one run of each after the other. The rules are in [DESIGN.md](DESIGN.md#checking-a-port).
 
 Machine: RTX 3090 (24 GB), Ryzen 9 5950X, 32 GB DDR4-3200, Windows 11.
 
@@ -200,3 +200,39 @@ What is different on purpose:
   one on the drive if its score is nearly as high. With a margin of 0.05 one short chat ran at 9.4 tok/s instead of 7.5.
 - Prompts go through in chunks of 2048 tokens. `--chunk 4096` read 3220 tokens at 46.0 instead of 39.5 tok/s, for 0.4 GiB
   more VRAM.
+
+## Qwen3.5 to 3.8, against llama.cpp
+
+This family comes from no other engine. It is compared with the `llama-server` that LM Studio 2.89.0 brings, with CUDA:
+a Qwen3.8-27B at UD-Q4_K_XL (16.2 GiB), greedy, December 2026. When it writes, the card is at its limit of 390 W.
+
+| | llama.cpp | Monopoly |
+|---|---|---|
+| Prompt of 4096 tokens | 1160 tok/s | 1104 tok/s |
+| Writing after it, without drafts | 38.8 tok/s | 40.6 tok/s |
+| Code, with 3 drafts per pass | 86.5 tok/s | 103.6 tok/s |
+| Code, with as many drafts as pay | | 116.6 tok/s |
+| A story, with drafts | 68.0 tok/s | 66 to 72 tok/s |
+| A picture and a question, 253 tokens | 609 tok/s | 757 tok/s |
+
+Several requests at once, all tokens together:
+
+| Requests | 1 | 2 | 3 | 4 |
+|---|---|---|---|---|
+| with drafts where they pay | 104 to 108 tok/s | 78 to 82 tok/s | 95 tok/s | 120 tok/s |
+| without | 39 tok/s | 64 tok/s | 96 tok/s | 124 tok/s |
+
+- **Logits:** of 256 tokens read one by one, the same one is the most likely after 253, and after 251 when they are read in
+  chunks. Where they differ the two best are within 0.1 of each other. The KL divergence is 0.0012 on average and 0.015
+  at most. With Qwen3.5-0.8B it is 500 to 503 of 512, and 0.0013 to 0.0014.
+- **Tokens:** 200 tokens are the same with drafts and without. The texts with drafts above are not quite the same in both
+  engines, because llama.cpp got them without the chat format.
+- **Images:** the same answers to questions about a test picture, in slightly different words after some 50 to 600
+  characters. Only the 27B's encoder was tried.
+- **Prompts:** 18 conversations for Qwen3.5 and 36 for Qwen3.8, with tools and reasoning, are written as the templates in
+  the files write them.
+
+How many drafts pay is learned from how many of the last ones were right, up to 5 per pass; `--draft` sets a number. With
+two requests, drafting for each in turn is faster than one pass for both; from three on, one pass is.
+
+The automatic context has 135168 tokens on this card, or 102400 with the image encoder. The model has to fit in VRAM.

@@ -2,7 +2,9 @@
 
 A family is a set of models with the same structure, run by one crate in `families/`. Everything around the forward
 pass is there already: files, tokenizer, planner, server, chat, downloads. A family brings the forward pass, how the
-model writes conversations, and what it needs in memory. Nothing else in the repository changes but five lines.
+model writes conversations, and what it needs in memory. Five lines elsewhere make it known. More changes only if the
+model needs something the core does not know, such as a tokenizer or a weight format, or shares a part with another
+family: that part then moves to the core.
 
 A model whose `general.architecture` is already in `FAMILIES` (`crates/monopoly-families`) needs none of this: it runs
 by path, and gets a short name with a line in the catalogue ([step 8](#8-a-name-to-download-it-by)).
@@ -14,6 +16,7 @@ by path, and gets a short name with a line in the catalogue ([step 8](#8-a-name-
 | `families/deepseek` | the plainest engine: no recorded graphs, no drafts, everything in the order of the steps below |
 | `families/glm` | experts from the disk with drafts, kernels compiled and linked in two steps |
 | `families/qwen4` | recorded graphs, experts in all three places, images, drafts, parallel requests |
+| `families/qwen35` | a dense model: recorded graphs, drafts queued on the GPU without waiting, images, parallel requests |
 | `families/inkling` | layers that run several times, separate drafters, LoRA, training |
 
 ## 0. Know the model
@@ -30,6 +33,24 @@ monopoly dev inspect model.gguf --key tokenizer.chat_template
 Then find something to compare with: the engine the family comes from, llama.cpp, or the authors' code. Write down its
 logits and its greedy text for a short and for a long prompt first. Without them there is no telling a bug from
 rounding.
+
+llama.cpp is a reference for most models. Its `llama-server` takes token ids as the prompt and tells how likely the next
+ones are (`/completion` with `n_predict` 1 and `n_probs`), so the two can be compared after each token of a text. Its
+source for the architecture also shows where the file's names and the usual ones differ.
+
+**Look for what is there already.** A new model often shares parts with one that Monopoly runs. These are in the core
+because two families use them:
+
+| | |
+|---|---|
+| `monopoly_cuda::gated` | gated DeltaNets and gated attention, with their states and rope |
+| `monopoly_cuda::kv` | formats of a KV cache |
+| `monopoly_vision` | Qwen's image encoder; its `kernels()` open the GPU together with the family's |
+| `monopoly_runtime::TagParser`, `function_tags` | answers with `<think>`, and calls as `<function=...>` |
+| `monopoly_runtime::Rarity`, `Pace` | which part of the vocabulary to draft from, and how many drafts pay |
+
+If another family has a kernel, a format or a piece of host code that the new one needs, move it there first, check that
+the other family's tests and speed are as before, and commit that alone. A family never depends on another.
 
 **A tokenizer that is not known** is a new entry in `PRE_TOKENIZERS` in `crates/monopoly-core/src/tokenizer.rs`: the
 names `tokenizer.ggml.pre` has, llama.cpp's split patterns for them, and whether a piece that is a token itself is taken
@@ -108,17 +129,18 @@ What `monopoly_cuda` has for it:
 | `Gpu::record`, `replay` | a pass as one CUDA graph; nothing in it may allocate, read or write from the host |
 | `PerStream` | a buffer with a part for each stream |
 
-Norms, attention and what else a model has of its own are the family's kernels. If another family has the same one, move
-it to `monopoly-cuda` instead of copying it.
+Norms, attention and what else a model has of its own are the family's kernels.
 
 What has cost time before:
 
 - Quantized products read `Q8` activations, float ones read the f32 values. A file can mix both in one layer.
 - `Gpu::alloc` clears memory, in order with the launches.
+- Every thread of a block has to get to a `block_sum`, also those past the end of a row. One that has returned leaves its
+  part of the shared memory as it was, and the sum is sometimes wrong and sometimes NaN.
 - Fast math changes the last bit. Where activations are rounded to 8 bits afterwards, that shows in the logits.
 - Leave some 800 MiB of VRAM free. Windows moves memory out to RAM before the GPU is full, and everything gets slow
   without an error.
-- `monopoly bench <model> --profile` lists the time of each kernel.
+- `monopoly bench <model> --profile` lists the time of each kernel, for a prompt, for a step and for a pass with drafts.
 
 ## 4. The engine and the planner
 
@@ -126,8 +148,8 @@ What has cost time before:
 `Footprint` (`crates/monopoly-runtime/src/plan.rs`) and calls `footprint.plan(&wishes, free)`:
 
 - `rest(context, chunk, head)`: the bytes of VRAM of everything but the routed experts: weights, state, buffers.
-- `experts`: the bytes of the routed experts of each layer. A dense model has none.
-- `places`: where the family can have them: `Gpu`, `Cpu`, `Disk`.
+- `experts`: the bytes of the routed experts of each layer. For a dense model the list is empty.
+- `places`: where the family can have them: `Gpu`, `Cpu`, `Disk`. For a dense model it is `[Gpu]`.
 - `chunks`: how many tokens of a prompt to process at once, and a smaller number for when room is short.
 - `longest`: the most tokens a context can have.
 
@@ -148,7 +170,9 @@ What to get right:
 - `reusable` must tell what `begin` would do, since the server chooses a stream by it.
 - After a prompt whose start is known, the logits after the last token are needed even if every token of it is.
 - What only grows by position, such as a KV cache, can be cut back to any length. Recurrent state and windows cannot:
-  after a prompt with `keep`, store a copy to come back to.
+  for a prompt with `keep`, store a copy to come back to. Look at how the template writes the end of the prompt once the
+  answer is in the conversation. If it leaves out the `<think>` a prompt ends with, a copy from after it never fits, and
+  every question reads the whole conversation again: take the copy from before it (`stays` in `families/qwen35`).
 - When a pass fails halfway, forget the stream. Some layers have read a token that others have not.
 - If `reading` returns false, stop and return `None`. The tokens read so far stay valid.
 - A grammar gives `row.allowed`, a bit for each token. `sample_allowed` in `monopoly-core` chooses with it.
@@ -158,6 +182,9 @@ What to get right:
 `ChatFormat` (`crates/monopoly-runtime/src/chat.rs`) writes prompts and reads answers. The model's own chat template is
 the reference: render some conversations with it (a system message, tools, a tool's answer, several turns, reasoning on
 and off), and compare with `monopoly dev render`.
+
+`Family::chat` gets the file's header, because the format can depend on the version of a model. Qwen3.5 and 3.8 have the
+same architecture and different templates; `families/qwen35` tells them apart by what the template in the file contains.
 
 - Build a prompt with `Prompt::format` for the template's text and `Prompt::words` for what people wrote. Only the first
   can contain special tokens, so nobody can write one into a message.
@@ -195,7 +222,11 @@ In the order in which they help:
 2. **The engine against itself**, on a small model with random weights that the test writes with
    `monopoly_core::Writer` (`families/deepseek/tests/engine.rs`). A prompt in one chunk, in several and token by token;
    several streams together and each alone; a prompt after another one with the same start; drafts and none. All must
-   give the same tokens, and logits that differ by rounding only.
+   give the same tokens, and logits that differ by rounding only. Rounding is not small here: products round their input
+   to 8 bits, which turns a different last bit into differences of up to 4% of the largest logit on a small random model,
+   and the tokens change at near-ties. So measure before setting a tolerance, and look at the two best logits before
+   blaming rounding. A NaN, or a result that changes from run to run, is a bug. Give parameters values they could have:
+   with a positive `ssm_a` a DeltaNet's state grows without end.
 3. **The real model against the reference**: `monopoly dev logits model.gguf text.txt out` writes the logits after each
    token as `.npy`, with `--steps` token by token. Compare the top token, and the largest and the mean difference. A
    long prompt finds what a short one does not, such as windows and positions beyond the first chunk.
