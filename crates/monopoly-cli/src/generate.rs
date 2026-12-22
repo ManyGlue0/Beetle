@@ -1,6 +1,7 @@
 //! `run` and `bench`.
 
-use std::io::Write;
+use std::collections::BTreeMap;
+use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::time::Instant;
 
@@ -8,23 +9,29 @@ use anyhow::{Context, Result, ensure};
 use monopoly_core::chat::Utf8Stream;
 use monopoly_core::{Gguf, Sampling, Tokenizer};
 use monopoly_runtime::{Engine, Input, Model, Options, Row};
+use serde_json::Value;
 
 /// Load a model with its progress on the terminal.
 pub fn load(model: &Path, options: &Options) -> Result<Box<dyn Engine>> {
     let start = Instant::now();
-    let mut width = 0;
+    let (mut width, shown) = (0, std::io::stderr().is_terminal());
     let engine = monopoly_families::load(Gguf::open(model)?, options, &mut |what, done, all| {
         let line = format!("loading: {what} {done} of {all}");
-        eprint!("\r{line:width$}");
-        width = line.len();
+        if shown {
+            eprint!("\r{line:width$}");
+            width = line.len();
+        }
     })?;
+    if shown {
+        eprint!("\r{:width$}\r", "");
+    }
     let drafts = match engine.drafts() {
         0 => String::new(),
         1 => ", 1 draft per pass".to_owned(),
         n => format!(", {n} drafts per pass"),
     };
     let (seconds, context) = (start.elapsed().as_secs_f64(), engine.context());
-    eprintln!("\rloaded in {seconds:.1} s, context of {context} tokens, {}{drafts}", engine.summary());
+    eprintln!("loaded in {seconds:.1} s, context of {context} tokens, {}{drafts}", engine.summary());
     Ok(engine)
 }
 
@@ -188,6 +195,79 @@ pub fn bench(engine: &mut dyn Engine, prompts: &[usize], n: usize, runs: usize) 
         reports.extend(engine.report().map(|r| format!("{length}, with drafts: {r}")));
     }
     for report in reports {
+        println!("{report}");
+    }
+    Ok(())
+}
+
+/// What an engine wrote after a prompt, and the best logits before some of the tokens.
+pub struct Recording {
+    prompt: Vec<u32>,
+    output: Vec<u32>,
+    /// By the index of the token that was chosen from them.
+    logits: BTreeMap<usize, Vec<(u32, f32)>>,
+}
+
+impl Recording {
+    /// Read JSON with `prompt_tokens`, `output_tokens` and `logits`, a list of `{"position", "logits": [[id, logit]]}`.
+    pub fn open(path: &Path) -> Result<Self> {
+        let json: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+        let list = |v: &Value| v.as_array().cloned().unwrap_or_default();
+        let id = |v: &Value| v.as_u64().and_then(|id| u32::try_from(id).ok()).context("a token that is no number");
+        let tokens = |key: &str| list(&json[key]).iter().map(id).collect::<Result<Vec<_>>>();
+        let mut logits = BTreeMap::new();
+        for best in list(&json["logits"]) {
+            let position = best["position"].as_u64().context("logits without a position")? as usize;
+            let pair = |v: &Value| Ok((id(&v[0])?, v[1].as_f64().context("a logit that is no number")? as f32));
+            logits.insert(position, list(&best["logits"]).iter().map(pair).collect::<Result<_>>()?);
+        }
+        let (prompt, output) = (tokens("prompt_tokens")?, tokens("output_tokens")?);
+        ensure!(!prompt.is_empty() && !output.is_empty(), "{} has no prompt or no output", path.display());
+        Ok(Self { prompt, output, logits })
+    }
+}
+
+/// Follow a recording and tell where this engine would have gone on with another token.
+pub fn replay(engine: &mut dyn Engine, recording: &Recording) -> Result<()> {
+    let Recording { prompt, output, logits } = recording;
+    let mut tokens = prompt.clone();
+    let start = Instant::now();
+    let mut next = engine.begin(ONE, &tokens.clone().into(), false, &mut |_| true)?.context("not read")?.token;
+    println!("prompt: {:.1} tok/s", prompt.len() as f64 / start.elapsed().as_secs_f64());
+    let start = Instant::now();
+    let (mut same, mut checking) = (0, 0.0);
+    for (i, &wanted) in output.iter().enumerate() {
+        let check = Instant::now();
+        let known = logits.get(&i);
+        if next != wanted || known.is_some() {
+            let now = engine.last_logits()?;
+            if let Some(best) = known {
+                let list = best.iter().map(|&(id, old)| format!("{old:.3} {:+.3}", now[id as usize] - old));
+                println!("token {i}: logits {}", list.collect::<Vec<_>>().join(", "));
+            }
+            if next != wanted {
+                let behind = now[next as usize] - now[wanted as usize];
+                println!("token {i}: {next} instead of {wanted}, which is {behind:.3} behind");
+            }
+        }
+        checking += check.elapsed().as_secs_f64();
+        same += usize::from(next == wanted);
+        tokens.push(wanted);
+        if i + 1 == output.len() {
+            break;
+        }
+        if next == wanted {
+            engine.decode(&[ONE], &mut |_, token| {
+                next = token;
+                true
+            })?;
+        } else {
+            next = engine.begin(ONE, &tokens.clone().into(), false, &mut |_| true)?.context("not read")?.token;
+        }
+    }
+    let speed = (output.len() - 1) as f64 / (start.elapsed().as_secs_f64() - checking);
+    println!("{same} of {} tokens are the same, {speed:.2} tok/s", output.len());
+    if let Some(report) = engine.report() {
         println!("{report}");
     }
     Ok(())

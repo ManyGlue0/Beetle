@@ -131,6 +131,9 @@ pub trait Engine: Model {
 
     /// Read `tokens` as a new sequence of the first stream, one by one with `steps`, and return the logits after each.
     fn all_logits(&mut self, tokens: &[u32], steps: bool) -> Result<Vec<f32>>;
+
+    /// The logits after the last token that the first stream has read, if the choice after it was greedy.
+    fn last_logits(&self) -> Result<Vec<f32>>;
 }
 
 pub trait ImageEncoder {

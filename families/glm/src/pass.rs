@@ -458,9 +458,10 @@ impl<'a> Pass<'a> {
             store.done(gpu, l, [e])?;
         }
         if apart.is_some() {
-            for rank in 0..self.cfg.n_expert_used {
-                ops::axpy(gpu, b.output.ptr, Self::row(sum, rank * total, d), 1.0, total * d)?;
+            for rank in 1..self.cfg.n_expert_used {
+                ops::axpy(gpu, sum, Self::row(sum, rank * total, d), 1.0, total * d)?;
             }
+            ops::axpy(gpu, b.output.ptr, sum, 1.0, total * d)?;
         }
         Ok(())
     }

@@ -263,6 +263,13 @@ enum Dev {
         #[arg(long)]
         steps: bool,
     },
+    /// Follow what another engine or version wrote and tell where this one would have gone on with another token
+    Replay {
+        #[command(flatten)]
+        load: Load,
+        /// JSON with `prompt_tokens`, `output_tokens` and, if known, the best `logits` before some of them
+        recordings: Vec<PathBuf>,
+    },
     /// Show a model's metadata and tensor formats
     Inspect {
         model: PathBuf,
@@ -379,6 +386,14 @@ fn dev(command: Dev) -> Result<()> {
             std::fs::create_dir_all(&out)?;
             npy::write(&out.join("tokens.npy"), "<i4", &[tokens.len()], &tokens)?;
             npy::write(&out.join("logits.npy"), "<f4", &[tokens.len(), logits.len() / tokens.len()], &logits)?;
+        }
+        Dev::Replay { load, recordings } => {
+            let mut engine = generate::load(&load.model, &load.options()?)?;
+            for path in recordings {
+                println!("{}", path.display());
+                engine.reset(0)?;
+                generate::replay(engine.as_mut(), &generate::Recording::open(&path)?)?;
+            }
         }
         Dev::Inspect { model, key: Some(key), .. } => print!("{}", Header::read_part(model)?.str(&key)?),
         Dev::Inspect { model, tensors, key: None } => inspect(&Header::read(model)?, tensors),

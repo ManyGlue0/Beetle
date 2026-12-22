@@ -122,4 +122,8 @@ impl monopoly_runtime::Engine for Engine {
         self.reset(0)?;
         self.all_logits(tokens, steps)
     }
+
+    fn last_logits(&self) -> Result<Vec<f32>> {
+        self.logits(0)
+    }
 }
