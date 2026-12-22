@@ -110,6 +110,12 @@ With a drafter, 3 guesses in each pass:
 - **Tokens:** the same text as InklingEngine in each case. With a drafter it can leave the text without one where two
   tokens are as good as equal, and then both engines leave it at the same place for the same other text.
 - **Formats:** all 13 quantizations tried, from IQ1_S to Q5_K, write the same 128 tokens in both engines.
+- **KV cache:** f16, q8, q5, q4, q8 keys with q4 values and the reverse: the same 200 tokens in both engines.
+- **7 guesses in each pass,** 300 tokens: 141.3 tok/s with InklingEngine and 136 with Monopoly. Each repeats itself
+  exactly, but they leave the text without a drafter at different near-ties, so they don't write the same text.
+- **VRAM limits:** with `--vram 14` and `--vram 18` the peak stayed 0.9 to 1.3 GiB below the limit, with and without a
+  drafter. A drafter that moves layers to the CPU costs more than it gains (93 against 99 tok/s at 18 GiB), so it is
+  then only used if it is named or `--draft` is given.
 - **Images:** the encoder's output for a test image is the same to the last digit printed. A picture of 2560 x 2560
   pixels takes 655 ms, 729 ms in InklingEngine.
   Through the server, six requests with one or two pictures, a follow-up question and `reasoning_effort: none` get the

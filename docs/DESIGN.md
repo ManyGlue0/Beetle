@@ -3,7 +3,8 @@
 One inference engine for many model families. It replaces FlashQwen, InklingEngine, GLM-SSD and DeepSeek-SSD, and
 makes adding a family a matter of writing one crate instead of one engine.
 
-Status: milestones 1 to 3 are done, and Qwen4 runs as fast as in FlashQwen ([PORTS.md](PORTS.md)). Milestone 4 is next.
+Status: milestones 1 to 6 are done but for Qwen4 streamed from an SSD: Qwen4, GLM-5.3-Flash and Inkling 2 are as fast as in
+their engines ([PORTS.md](PORTS.md)). DeepSeek, milestone 7, is next.
 Sections marked **open** are not decided yet.
 
 ## Decisions

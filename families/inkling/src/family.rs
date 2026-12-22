@@ -11,6 +11,7 @@ use monopoly_runtime::{Adapter, ChatFormat, Family, Free, ImageEncoder, ImageRea
 use crate::chat::{Chat, image_token};
 use crate::config::ARCHITECTURES;
 use crate::draft::Size;
+use crate::drafting::DRAFTS;
 use crate::train::Trainer;
 use crate::vision::Vision;
 use crate::{Config, Engine, Options};
@@ -96,7 +97,8 @@ fn from(options: &monopoly_runtime::Options, model: &Header) -> Result<Options> 
         drafter,
         images: options.images.clone(),
         lora: options.lora.clone(),
-        draft: options.draft,
+        // one that is named is wanted, also where the experts of a layer make room for it
+        draft: options.draft.or(options.drafter.as_ref().map(|_| DRAFTS)),
         record: !options.no_record,
     })
 }
