@@ -355,7 +355,7 @@ fn rows_per_tile(width: usize) -> usize {
 
 fn has_matmul(w: &Weights) -> bool {
     // the tile kernels keep one offset per group, and Q2_K has two
-    w.k % 128 == 0 && !codecs::is_float(w.fmt) && w.fmt != 10
+    w.k % 64 == 0 && !codecs::is_float(w.fmt) && w.fmt != 10
 }
 
 /// From how many tokens on the kernel whose threads take several rows of a large matrix is the faster one (measured on

@@ -24,6 +24,7 @@ pub use dflash::DFlash;
 pub use draft::{Drafter, PassRows};
 pub use engine::{Engine, Short, Work, image_encoder};
 pub use experts::{Experts, Mixture, Score};
+pub use monopoly_cpu::Gating;
 pub use load::{Embed, FeedForward, Loader, Soften, Trunk, check, room};
 pub use network::{Config, DrafterShape, Memory, Network, Rope, Shape};
 pub use offload::Offload;

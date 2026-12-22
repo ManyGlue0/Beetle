@@ -88,7 +88,7 @@ impl ChatFormat for Chat {
         next_turn(messages, open)
     }
 
-    fn parser(&self, _: &[Value], _: Effort) -> Box<dyn AnswerParser> {
+    fn parser(&self, _: &[Value], _: Effort, _: bool) -> Box<dyn AnswerParser> {
         let (tokenizer, ids) = (self.tokenizer.clone(), self.ids);
         let (part, name, body, text) = (Part::Between, Vec::new(), Vec::new(), Utf8Stream::default());
         Box::new(Parser { tokenizer, ids, part, name, body, text })

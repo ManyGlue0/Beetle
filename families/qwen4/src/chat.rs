@@ -89,7 +89,7 @@ impl ChatFormat for Chat {
         next_turn(messages, effort, open)
     }
 
-    fn parser(&self, tools: &[Value], effort: Effort) -> Box<dyn AnswerParser> {
+    fn parser(&self, tools: &[Value], effort: Effort, _: bool) -> Box<dyn AnswerParser> {
         let form = CallForm { end: self.call_end, parse: function_tags::parse };
         Box::new(TagParser::new(self.tokenizer.clone(), &self.markers, form, tools, effort != Effort::Off))
     }

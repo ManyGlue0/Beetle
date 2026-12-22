@@ -6,11 +6,12 @@
 // Grid (n_head + n_kv, T), hd threads: the queries of token y, [T][n_head][hd], and its keys and values in the cache,
 // normed and rotated. Token y is the one at position *posp + y, or with a table rt, [T][2], of stream rt[2 y] at
 // position rt[2 y + 1]; each stream has ctx cells of the cache and fstride floats of the rope tables. Query head h of
-// token y is at q + y q_row + h q_head; kin / vin [T][n_kv hd]. Without qn and kn there is no norm.
+// token y is at q + y q_row + h q_head; kin / vin [T][n_kv hd]. Without qn and kn there is no norm; unit_v: a head's
+// values are divided by their root mean square.
 MP_KERNEL void mp_attn_prep(const float* __restrict__ q, int q_row, int q_head, const float* __restrict__ kin, const float* __restrict__ vin,
                             const float* __restrict__ qn, const float* __restrict__ kn, float* __restrict__ qo, void* __restrict__ kc,
                             void* __restrict__ vc, int kf, int vf, const int* __restrict__ posp, const int* __restrict__ rt, int ctx, int wrap,
-                            int n_head, int n_kv, int hd, int n_rot, const float* __restrict__ freq, int fstride, float eps) {
+                            int n_head, int n_kv, int hd, int n_rot, const float* __restrict__ freq, int fstride, float eps, int unit_v) {
     extern __shared__ float tb[];
     const int b = blockIdx.x, y = blockIdx.y, i = threadIdx.x;
     const int s = rt ? rt[2 * y] : 0, pos = rt ? rt[2 * y + 1] : *posp + y;
@@ -27,7 +28,9 @@ MP_KERNEL void mp_attn_prep(const float* __restrict__ q, int q_row, int q_head, 
     } else {
         const size_t row = ((size_t)s * ctx + ring_cell(pos, wrap)) * n_kv + kvh;
         kv_store(kc, kf, hd, row, i, r);
-        kv_store(vc, vf, hd, row, i, vin[((size_t)y * n_kv + kvh) * hd + i]);
+        float v = vin[((size_t)y * n_kv + kvh) * hd + i];
+        if (unit_v) v /= sqrtf(block_sum(v * v) / hd + eps);
+        kv_store(vc, vf, hd, row, i, v);
     }
 }
 
@@ -36,32 +39,34 @@ __device__ __forceinline__ int attn_chunks(int T, int NS) { return max(1, min(NS
 
 // The cells of tokens that attend to everything up to themselves, or to the last `window` tokens, for
 // mp_attn_split_HD_G without a list: spans [T][4] = how many, the first one, and the stream's first cell. The tokens are
-// at *posp and on, or those of rt. wrap: the cells are a ring of so many. block: they see those after them too.
+// at *posp and on, or those of rt. wrap: the cells are a ring of so many. block: they see those after them too. With
+// ends, [T], token t sees those after it up to position ends[t].
 MP_KERNEL void mp_attn_spans(const int* __restrict__ posp, const int* __restrict__ rt, int ctx, int window, int wrap, int T,
-                             int block, int* __restrict__ spans) {
+                             int block, const int* __restrict__ ends, int* __restrict__ spans) {
     const int t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= T) return;
     const int n = (rt ? rt[2 * t + 1] : *posp + t) + 1, count = window ? min(n, window) : n;
-    spans[4 * t] = count + (block ? T - 1 - t : 0);
+    spans[4 * t] = count + (ends ? ends[t] + 1 - n : block ? T - 1 - t : 0);
     spans[4 * t + 1] = ring_cell(n - count, wrap);
     spans[4 * t + 2] = rt ? rt[2 * t] * ctx : 0;
 }
 
-// Grid (n_kv, NS, tokens), 256 threads. Token z attends to the n_cells[z] cells listed at cells + z cstride, or
+// Grid (n_kv S, NS, tokens), 256 threads. Token z attends to the n_cells[z] cells listed at cells + z cstride, or
 // without a list to those of row z of spans, which is n_cells then. Block (kvh, sp) takes the sp-th of attn_chunks equal
 // chunks of them (blocks past the chunks in use exit); warp w every 8th cell of it, lane J = HD / 32 dims. Online
 // softmax per warp, merged over the warps: per query head g, part[(kvh NS + sp) G + g][HD] = sum p v and
-// ml[..] = (max score, sum p) relative to that max (-inf, 0 for an empty chunk).
-template <int HD, int G>
+// ml[..] = (max score, sum p) relative to that max (-inf, 0 for an empty chunk). For wide heads there are not enough
+// registers for all of a KV head's query heads: S blocks take G / S of them each.
+template <int HD, int ALL, int S = 1>
 __device__ __forceinline__ void attn_split(const float* __restrict__ q, const void* __restrict__ kc, const void* __restrict__ vc, int kf, int vf,
                                            const int* __restrict__ cells, const int* __restrict__ n_cells, float* __restrict__ part,
                                            float* __restrict__ ml, int n_kv, float scale, int cstride, int wrap) {
-    constexpr int J = HD / 32;
-    const int kvh = blockIdx.x, sp = blockIdx.y, NS = gridDim.y, w = threadIdx.x >> 5, lane = threadIdx.x & 31, z = blockIdx.z;
+    constexpr int J = HD / 32, G = ALL / S;
+    const int kvh = blockIdx.x / S, some = blockIdx.x % S * G, sp = blockIdx.y, NS = gridDim.y, w = threadIdx.x >> 5, lane = threadIdx.x & 31, z = blockIdx.z;
     // batched (grid z = tokens): token z's query, cell list and partials
-    q += (size_t)z * n_kv * G * HD;
-    part += (size_t)z * n_kv * NS * G * HD;
-    ml += (size_t)z * n_kv * NS * G * 2;
+    q += (size_t)z * n_kv * ALL * HD;
+    part += (size_t)z * n_kv * NS * ALL * HD;
+    ml += (size_t)z * n_kv * NS * ALL * 2;
     if (cells) cells += (size_t)z * cstride;
     const int T = n_cells[cells ? z : 4 * z], first = cells ? 0 : n_cells[4 * z + 1], base = cells ? 0 : n_cells[4 * z + 2];
     const auto cell = [&](int t) -> size_t {
@@ -76,7 +81,7 @@ __device__ __forceinline__ void attn_split(const float* __restrict__ q, const vo
 #pragma unroll
     for (int g = 0; g < G; ++g) {
 #pragma unroll
-        for (int j = 0; j < J; ++j) qr[g][j] = q[(size_t)(kvh * G + g) * HD + lane * J + j], acc[g][j] = 0.0f;
+        for (int j = 0; j < J; ++j) qr[g][j] = q[(size_t)(kvh * ALL + some + g) * HD + lane * J + j], acc[g][j] = 0.0f;
         m[g] = -INFINITY;
         l[g] = 0.0f;
     }
@@ -126,26 +131,35 @@ __device__ __forceinline__ void attn_split(const float* __restrict__ q, const vo
 #pragma unroll
         for (int j = 0; j < J; ++j) buf[w][lane * J + j] = acc[g][j] * f;
         __syncthreads();
-        float s = 0.0f, L = 0.0f;
-        for (int u = 0; u < 8; ++u) {
-            if (i < HD) s += buf[u][i];
-            if (sm[u][g] != -INFINITY) L += sl[u][g] * expf(sm[u][g] - M);
+        const size_t o = (size_t)(kvh * NS + sp) * ALL + some + g;
+#pragma unroll
+        for (int d = i; d < HD; d += 256) {
+            float s = 0.0f;
+            for (int u = 0; u < 8; ++u) s += buf[u][d];
+            part[o * HD + d] = s;
         }
-        const size_t o = (size_t)(kvh * NS + sp) * G + g;
-        if (i < HD) part[o * HD + i] = s;
+        float L = 0.0f;
+        for (int u = 0; u < 8; ++u)
+            if (sm[u][g] != -INFINITY) L += sl[u][g] * expf(sm[u][g] - M);
         if (i == 0) ml[2 * o] = M, ml[2 * o + 1] = L;
         __syncthreads();
     }
 }
 
-#define MP_ATTN_SPLIT(HD, G)                                                                                           \
+#define MP_ATTN_SPLIT(HD, G) MP_ATTN_SPLIT_BY(HD, G, 1)
+#define MP_ATTN_SPLIT_BY(HD, G, S)                                                                                     \
     MP_KERNEL void __launch_bounds__(256)                                                                              \
         mp_attn_split_##HD##_##G(const float* __restrict__ q, const void* __restrict__ kc, const void* __restrict__ vc, int kf, int vf, \
                                  const int* __restrict__ cells, const int* __restrict__ n_cells, float* __restrict__ part, \
                                  float* __restrict__ ml, int n_kv, float scale, int cstride, int wrap) {                \
-        attn_split<HD, G>(q, kc, vc, kf, vf, cells, n_cells, part, ml, n_kv, scale, cstride, wrap);                     \
+        attn_split<HD, G, S>(q, kc, vc, kf, vf, cells, n_cells, part, ml, n_kv, scale, cstride, wrap);                     \
     }
-// as in `Heads::check`
+// as in `Heads::check`, and S as in `Heads::split`
+MP_ATTN_SPLIT(512, 1)
+MP_ATTN_SPLIT(512, 2)
+MP_ATTN_SPLIT(512, 4)
+MP_ATTN_SPLIT_BY(512, 8, 2)
+MP_ATTN_SPLIT_BY(512, 16, 4)
 MP_ATTN_SPLIT(256, 1)
 MP_ATTN_SPLIT(256, 2)
 MP_ATTN_SPLIT(256, 4)

@@ -63,8 +63,8 @@ MP_KERNEL void mp_norm_scale(const float* __restrict__ h, const float* __restric
     if ((threadIdx.x & 31) == 0) xd[at >> 5] = d;
 }
 
-// The same as mp_norm after an output with a norm of its own: first h += y / rms(y) * wy.
-MP_KERNEL void mp_norm_both(float* __restrict__ h, const float* __restrict__ y, const float* __restrict__ wy, float eps_y,
+// The same as mp_norm after an output with a norm of its own: first h = (h + y / rms(y) * wy) * scale.
+MP_KERNEL void mp_norm_both(float* __restrict__ h, const float* __restrict__ y, const float* __restrict__ wy, float eps_y, float scale,
                             const float* __restrict__ w, float* __restrict__ x, int8_t* __restrict__ xq, float* __restrict__ xd,
                             int D, float eps) {
     const size_t row = (size_t)blockIdx.x * D;
@@ -78,7 +78,7 @@ MP_KERNEL void mp_norm_both(float* __restrict__ h, const float* __restrict__ y, 
     const float inv_y = 1.0f / sqrtf(block_sum(ss) / D + eps_y);
     ss = 0.0f;
     for (int i = threadIdx.x; i < D; i += blockDim.x) {
-        const float v = h[i] + y[i] * inv_y * wy[i];
+        const float v = (h[i] + y[i] * inv_y * wy[i]) * scale;
         h[i] = v;
         ss += v * v;
     }
@@ -93,21 +93,38 @@ MP_KERNEL void mp_norm_both(float* __restrict__ h, const float* __restrict__ y, 
     }
 }
 
-// In place of the second of two mp_norm_sum: with the sums of squares of y in `parts`, h += y / rms(y) * w. The sums of
+// In place of the second of two mp_norm_sum: with the sums of squares of y in `parts`, h = (h + y / rms(y) * w) * scale. The sums of
 // squares of h go behind those of y.
 MP_KERNEL void mp_norm_add(float* __restrict__ h, const float* __restrict__ y, const float* __restrict__ w, float* __restrict__ parts,
-                           int D, float eps) {
+                           int D, float eps, float scale) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const size_t at = (size_t)blockIdx.y * D + i;
     const size_t row = (size_t)blockIdx.y * gridDim.x;
     const float ss = block_sum(threadIdx.x < gridDim.x ? parts[row + threadIdx.x] : 0.0f);
     float v = 0.0f;
     if (i < D) {
-        v = h[at] + y[at] * (1.0f / sqrtf(ss / D + eps)) * w[i];
+        v = (h[at] + y[at] * (1.0f / sqrtf(ss / D + eps)) * w[i]) * scale;
         h[at] = v;
     }
     const float sum = block_sum(v * v);
     if (threadIdx.x == 0) parts[row + (size_t)gridDim.y * gridDim.x + blockIdx.x] = sum;
+}
+
+// h = (h + y / rms(y) * w) * scale, a row per block of threads.
+MP_KERNEL void mp_add_normed(float* __restrict__ h, const float* __restrict__ y, const float* __restrict__ w, int D, float eps, float scale) {
+    const size_t row = (size_t)blockIdx.x * D;
+    h += row;
+    y += row;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) ss += y[i] * y[i];
+    const float inv = 1.0f / sqrtf(block_sum(ss) / D + eps);
+    for (int i = threadIdx.x; i < D; i += blockDim.x) h[i] = (h[i] + y[i] * inv * w[i]) * scale;
+}
+
+// n values times s.
+MP_KERNEL void mp_scale(float* __restrict__ x, int64_t n, float s) {
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] *= s;
 }
 
 // Rows of h, one per block of threads, divided by their root mean square.
@@ -147,14 +164,14 @@ MP_KERNEL void mp_head_input(const float* __restrict__ e, const float* __restric
     }
 }
 
-// Between the products of a feed-forward block, grid (N / 256, T): z = silu(gate) * up, [T][N], also quantized. The rows
-// of gate and up are `stride` values apart. N: a multiple of 32.
-MP_KERNEL void mp_swiglu(const float* __restrict__ gate, const float* __restrict__ up, int stride, float* __restrict__ z,
-                          int8_t* __restrict__ zq, float* __restrict__ zd, int N) {
+// Between the products of a feed-forward block, grid (N / 256, T): z = act(gate) * up, [T][N], also quantized; act 0: silu,
+// 1: gelu. The rows of gate are `gate_row` values apart, and those of up `up_row`. N: a multiple of 32.
+MP_KERNEL void mp_gated(const float* __restrict__ gate, int gate_row, const float* __restrict__ up, int up_row, int act,
+                         float* __restrict__ z, int8_t* __restrict__ zq, float* __restrict__ zd, int N) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= N) return;
-    const size_t in = (size_t)blockIdx.y * stride + i, out = (size_t)blockIdx.y * N + i;
-    const float v = siluf(gate[in]) * up[in];
+    const size_t t = blockIdx.y, out = t * N + i;
+    const float g = gate[t * gate_row + i], v = (act == 0 ? siluf(g) : geluf(g)) * up[t * up_row + i];
     const float amax = warp_max(fabsf(v));
     const float d = amax / 127.0f;
     z[out] = v;

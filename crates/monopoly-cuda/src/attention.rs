@@ -13,8 +13,12 @@ use crate::{DevBuf, Gpu, PerStream, args};
 pub struct Attention {
     pub q: Matrix,
     pub gate: Gate,
-    pub k: Matrix,
-    pub v: Matrix,
+    /// Without it the layer reads what another one remembers.
+    pub k: Option<Matrix>,
+    /// Without it the values are the keys, before their norm.
+    pub v: Option<Matrix>,
+    /// Whether a head's values are divided by their root mean square.
+    pub unit_values: bool,
     /// Weights of the norms of a head's queries and keys, if it has them.
     pub q_norm: Option<DevBuf>,
     pub k_norm: Option<DevBuf>,
@@ -46,6 +50,9 @@ pub struct Heads {
     pub scale: f32,
 }
 
+/// Values of the largest heads.
+const WIDEST: usize = 512;
+
 impl Heads {
     /// With the usual scale.
     pub fn new(queries: usize, kv: usize, size: usize, n_rot: usize, eps: f32) -> Self {
@@ -61,6 +68,7 @@ impl Heads {
     pub fn check(&self) -> Result<()> {
         ensure!((1..=256).contains(&self.queries) && (1..=self.queries).contains(&self.kv), "{self:?}");
         let groups: &[usize] = match self.size {
+            WIDEST => &[1, 2, 4, 8, 16],
             256 => &[1, 2, 4, 6, 8],
             128 => &[1, 2, 4, 8, 16],
             64 => &[1, 2, 4, 8],
@@ -70,6 +78,17 @@ impl Heads {
         ensure!(supported, "{} query heads over {} KV heads are not supported", self.queries, self.kv);
         ensure!(self.n_rot <= self.size && self.n_rot % 2 == 0, "{} of {} values rotated", self.n_rot, self.size);
         Ok(())
+    }
+
+    /// Blocks of threads that share the query heads of a KV head, as in `mp_attn_split_HD_G`.
+    fn split(&self) -> usize {
+        if self.size > 256 { self.group().div_ceil(4) } else { 1 }
+    }
+
+    /// Bytes of shared memory that `mp_attn_prefix_HD_G` has to ask for: room for 64 rows of queries, 16 of keys and 16
+    /// of values.
+    fn shared(size: usize) -> usize {
+        if size > 256 { 96 * size * 2 } else { 0 }
     }
 
     /// Values of all query heads.
@@ -151,6 +170,8 @@ pub struct Prefix {
     pub position: u64,
     pub end: Option<usize>,
     pub window: usize,
+    /// For tokens that attend to some after them too, up to a position (i32) for each, which never decreases; or 0.
+    pub ends: u64,
 }
 
 /// Which cells the tokens of a prompt that is read whole attend to, also those after them: the first `shared`, and for
@@ -225,14 +246,16 @@ fn layout(w: &Attention, h: Heads, m: &Scratch, t: usize) -> (HeadRows, HeadRows
 impl Step<'_> {
     /// The products that attention over `x` starts with.
     pub fn attention_in<'a>(&self, w: &'a Attention, h: Heads, m: &Scratch) -> Vec<(&'a Matrix, u64)> {
-        let mut products = vec![(&w.q, m.q_gate), (&w.k, m.k), (&w.v, m.v)];
+        let mut products = vec![(&w.q, m.q_gate)];
+        products.extend(w.k.iter().map(|k| (k, m.k)).chain(w.v.iter().map(|v| (v, m.v))));
         if let Gate::Own(gate) | Gate::Heads(gate) = &w.gate {
             products.push((gate, layout(w, h, m, self.t).1.ptr));
         }
         products
     }
 
-    /// Norm and rotate the queries, and add the keys and values to the cache. The products are in `m` already.
+    /// Norm and rotate the queries, and add the keys and values, if the layer has some, to the cache. The products are
+    /// in `m` already.
     pub fn remember(&self, w: &Attention, h: Heads, cache: Cache, at: Places, m: &Scratch) -> Result<()> {
         self.prepare(w, h, h.queries, cache, at, m)
     }
@@ -243,7 +266,8 @@ impl Step<'_> {
     }
 
     fn prepare(&self, w: &Attention, h: Heads, queries: usize, cache: Cache, at: Places, m: &Scratch) -> Result<()> {
-        let (hd, grid) = (h.size, (queries + h.kv, self.t));
+        let (hd, kv) = (h.size, if w.k.is_some() { h.kv } else { 0 });
+        let values = if w.v.is_some() { m.v } else { m.k };
         let (kf, vf) = (cache.formats.keys as i32, cache.formats.values as i32);
         let (q, _) = layout(w, h, m, self.t);
         let norm = |w: &Option<DevBuf>| w.as_ref().map_or(0, |w| w.ptr);
@@ -251,16 +275,18 @@ impl Step<'_> {
             Tokens::Next { stream } => (stream, 0),
             Tokens::OfStreams(rows) => (0, rows),
         };
-        self.gpu.launch_shared("mp_attn_prep", grid, hd, hd * 4, args![
-            q.ptr, q.row, q.head, m.k, m.v, norm(&w.q_norm), norm(&w.k_norm), m.q, cache.k.of(s), cache.v.of(s), kf,
+        self.gpu.launch_shared("mp_attn_prep", (queries + kv, self.t), hd, hd * 4, args![
+            q.ptr, q.row, q.head, m.k, values, norm(&w.q_norm), norm(&w.k_norm), m.q, cache.k.of(s), cache.v.of(s), kf,
             vf, at.position, rows, cache.cells as i32, cache.wrap(), queries as i32, h.kv as i32, hd as i32,
-            h.n_rot as i32, at.rope.of(s), at.rope.stride() as i32, h.eps,
+            h.n_rot as i32, at.rope.of(s), at.rope.stride() as i32, h.eps, w.unit_values as i32,
         ])
     }
 
     /// Whether the tensor cores can do a chunk whose tokens all attend to what is before them (`attend_prefix`).
     pub fn has_prefix(&self) -> bool {
-        !self.single && matches!(self.tokens, Tokens::Next { .. }) && self.gpu.info.compute_capability.0 >= 8
+        let info = &self.gpu.info;
+        let can = info.compute_capability.0 >= 8 && Heads::shared(WIDEST) <= info.shared;
+        can && !self.single && matches!(self.tokens, Tokens::Next { .. })
     }
 
     /// Attention of the next tokens of a stream over what is before each; the output at `y`.
@@ -277,15 +303,17 @@ impl Step<'_> {
             None => (0, m.chunks),
         };
         let grid = (t.div_ceil(64 / group), h.kv, chunks);
-        let window = p.window as i32;
-        gpu.launch(&format!("mp_attn_prefix_{hd}_{group}"), grid, 128, args![
+        let (window, threads) = (p.window as i32, if hd > 256 { 256 } else { 128 });
+        gpu.launch_shared(&format!("mp_attn_prefix_{hd}_{group}"), grid, threads, Heads::shared(hd), args![
             m.q, cache.k.of(self.stream()), cache.v.of(self.stream()), kf, vf, p.position, m.partial, m.partial_sums,
             t as i32, h.kv as i32, m.chunks as i32, width as i32, h.scale, window, cache.wrap(),
+            p.ends,
         ])?;
         let (_, gate) = layout(w, h, m, t);
         gpu.launch("mp_attn_prefix_combine", (h.queries, t), hd, args![
             m.partial, m.partial_sums, gate.ptr, gate.row, gate.head, gate.value, m.out, p.position,
             h.queries as i32, m.chunks as i32, width as i32, hd as i32, window, 0i32,
+            p.ends,
         ])?;
         self.attention_out(w, h, m, y)
     }
@@ -304,6 +332,7 @@ impl Step<'_> {
         gpu.launch("mp_attn_prefix_combine", (h.queries, t), hd, args![
             m.partial, m.partial_sums, gate.ptr, gate.row, gate.head, gate.value, m.out, s.position,
             h.queries as i32, m.chunks as i32, width as i32, hd as i32, 0i32, 1i32,
+            0u64,
         ])?;
         self.attention_out(w, h, m, y)
     }
@@ -311,21 +340,41 @@ impl Step<'_> {
     /// Write which cells of a cache the tokens of a pass attend to, if that is everything before them or the last
     /// `window` positions: once, whatever the number of layers. Streams have `cells` cells each.
     pub fn spans(&self, position: u64, window: usize, cells: usize, ring: bool, spans: u64) -> Result<()> {
-        self.write_spans(position, window, (cells, ring), false, spans)
+        self.write_spans(position, window, (cells, ring), (false, 0), spans)
+    }
+
+    /// The same for tokens that also attend to some after them: up to the position `ends` (i32) has for each.
+    pub fn spans_until(
+        &self,
+        position: u64,
+        window: usize,
+        (cells, ring): (usize, bool),
+        ends: u64,
+        spans: u64,
+    ) -> Result<()> {
+        self.write_spans(position, window, (cells, ring), (false, ends), spans)
     }
 
     /// The same for tokens that attend to all of the pass, also to those after them.
     pub fn block_spans(&self, position: u64, window: usize, cells: usize, ring: bool, spans: u64) -> Result<()> {
-        self.write_spans(position, window, (cells, ring), true, spans)
+        self.write_spans(position, window, (cells, ring), (true, 0), spans)
     }
 
-    fn write_spans(&self, at: u64, window: usize, (cells, ring): (usize, bool), block: bool, y: u64) -> Result<()> {
+    fn write_spans(
+        &self,
+        at: u64,
+        window: usize,
+        (cells, ring): (usize, bool),
+        (block, ends): (bool, u64),
+        y: u64,
+    ) -> Result<()> {
         let rows = match self.tokens {
             Tokens::Next { .. } => 0u64,
             Tokens::OfStreams(rows) => rows,
         };
         self.gpu.launch("mp_attn_spans", self.t.div_ceil(256), 256, args![
-            at, rows, cells as i32, window as i32, if ring { cells as i32 } else { 0 }, self.t as i32, block as i32, y,
+            at, rows, cells as i32, window as i32, if ring { cells as i32 } else { 0 }, self.t as i32, block as i32,
+            ends, y,
         ])
     }
 
@@ -339,7 +388,7 @@ impl Step<'_> {
             Cells::Listed { list, count, stride } => (list, count, stride as i32),
             Cells::Spans(spans) => (0, spans, 0),
         };
-        self.gpu.launch(&format!("mp_attn_split_{hd}_{}", h.group()), (h.kv, chunks, self.t), 256, args![
+        self.gpu.launch(&format!("mp_attn_split_{hd}_{}", h.group()), (h.kv * h.split(), chunks, self.t), 256, args![
             m.q, k, v, kf, vf, list, count, m.partial, m.partial_sums, kv, h.scale, stride, cache.wrap(),
         ])?;
         let (_, gate) = layout(w, h, m, self.t);

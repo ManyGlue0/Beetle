@@ -97,7 +97,7 @@ impl ChatFormat for Chat {
         next_turn(messages, effort != Effort::Off, open)
     }
 
-    fn parser(&self, tools: &[Value], effort: Effort) -> Box<dyn AnswerParser> {
+    fn parser(&self, tools: &[Value], effort: Effort, _: bool) -> Box<dyn AnswerParser> {
         Box::new(Parser {
             tokenizer: self.tokenizer.clone(),
             markers: self.markers.clone(),

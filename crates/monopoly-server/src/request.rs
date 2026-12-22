@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use monopoly_core::Sampling;
 use monopoly_core::chat::{Effort, Message, Role, Utf8Stream, python_json};
 use monopoly_core::sampling::MAX_WINDOW;
-use monopoly_runtime::Input;
+use monopoly_runtime::{Input, Markers};
 use serde_json::{Value, json};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::mpsc::UnboundedSender;
@@ -186,6 +186,9 @@ pub fn read(
         let effort = effort(body)?.map_or(format.default_effort(), |e| format.closest_effort(e));
         let thinking = effort != Effort::Off;
         let schema = schema(body)?;
+        let text = format.prompt(&messages, &tools, effort)?;
+        let opened = format.opened(&text);
+        let markers = &Markers { may_think: markers.may_think && !opened, ..markers.clone() };
         free = schema.is_some() || !tools.is_empty();
         ensure!(schema.is_none() || !must_call, "response_format and tool_choice exclude each other here");
         if let Some(schema) = schema {
@@ -202,8 +205,8 @@ pub fn read(
             let given = messages.iter().filter(|m| m.role != Role::Assistant).map(|m| m.text.clone());
             guard = Some(LoopGuard::new(given.chain(tools.iter().map(python_json)).collect::<Vec<_>>().join("\n")));
         }
-        let prompt = Input::read(&format.prompt(&messages, &tools, effort)?, &service.tokenizer, format.images())?;
-        (prompt, Reader::Chat(format.parser(&tools, effort)))
+        let prompt = Input::read(&text, &service.tokenizer, format.images())?;
+        (prompt, Reader::Chat(format.parser(&tools, effort, opened)))
     } else {
         let text = Utf8Stream::default();
         (completion_prompt(service, body)?, Reader::Text { ends: markers.ends.clone(), text })

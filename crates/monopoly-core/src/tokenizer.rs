@@ -1,7 +1,9 @@
-//! Byte-level BPE tokenizer (GPT-2 byte mapping), loaded from GGUF metadata.
+//! BPE tokenizer, loaded from GGUF metadata.
 //!
-//! The families differ in two things, both chosen by `tokenizer.ggml.pre`: how text is split before merging, and
-//! whether a piece that is itself a token is taken whole (llama.cpp's `ignore_merges`).
+//! Most families merge bytes, each written as a character (GPT-2's mapping). They differ in two things, both chosen by
+//! `tokenizer.ggml.pre`: how text is split before merging, and whether a piece that is itself a token is taken whole
+//! (llama.cpp's `ignore_merges`). Gemma 4 merges the characters of whole lines, with `▁` for a space, and has tokens
+//! like `<0xE2>` for the bytes of characters it does not know.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -62,10 +64,16 @@ const PRE_TOKENIZERS: &[PreTokenizer] = &[
         ],
         whole_tokens: false,
     },
+    PreTokenizer { names: &[GEMMA], splits: &[r"\n+"], whole_tokens: false },
 ];
 
+/// The value of `tokenizer.ggml.model` for a vocabulary of characters, which has no `tokenizer.ggml.pre`.
+const GEMMA: &str = "gemma4";
+/// What such a vocabulary has for a space.
+const SPACE: &str = "\u{2581}";
+
 /// Pre-tokenizers of models that expect every text to start with their first token.
-const STARTED: [&str; 1] = ["lfm2"];
+const STARTED: [&str; 2] = ["lfm2", GEMMA];
 
 const TYPE_CONTROL: u64 = 3;
 const TYPE_USER_DEFINED: u64 = 4;
@@ -81,6 +89,8 @@ pub struct Tokenizer {
     merges: HashMap<(u32, u32), (u32, u32)>,
     /// The byte tokens each intermediate symbol falls back to when it is left unmerged.
     fallback: Vec<Vec<u32>>,
+    /// Whether characters are merged, and not bytes. Then the symbols that single characters start as.
+    characters: Option<HashMap<char, u32>>,
     byte_token: [u32; 256],
     byte_char: [char; 256],
     char_byte: HashMap<char, u8>,
@@ -111,8 +121,8 @@ fn byte_chars() -> [char; 256] {
 impl Tokenizer {
     pub fn from_gguf(g: &Header) -> Result<Self> {
         let model = g.str("tokenizer.ggml.model")?;
-        ensure!(model == "gpt2", "unsupported tokenizer model `{model}`");
-        let name = g.str("tokenizer.ggml.pre")?;
+        ensure!(["gpt2", GEMMA].contains(&model), "unsupported tokenizer model `{model}`");
+        let name = if model == GEMMA { GEMMA } else { g.str("tokenizer.ggml.pre")? };
         let Some(pre) = PRE_TOKENIZERS.iter().find(|p| p.names.contains(&name)) else {
             bail!("unsupported pre-tokenizer `{name}`");
         };
@@ -136,9 +146,8 @@ impl Tokenizer {
         let char_byte: HashMap<char, u8> = byte_char.iter().enumerate().map(|(b, &c)| (c, b as u8)).collect();
         let mut byte_token = [0u32; 256];
         for (b, id) in byte_token.iter_mut().enumerate() {
-            *id = *ids
-                .get(byte_char[b].encode_utf8(&mut [0; 4]) as &str)
-                .with_context(|| format!("the vocabulary has no token for byte {b:#04x}"))?;
+            let token = if model == GEMMA { format!("<0x{b:02X}>") } else { byte_char[b].to_string() };
+            *id = *ids.get(&token).with_context(|| format!("the vocabulary has no token for byte {b:#04x}"))?;
         }
 
         let mut fallback = Vec::new();
@@ -148,7 +157,10 @@ impl Tokenizer {
                 return id;
             }
             let id = (tokens.len() + fallback.len()) as u32;
-            fallback.push(s.chars().filter_map(|c| char_byte.get(&c)).map(|&b| byte_token[b as usize]).collect());
+            fallback.push(match model {
+                GEMMA => s.bytes().map(|b| byte_token[b as usize]).collect(),
+                _ => s.chars().filter_map(|c| char_byte.get(&c)).map(|&b| byte_token[b as usize]).collect(),
+            });
             intermediates.insert(s.to_owned(), id);
             id
         };
@@ -162,6 +174,12 @@ impl Tokenizer {
                 merges.entry(pair).or_insert((rank as u32, merged));
             }
         }
+
+        let single = |(s, &id): (&String, &u32)| {
+            let mut chars = s.chars();
+            chars.next().filter(|_| chars.next().is_none()).map(|c| (c, id))
+        };
+        let characters = (model == GEMMA).then(|| ids.iter().chain(&intermediates).filter_map(single).collect());
 
         let mut specials: HashMap<char, Vec<(String, u32)>> = HashMap::new();
         for (i, t) in tokens.iter().enumerate().filter(|&(i, _)| special[i]) {
@@ -186,6 +204,7 @@ impl Tokenizer {
             ids,
             merges,
             fallback,
+            characters,
             byte_token,
             byte_char,
             char_byte,
@@ -266,6 +285,22 @@ impl Tokenizer {
 
     fn split_and_merge(&self, text: &str, out: &mut Vec<u32>) -> Result<()> {
         for piece in self.pieces(text)? {
+            if let Some(characters) = &self.characters {
+                // a run of newlines that is a token
+                if let Some(&id) = self.ids.get(piece).filter(|_| piece.starts_with('\n')) {
+                    out.push(id);
+                    continue;
+                }
+                let mut symbols = Vec::with_capacity(piece.len());
+                for c in piece.replace(' ', SPACE).chars() {
+                    match characters.get(&c) {
+                        Some(&symbol) => symbols.push(symbol),
+                        None => symbols.extend(c.encode_utf8(&mut [0; 4]).bytes().map(|b| self.byte_token[b as usize])),
+                    }
+                }
+                self.merge(symbols, out);
+                continue;
+            }
             if self.whole_tokens {
                 let mapped: String = piece.bytes().map(|b| self.byte_char[b as usize]).collect();
                 if let Some(&id) = self.ids.get(&mapped) {
@@ -273,7 +308,7 @@ impl Tokenizer {
                     continue;
                 }
             }
-            self.merge(piece.as_bytes(), out);
+            self.merge(piece.bytes().map(|b| self.byte_token[b as usize]).collect(), out);
         }
         Ok(())
     }
@@ -298,13 +333,12 @@ impl Tokenizer {
         Ok(pieces)
     }
 
-    /// Byte-pair merging: always the pair of lowest rank, the leftmost on ties. O(n log n), so one very long piece
+    /// Pair merging: always the pair of lowest rank, the leftmost on ties. O(n log n), so one very long piece
     /// cannot stall a request.
-    fn merge(&self, piece: &[u8], out: &mut Vec<u32>) {
+    fn merge(&self, mut sym: Vec<u32>, out: &mut Vec<u32>) {
         const GONE: u32 = u32::MAX;
-        let n = piece.len();
-        // a symbol lives at the index of its first byte; next and prev link the ones left
-        let mut sym: Vec<u32> = piece.iter().map(|&b| self.byte_token[b as usize]).collect();
+        let n = sym.len();
+        // a symbol lives at the index of its first part; next and prev link the ones left
         let mut next: Vec<usize> = (1..=n).collect();
         let mut prev: Vec<usize> = (0..n).map(|i| i.wrapping_sub(1)).collect();
         let mut heap = BinaryHeap::new();
@@ -343,6 +377,11 @@ impl Tokenizer {
         let Some(t) = self.tokens.get(id as usize) else { return Vec::new() };
         if self.is_special(id) {
             return t.as_bytes().to_vec();
+        }
+        if self.characters.is_some() {
+            let byte = t.strip_prefix("<0x").and_then(|t| t.strip_suffix('>')).filter(|hex| hex.len() == 2);
+            let byte = byte.and_then(|hex| u8::from_str_radix(hex, 16).ok());
+            return byte.map_or_else(|| t.replace(SPACE, " ").into_bytes(), |b| vec![b]);
         }
         let mut out = Vec::with_capacity(t.len());
         for c in t.chars() {
@@ -468,7 +507,7 @@ mod tests {
         assert!(!t.fallback.is_empty());
         let check = |piece: String| {
             let mut fast = Vec::new();
-            t.merge(piece.as_bytes(), &mut fast);
+            t.merge(piece.bytes().map(|b| t.byte_token[b as usize]).collect(), &mut fast);
             assert_eq!(fast, merge_slow(&t, piece.as_bytes()), "{piece}");
             assert_eq!(t.decode(&fast), piece);
         };
@@ -559,6 +598,36 @@ mod tests {
         for (starts, tokens) in [(true, [2, 2]), (false, [1, 2])] {
             t.starts = starts;
             assert_eq!(["a", "<s>a"].map(|text| t.encode_start(text).unwrap().len()), tokens);
+        }
+    }
+
+    #[test]
+    fn characters_are_merged_in_lines() {
+        let mut tokens: Vec<String> = (0..256).map(|b| format!("<0x{b:02X}>")).collect();
+        tokens.extend(["<bos>", "a", "é", "\u{2581}", "\n", "\n\n", "\u{2581}a", "aé"].map(String::from));
+        let strings = |v: &[String]| Value::Arr(v.iter().cloned().map(Value::Str).collect());
+        let mut types = vec![Value::I32(1); tokens.len()];
+        types[256] = Value::I32(TYPE_CONTROL as i32);
+        let kv = [
+            ("model", Value::Str(GEMMA.into())),
+            ("tokens", strings(&tokens)),
+            // the result of the last one is not a token
+            ("merges", strings(&words(&["\u{2581} a", "a é", "\u{2581}a é"]))),
+            ("token_type", Value::Arr(types)),
+            ("bos_token_id", Value::U32(256)),
+        ];
+        let kv = kv.into_iter().map(|(k, v)| (format!("tokenizer.ggml.{k}"), v)).collect();
+        let t = Tokenizer::from_gguf(&Header::from_metadata(kv)).unwrap();
+        let [bos, a, space, lines, both] = ["<bos>", "a", "\u{2581}", "\n\n", "aé"].map(|s| t.id(s).unwrap());
+        assert_eq!(t.encode_start("a ").unwrap(), [bos, a, space]);
+        assert_eq!(t.encode_text("a\n\naé").unwrap(), [a, lines, both]);
+        assert_eq!(t.encode_text("ü").unwrap(), [0xc3, 0xbc]);
+        // three newlines are no token, and nothing merges them
+        assert_eq!(t.encode_text("\n\n\n").unwrap().len(), 3);
+        // a merge without a token falls back to bytes
+        assert_eq!(t.encode_text(" aé").unwrap(), [0xe2, 0x96, 0x81, 0x61, 0xc3, 0xa9]);
+        for text in ["a é\n\nü  a", "\n\n\n a", "日本"] {
+            assert_eq!(t.decode(&t.encode_text(text).unwrap()), text);
         }
     }
 

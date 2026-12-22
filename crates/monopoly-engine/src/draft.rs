@@ -21,6 +21,11 @@ const ROW: f32 = 0.5;
 
 /// A model that guesses the tokens after the next one from what the engine's own model computed for the ones before.
 pub trait Drafter<N: Network> {
+    /// Whether `read` needs all tokens of a prompt, and not only the last one.
+    fn reads_all(&self) -> bool {
+        true
+    }
+
     /// Read a chunk of a prompt, which `pass` has just taken through the layers and `Pass::finish`. It can overwrite
     /// the scratch of the pass.
     fn read(&self, e: &Engine<N>, stream: usize, pass: &Pass<N>) -> Result<()>;

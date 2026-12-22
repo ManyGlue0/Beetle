@@ -43,7 +43,7 @@ impl Change {
     /// For the rows from `first` on. `ab` are the rows of A, and those of B.
     pub fn new(gpu: &Gpu, pair: &Pair, [mut a, b]: [Vec<f32>; 2], first: usize, room: &Arc<DevBuf>) -> Result<Self> {
         let Pair { k, n, rank, scale, .. } = *pair;
-        ensure!(k % 128 == 0, "{}: rows of {k} values", pair.target);
+        ensure!(k % 64 == 0, "{}: rows of {k} values", pair.target);
         // the scales of small values would be rounded
         let largest = a.iter().fold(f32::MIN_POSITIVE, |m, v| m.max(v.abs()));
         a.iter_mut().for_each(|v| *v /= largest);

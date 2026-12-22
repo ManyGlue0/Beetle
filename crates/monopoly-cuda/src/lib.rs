@@ -20,7 +20,7 @@ pub mod shortconv;
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_void};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result, ensure};
@@ -112,6 +112,8 @@ struct Kernel {
     func: sys::CUfunction,
     /// Size of each parameter.
     params: Arc<[usize]>,
+    /// The shared memory it has asked for.
+    shared: Arc<AtomicUsize>,
 }
 
 /// Launches and copies recorded with `Gpu::record`, which replay as one.
@@ -402,7 +404,7 @@ impl Gpu {
             // fails past the last parameter
             unsafe { sys::cuFuncGetParamInfo(func, i, &mut offset, &mut size) }.result().ok().map(|()| size)
         };
-        let kernel = Kernel { func, params: (0..).map_while(size).collect() };
+        let kernel = Kernel { func, params: (0..).map_while(size).collect(), shared: Arc::default() };
         kernels.insert(name.to_owned(), kernel.clone());
         Ok(kernel)
     }
@@ -442,12 +444,14 @@ impl Gpu {
             kernel.params,
             args.iter().map(|a| size_of_val(*a)).collect::<Vec<_>>()
         );
-        if shared > 48 << 10 {
+        // asked for once, since that waits for copies that are still running
+        if shared > 48 << 10 && kernel.shared.load(Ordering::Relaxed) < shared {
             // more than every block may have without asking; how much there is depends on the architecture
             let most = sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES;
             unsafe { sys::cuFuncSetAttribute(kernel.func, most, shared as i32) }
                 .result()
                 .with_context(|| format!("{name} needs {} KiB of shared memory per block", shared.div_ceil(1024)))?;
+            kernel.shared.store(shared, Ordering::Relaxed);
         }
         let mut ptrs: Vec<*mut c_void> = args.iter().map(|&a| (a as *const dyn Param).cast_mut().cast()).collect();
         let mut profile = self.profile.lock().unwrap();

@@ -188,7 +188,7 @@ impl ChatFormat for Chat {
         next_turn(self.style, messages, effort, open)
     }
 
-    fn parser(&self, tools: &[Value], effort: Effort) -> Box<dyn AnswerParser> {
+    fn parser(&self, tools: &[Value], effort: Effort, _: bool) -> Box<dyn AnswerParser> {
         let parse = if self.style.tools == Tools::Tags { function_tags::parse } else { python_calls::parse };
         let form = CallForm { end: self.call_end, parse };
         Box::new(TagParser::new(self.tokenizer.clone(), &self.markers, form, tools, self.style.opens(effort)))

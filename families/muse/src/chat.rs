@@ -114,7 +114,7 @@ impl ChatFormat for Chat {
         p
     }
 
-    fn parser(&self, tools: &[Value], _: Effort) -> Box<dyn AnswerParser> {
+    fn parser(&self, tools: &[Value], _: Effort, _: bool) -> Box<dyn AnswerParser> {
         Box::new(Parser {
             tokenizer: self.tokenizer.clone(),
             ids: self.ids,

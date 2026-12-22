@@ -1,5 +1,7 @@
 //! Attention against plain arithmetic: heads of every size and grouping, gates, windows and cache formats.
 
+use std::ops::Range;
+
 use monopoly_core::codecs::F32;
 use monopoly_cuda::attention::{
     Attention, Cache, Cells, Gate, Heads, Places, Prefix, SPAN, Scratch, Sets, chunks, rope_table,
@@ -77,6 +79,10 @@ struct Case {
     kind: Kind,
     window: usize,
     formats: &'static str,
+    /// The values are the keys before their norm, and divided by their root mean square.
+    keys_only: bool,
+    /// Tokens of the last chunk that all see each other.
+    together: Range<usize>,
 }
 
 /// Tokens, and how many of them the last chunk has.
@@ -86,8 +92,9 @@ const LAST: usize = 40;
 /// Reads the tokens in two chunks, or the last ones one by one or together for two streams, and compares the output at
 /// all of the last chunk.
 fn attention_of(case: Case) {
-    let Case { size, queries, kv, n_rot, neighbours, kind, window, formats } = case;
-    let what = format!("{queries} heads of {size} over {kv}, {kind:?}, window {window}, {formats}");
+    let Case { size, queries, kv, n_rot, neighbours, kind, window, formats, keys_only, together } = case;
+    let what = format!("{queries} heads of {size} over {kv}, {kind:?}, window {window}, {formats}, {together:?}");
+    let last_seen = |token: usize| if together.contains(&token) { together.end - 1 } else { token };
     let gpu = Gpu::new(0, &[], Limits::default()).unwrap();
     let h = Heads::new(queries, kv, size, n_rot, 1e-6);
     h.check().unwrap();
@@ -99,6 +106,11 @@ fn attention_of(case: Case) {
         noise(T * kv * size, 3),
     );
     let (q_norm, k_norm) = (noise(size, 4), noise(size, 5));
+    let unit = |x: &[f32]| -> Vec<f32> {
+        let rms = (x.iter().map(|v| v * v).sum::<f32>() / size as f32 + h.eps).sqrt();
+        x.iter().map(|x| x / rms).collect()
+    };
+    let kept_values: Vec<f32> = if keys_only { k.chunks(size).flat_map(unit).collect() } else { v.clone() };
     let table = rope_table(1e6, n_rot, [0; 4], neighbours, &[]).unwrap();
     let prepared = |x: &[f32], w: &[f32], position: usize| -> Vec<f32> {
         let rms = (x.iter().map(|v| v * v).sum::<f32>() / size as f32 + h.eps).sqrt();
@@ -118,7 +130,7 @@ fn attention_of(case: Case) {
     let keys: Vec<f32> = k.chunks(size).enumerate().flat_map(|(i, x)| prepared(x, &k_norm, i / kv)).collect();
     let first = T - LAST;
     let before = |token: usize| -> Vec<usize> {
-        (if window == 0 { 0 } else { (token + 1).saturating_sub(window) }..token + 1).collect()
+        (if window == 0 { 0 } else { (token + 1).saturating_sub(window) }..last_seen(token) + 1).collect()
     };
     let attend = |token: usize, head: usize, cells: &[usize], keys: &[Vec<f32>], values: &[Vec<f32>]| -> Vec<f32> {
         let row = |c: usize| c * kv + head / (queries / kv);
@@ -151,8 +163,9 @@ fn attention_of(case: Case) {
             Kind::Own => Gate::Own(matrix()),
             Kind::Heads => Gate::Heads(matrix()),
         },
-        k: matrix(),
-        v: matrix(),
+        k: Some(matrix()),
+        v: (!keys_only).then(matrix),
+        unit_values: keys_only,
         q_norm: Some(gpu.upload(&q_norm).unwrap()),
         k_norm: Some(gpu.upload(&k_norm).unwrap()),
         out: matrix(),
@@ -213,10 +226,13 @@ fn attention_of(case: Case) {
             }
             return outs;
         }
+        let ends: Vec<i32> = (from..from + t).map(|token| last_seen(token) as i32).collect();
+        let ends = gpu.upload(&ends).unwrap();
+        let ends = if together.is_empty() || single || t < LAST { 0 } else { ends.ptr };
         if step.has_prefix() {
             for end in [Some(from + t), None] {
                 gpu.write(m.out, &vec![f32::NAN; t * h.values()]).unwrap();
-                let p = Prefix { position: position.ptr, end, window };
+                let p = Prefix { position: position.ptr, end, window, ends };
                 step.attend_prefix(&w, h, cache, p, &m, y.ptr).unwrap();
                 outs.push(gpu.read::<f32>(m.out, t * h.values()).unwrap());
             }
@@ -224,7 +240,7 @@ fn attention_of(case: Case) {
             assert!(outs.last() == Some(&known), "{what}: another result where the kernel finds the end itself");
         }
         let spans = gpu.alloc(t * SPAN).unwrap();
-        step.spans(position.ptr, window, cells, ring, spans.ptr).unwrap();
+        step.spans_until(position.ptr, window, (cells, ring), ends, spans.ptr).unwrap();
         step.attend(&w, h, cache, Cells::Spans(spans.ptr), &m, y.ptr).unwrap();
         outs.push(gpu.read::<f32>(m.out, t * h.values()).unwrap());
         let out = outs.last().unwrap();
@@ -256,7 +272,7 @@ fn attention_of(case: Case) {
         close(&format!("{what}: cache"), &rows.concat(), &want[(T - cells) * kv * size..], step);
         rows
     };
-    let (keys, values) = (rows(&kc, formats.keys, &keys), rows(&vc, formats.values, &v));
+    let (keys, values) = (rows(&kc, formats.keys, &keys), rows(&vc, formats.values, &kept_values));
     let wanted = |from: usize, cells: &dyn Fn(usize) -> Vec<usize>| -> Vec<f32> {
         (from..T)
             .flat_map(|token| {
@@ -295,8 +311,18 @@ fn attention_of(case: Case) {
     close(&format!("{what}: two streams"), &out[0], &want[..2 * row], 1e-4);
 }
 
-const CASE: Case =
-    Case { size: 256, queries: 8, kv: 2, n_rot: 64, neighbours: false, kind: Kind::PerHead, window: 0, formats: "q6" };
+const CASE: Case = Case {
+    size: 256,
+    queries: 8,
+    kv: 2,
+    n_rot: 64,
+    neighbours: false,
+    kind: Kind::PerHead,
+    window: 0,
+    formats: "q6",
+    keys_only: false,
+    together: 0..0,
+};
 
 #[test]
 fn every_cache_format() {
@@ -304,13 +330,15 @@ fn every_cache_format() {
         attention_of(Case { formats, ..CASE });
         attention_of(Case { formats, size: 128, n_rot: 128, ..CASE });
         attention_of(Case { formats, size: 64, ..CASE });
+        attention_of(Case { formats, size: 512, n_rot: 512, ..CASE });
     }
 }
 
 /// Also numbers of query heads that do not divide the rows of a block.
 #[test]
 fn every_grouping() {
-    for (size, groups) in [(256, vec![1, 2, 6, 8]), (128, vec![1, 2, 4, 8, 16]), (64, vec![1, 2, 4, 8])] {
+    let wide = (512, vec![1, 2, 4, 8, 16]);
+    for (size, groups) in [wide, (256, vec![1, 2, 6, 8]), (128, vec![1, 2, 4, 8, 16]), (64, vec![1, 2, 4, 8])] {
         for group in groups {
             attention_of(Case { size, queries: 2 * group, ..CASE });
         }
@@ -329,5 +357,19 @@ fn windows() {
     for window in [1, 20, 32] {
         attention_of(Case { window, formats: "f16", ..CASE });
         attention_of(Case { window, size: 128, queries: 32, n_rot: 128, kind: Kind::Behind, ..CASE });
+    }
+}
+
+#[test]
+fn values_from_the_keys() {
+    for size in [256, 512] {
+        attention_of(Case { size, kind: Kind::Plain, keys_only: true, ..CASE });
+    }
+}
+
+#[test]
+fn tokens_that_see_each_other() {
+    for (window, size) in [(0, 256), (20, 256), (20, 512), (32, 128)] {
+        attention_of(Case { window, size, together: 115..137, ..CASE });
     }
 }

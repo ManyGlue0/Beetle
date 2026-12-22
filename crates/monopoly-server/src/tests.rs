@@ -152,8 +152,8 @@ impl ChatFormat for Oracle {
         self.0.next_turn(messages, effort, open)
     }
 
-    fn parser(&self, tools: &[Value], effort: Effort) -> Box<dyn AnswerParser> {
-        self.0.parser(tools, effort)
+    fn parser(&self, tools: &[Value], effort: Effort, opened: bool) -> Box<dyn AnswerParser> {
+        self.0.parser(tools, effort, opened)
     }
 
     fn markers(&self) -> &Markers {

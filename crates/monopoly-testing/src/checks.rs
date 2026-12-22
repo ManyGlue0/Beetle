@@ -162,7 +162,7 @@ pub fn adapters<N: Network>(model: &Path, merged: impl Fn(HashMap<String, Vec<f3
     let header = Header::read(model).unwrap();
     let matrices = header.tensors.iter().filter(|t| [codecs::F16, codecs::Q8_0].contains(&t.ty.id()));
     let targets: Vec<_> = matrices
-        .filter(|t| t.name != "token_embd.weight")
+        .filter(|t| !t.name.ends_with("token_embd.weight"))
         .zip([5, 16, 40, 100].iter().cycle())
         .map(|(t, &rank)| (t.name.clone(), t.row_len(), t.n_rows(), rank))
         .collect();

@@ -70,8 +70,13 @@ pub trait ChatFormat: Send + Sync {
     /// `open`: it was stopped in a part that has to be closed, as `AnswerParser::open` tells.
     fn next_turn(&self, messages: &[Message], effort: Effort, open: bool) -> Prompt;
 
-    /// Reads the answer to a prompt with these tools and this effort.
-    fn parser(&self, tools: &[Value], effort: Effort) -> Box<dyn AnswerParser>;
+    /// Whether this prompt opens the reasoning, in formats where `Markers::may_think` says that the model does.
+    fn opened(&self, _prompt: &Prompt) -> bool {
+        false
+    }
+
+    /// Reads the answer to a prompt with these tools and this effort. `opened`: as above.
+    fn parser(&self, tools: &[Value], effort: Effort, opened: bool) -> Box<dyn AnswerParser>;
 
     fn markers(&self) -> &Markers;
 

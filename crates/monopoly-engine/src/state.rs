@@ -201,6 +201,8 @@ pub struct Scratch {
     /// The tokens (i32) and the position of the first.
     pub tokens: DevBuf,
     pub position: DevBuf,
+    /// Room for `Pass::ends`.
+    pub(crate) ends: DevBuf,
     /// The sums over the blocks so far; a block's input, which is their norm, and its output.
     pub h: DevBuf,
     pub x: DevBuf,
@@ -294,6 +296,7 @@ impl Scratch {
             cap,
             tokens: f(1)?,
             position: gpu.alloc(size_of::<i32>())?,
+            ends: f(1)?,
             h: f(room.width)?,
             x: f(room.width)?,
             y: f(room.width)?,

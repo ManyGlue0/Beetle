@@ -29,11 +29,15 @@ const MATRICES: usize = 3;
 /// The tensors of layer `l` that can stay in RAM: its experts, if it has some.
 pub(crate) fn tensors(model: &Header, l: usize) -> Vec<&TensorInfo> {
     let of = |end: &str| -> Vec<_> {
-        let names = ["gate", "up", "down"].map(|s| format!("blk.{l}.ffn_{s}{end}.weight"));
+        let names = ["gate", "up", "gate_up", "down"].map(|s| format!("blk.{l}.ffn_{s}{end}.weight"));
         names.iter().filter_map(|name| model.tensor(name)).collect()
     };
     let experts = of("_exps");
     if experts.is_empty() { of("") } else { experts }
+}
+
+pub(crate) fn has_experts(model: &Header, l: usize) -> bool {
+    tensors(model, l).iter().any(|t| t.name.contains("_exps."))
 }
 
 /// Memory for the matrices of a layer that have `bytes` bytes together.

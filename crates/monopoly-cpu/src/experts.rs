@@ -29,6 +29,8 @@ pub struct Layer {
 pub enum Gating {
     /// silu(g) * u, with a scale for every 32 values.
     Silu,
+    /// The same with gelu(g), as tanh approximates it.
+    Gelu,
     /// sigmoid(g) * soft(g, `gate`) * soft(u, `up`) with soft(v, m) = m * tanh(v / m), with a scale for every 16
     /// values.
     Soft { gate: f32, up: f32 },
@@ -37,7 +39,7 @@ pub enum Gating {
 impl Gating {
     pub(crate) fn group(self) -> usize {
         match self {
-            Self::Silu => 32,
+            Self::Silu | Self::Gelu => 32,
             Self::Soft { .. } => 16,
         }
     }
@@ -46,6 +48,7 @@ impl Gating {
     pub(crate) fn hidden(self, g: f32, u: f32) -> f32 {
         match self {
             Self::Silu => g / (1.0 + (-g).exp()) * u,
+            Self::Gelu => 0.5 * g * (1.0 + (0.797_884_6 * g * (1.0 + 0.044715 * g * g)).tanh()) * u,
             Self::Soft { gate, up } => gate * (g / gate).tanh() / (1.0 + (-g).exp()) * (up * (u / up).tanh()),
         }
     }
@@ -57,7 +60,7 @@ impl Gating {
         for (i, v) in values.iter().enumerate() {
             let q = match self {
                 _ if scale == 0.0 => 0.0,
-                Self::Silu => (v / scale).round(),
+                Self::Silu | Self::Gelu => (v / scale).round(),
                 Self::Soft { .. } => (v * (127.0 / most)).round_ties_even(),
             };
             out(i, q as i8);
@@ -219,6 +222,8 @@ mod tests {
     #[test]
     fn outputs_of_the_chosen_experts() {
         outputs(Gating::Silu, 32, |g, u| g / (1.0 + (-g).exp()) * u);
+        let gelu = |g: f32| 0.5 * g * (1.0 + ((2.0 / std::f32::consts::PI).sqrt() * (g + 0.044715 * g.powi(3))).tanh());
+        outputs(Gating::Gelu, 32, |g, u| gelu(g) * u);
         let soft = |v: f32, most: f32| most * (v / most).tanh();
         outputs(Gating::Soft { gate: 3.0, up: 2.0 }, 16, |g, u| soft(g, 3.0) * soft(u, 2.0) / (1.0 + (-g).exp()));
     }

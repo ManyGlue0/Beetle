@@ -1119,6 +1119,7 @@ dependencies = [
  "anyhow",
  "monopoly-core",
  "monopoly-deepseek",
+ "monopoly-gemma",
  "monopoly-glm",
  "monopoly-inkling",
  "monopoly-lfm",
@@ -1126,6 +1127,21 @@ dependencies = [
  "monopoly-qwen35",
  "monopoly-qwen4",
  "monopoly-runtime",
+]
+
+[[package]]
+name = "monopoly-gemma"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "monopoly-core",
+ "monopoly-cuda",
+ "monopoly-engine",
+ "monopoly-nvcc",
+ "monopoly-runtime",
+ "monopoly-testing",
+ "monopoly-vision",
+ "serde_json",
 ]
 
 [[package]]

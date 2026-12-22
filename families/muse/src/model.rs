@@ -8,8 +8,8 @@ use monopoly_core::{Header, Tokenizer};
 use monopoly_cuda::attention::Attention;
 use monopoly_cuda::DevBuf;
 use monopoly_engine::{
-    After, Config as _, DFlash, Drafter, DrafterShape, Embed, FeedForward, Loader, Network, Options, Pass, Trunk,
-    dflash,
+    After, Config as _, DFlash, Drafter, DrafterShape, Embed, FeedForward, Gating, Loader, Network, Options, Pass,
+    Trunk, dflash,
 };
 use monopoly_runtime::ChatFormat;
 use monopoly_vision::Reader;
@@ -46,7 +46,7 @@ impl Layer {
             attention: loader.attention(l, c.n_embd, c.heads)?,
             after_attention: norm("post_attention_norm")?,
             norm_ff: norm("ffn_norm")?,
-            ff: loader.feed_forward(l, c.n_embd, c.n_ff)?,
+            ff: loader.feed_forward(l, c.n_embd, c.n_ff, Gating::Silu)?,
             after_ff: norm("post_ffw_norm")?,
         })
     }
@@ -76,12 +76,12 @@ impl Network for Model {
         let layer = &self.layers[l];
         p.enter(l, &layer.norm_attention)?;
         p.attention(&layer.attention, self.cfg.heads_of(l), &p.state.layers[l], 0, p.b.list(0))?;
-        p.norm(&layer.norm_ff, 0, p.t, After::AddNormed { w: &layer.after_attention, eps: AFTER_EPS })?;
+        p.norm(&layer.norm_ff, 0, p.t, After::AddNormed { w: &layer.after_attention, eps: AFTER_EPS, scale: 1.0 })?;
         p.feed_forward(&layer.ff, p.b.list(1))
     }
 
     fn after(&self, l: usize) -> After<'_> {
-        After::AddNormed { w: &self.layers[l].after_ff, eps: AFTER_EPS }
+        After::AddNormed { w: &self.layers[l].after_ff, eps: AFTER_EPS, scale: 1.0 }
     }
 
     fn chat(model: &Header, tokenizer: Arc<Tokenizer>, images: Option<&Reader>) -> Result<Arc<dyn ChatFormat>> {

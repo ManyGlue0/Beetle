@@ -195,11 +195,16 @@ pub struct ImageRows {
 }
 
 impl ImageRows {
+    /// The position after the last, for embeddings of `width` values.
+    pub fn end(&self, width: usize) -> usize {
+        self.first + self.values.len() / width
+    }
+
     /// The embeddings, of `width` values each, that belong to the `n` positions from `start` on, and how many
     /// positions after `start` they begin.
     pub fn within(&self, start: usize, n: usize, width: usize) -> Option<(usize, &[f32])> {
         let from = start.max(self.first);
-        let to = (start + n).min(self.first + self.values.len() / width);
+        let to = (start + n).min(self.end(width));
         (from < to).then(|| (from - start, &self.values[(from - self.first) * width..(to - self.first) * width]))
     }
 }

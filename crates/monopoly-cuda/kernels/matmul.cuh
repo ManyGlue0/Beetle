@@ -288,8 +288,8 @@ __device__ __forceinline__ void mm_q(const uint8_t* __restrict__ W, int N, int K
     const int kgb = blockIdx.z * (kslice / 32), kge = min(K, (int)(blockIdx.z + 1) * kslice) / 32;
     y += blockIdx.z * pstride;
 
-    // GK threads take a token's activations, and the same or half as many a row's weights. K is a multiple of 4 groups, so
-    // the last stage can be short.
+    // GK threads take a token's activations, and the same or half as many a row's weights. K is a multiple of 2 groups, so
+    // the last stage and the last part of it can be short.
     constexpr bool ONE_ROW = Pair<FM>::PACKED || BM < 128;
     const int r = ONE_ROW ? 2 * tid / GK : tid / GK, own = ONE_ROW ? 2 * tid % GK : tid % GK, gx = tid % GK, part = warp * PARTS / 8;
     const int wr0 = warp % (8 / PARTS) / WR * 16 * WR, wc0 = warp % WR * 8 * WN;
@@ -333,6 +333,7 @@ __device__ __forceinline__ void mm_q(const uint8_t* __restrict__ W, int N, int K
 #pragma unroll
             for (int i = 0; i < PART; ++i) {
                 const int gk = PART * part + i;
+                if (kg0 + gk >= kge) break;
                 RowPart<S> a[WR];
 #pragma unroll
                 for (int k = 0; k < WR; ++k) a[k].load(st, gk, wr0 + 16 * k);
@@ -374,7 +375,7 @@ __device__ __forceinline__ void mm_q(const uint8_t* __restrict__ W, int N, int K
 }  // namespace mmq
 
 // mp_mm_q_F_BN: grid (row tiles, token tiles, K slices), 256 threads; row tiles of 64 rows for up to 32 tokens, and of
-// 128 for more. K and kslice are multiples of 128. With more than one K slice, slice z writes its partial sums to
+// 128 for more. K is a multiple of 64 and kslice of 128. With more than one K slice, slice z writes its partial sums to
 // y + z pstride (summed by mp_sum_parts). Dense (tiles null): tile y takes tokens y BN .. of T, activation row = output
 // row = token. MoE (tiles set): tile y < *n_tiles is (expert, begin, end) into the grouped list ent; column c reads
 // activation row ent[c] / adiv and writes output row ent[c]. Output row r is y + r ldy.

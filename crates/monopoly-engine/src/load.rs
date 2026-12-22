@@ -13,7 +13,7 @@ use monopoly_cuda::shortconv::ShortConv;
 use monopoly_cuda::{DevBuf, Gpu};
 
 use crate::network::Shape;
-use crate::offload::{Block, Homes, Packed};
+use crate::offload::{self, Block, Homes, Packed};
 
 /// What is around the layers of every model.
 pub struct Trunk {
@@ -32,6 +32,8 @@ pub enum Embed {
     Nothing,
     /// Each is divided by its root mean square, those of images too.
     Norm,
+    /// Those of tokens are multiplied by this, those of images not.
+    Scale(f32),
 }
 
 /// The logits are `cap * tanh(scale / cap * x)`.
@@ -48,10 +50,13 @@ pub struct FeedForward {
     /// The gate's rows and then those of up in one matrix, or two if they have different formats.
     pub gate_up: Vec<Matrix>,
     pub down: Matrix,
+    pub gating: Gating,
 }
 
 const EMBEDDINGS: &str = "token_embd.weight";
 const OUTPUT: &str = "output.weight";
+/// More embeddings, which are no output matrix.
+const MORE_EMBEDDINGS: &str = "per_layer_token_embd.weight";
 /// The norm before it, with either name.
 const OUTPUT_NORMS: [&str; 2] = ["output_norm.weight", "token_embd_norm.weight"];
 const MIB: usize = 1 << 20;
@@ -65,13 +70,14 @@ pub fn room<'a>(tensors: impl Iterator<Item = &'a TensorInfo>) -> usize {
 /// Bytes of the model's own tensors that go to VRAM.
 pub(crate) fn vram_bytes(model: &Header, shape: &Shape) -> usize {
     let tied = model.tensor(OUTPUT).is_none();
-    room(model.tensors.iter().filter(|t| (t.name != EMBEDDINGS || tied) && !shape.is_drafting(&t.name)))
+    let in_ram = |name: &str| name == EMBEDDINGS && !tied || name == MORE_EMBEDDINGS;
+    room(model.tensors.iter().filter(|t| !in_ram(&t.name) && !shape.is_drafting(&t.name)))
 }
 
 /// Bytes that stay in RAM.
 pub(crate) fn ram_bytes(model: &Header) -> usize {
     let embeddings = model.tensor(EMBEDDINGS).filter(|_| model.tensor(OUTPUT).is_some());
-    embeddings.map_or(0, |t| t.n_bytes as usize)
+    embeddings.into_iter().chain(model.tensor(MORE_EMBEDDINGS)).map(|t| t.n_bytes as usize).sum()
 }
 
 fn widest(lora: &Lora) -> usize {
@@ -268,8 +274,35 @@ impl<'a> Loader<'a> {
         self.gpu.upload(&codecs::dequant_row(t.ty.id(), self.model.data(t), n))
     }
 
+    /// `n` rows of `k` values as f32, value i of each times `factors[i]`: for an input that is not multiplied by them.
+    pub fn matrix_times(&self, name: &str, n: usize, k: usize, factors: &[f32]) -> Result<Matrix> {
+        let t = self.model.require(name)?;
+        ensure!(t.n_rows() == n && t.row_len() == k && factors.len() == k, "{name} has {:?} values", t.dims);
+        let mut values = Vec::with_capacity(n * k * 4);
+        for row in self.model.data(t).chunks_exact(t.n_bytes as usize / n) {
+            let row = codecs::dequant_row(t.ty.id(), row, k);
+            values.extend(row.iter().zip(factors).flat_map(|(v, factor)| (v * factor).to_le_bytes()));
+        }
+        let mut matrix = Matrix::upload(self.gpu, codecs::F32, k, &values)?;
+        let Some(Adapter { lora, used, room }) = &self.adapter else { return Ok(matrix) };
+        for (pair, used) in lora.pairs.iter().zip(used).filter(|(pair, _)| pair.target == name) {
+            let [mut a, b] = lora.read(pair)?;
+            a.chunks_exact_mut(k).for_each(|row| row.iter_mut().zip(factors).for_each(|(v, factor)| *v *= factor));
+            matrix.changes.push(Change::new(self.gpu, pair, [a, b], 0, room)?);
+            used.set(true);
+        }
+        Ok(matrix)
+    }
+
     /// The attention of layer `l`, whose tensors have their usual names; norms and a gate only if they are there.
     pub fn attention(&self, l: usize, width: usize, h: Heads) -> Result<Attention> {
+        let attention = self.attention_with(l, width, h)?;
+        ensure!(attention.k.is_some() && attention.v.is_some(), "layer {l} has no keys or no values");
+        Ok(attention)
+    }
+
+    /// The same where keys and values can be missing too.
+    pub fn attention_with(&self, l: usize, width: usize, h: Heads) -> Result<Attention> {
         let name = |s: &str| format!("blk.{l}.attn_{s}.weight");
         let (queries, kv) = (h.values(), h.kv * h.size);
         let has = |s: &str| self.model.tensor(&name(s)).is_some();
@@ -289,8 +322,9 @@ impl<'a> Loader<'a> {
         Ok(Attention {
             q,
             gate,
-            k: self.matrix(&name("k"), kv, width)?,
-            v: self.matrix(&name("v"), kv, width)?,
+            k: has("k").then(|| self.matrix(&name("k"), kv, width)).transpose()?,
+            v: has("v").then(|| self.matrix(&name("v"), kv, width)).transpose()?,
+            unit_values: false,
             q_norm: norm("q_norm")?,
             k_norm: norm("k_norm")?,
             out: self.matrix(&name("output"), width, queries)?,
@@ -309,9 +343,10 @@ impl<'a> Loader<'a> {
     }
 
     /// The feed-forward block of layer `l`, whose tensors have their usual names.
-    pub fn feed_forward(&self, l: usize, width: usize, inner: usize) -> Result<FeedForward> {
+    pub fn feed_forward(&self, l: usize, width: usize, inner: usize, gating: Gating) -> Result<FeedForward> {
         let [gate, up, down] = ["gate", "up", "down"].map(|s| format!("blk.{l}.ffn_{s}.weight"));
-        let mut home = self.home(l)?;
+        // of a layer that has experts too only those can stay in RAM
+        let mut home = if offload::has_experts(self.model, l) { None } else { self.home(l)? };
         let gate_up = match self.stacked_at(home.as_mut(), [&gate, &up], [inner; 2], width)? {
             Some(both) => vec![both],
             None => {
@@ -320,7 +355,7 @@ impl<'a> Loader<'a> {
             }
         };
         let down_matrix = self.matrix_at(home.as_mut(), &down, width, inner)?;
-        let ff = FeedForward { home: home.is_some().then_some(l), gate_up, down: down_matrix };
+        let ff = FeedForward { home: home.is_some().then_some(l), gate_up, down: down_matrix, gating };
         if let (Some(homes), Some(home)) = (&self.homes, home) {
             let [g, u] = match &ff.gate_up[..] {
                 [both] => [(both, 0), (both, inner)],
@@ -331,7 +366,7 @@ impl<'a> Loader<'a> {
                 gate: home.rows(g.0, g.1, inner),
                 up: home.rows(u.0, u.1, inner),
                 down: home.rows(&ff.down, 0, width),
-                gating: Gating::Silu,
+                gating,
                 changes: [self.change_on_cpu(&gate)?, self.change_on_cpu(&up)?, self.change_on_cpu(&down)?],
             };
             homes.left.borrow_mut().insert(l, (home, Block::Dense(dense)));

@@ -113,7 +113,7 @@ impl Chat<'_> {
     }
 
     fn write_answer(&mut self) -> Result<()> {
-        let mut parser = self.format.parser(&[], self.effort);
+        let mut parser = self.format.parser(&[], self.effort, false);
         let mut printer = Printer::new();
         let mut ended = false;
         let mut sampling = self.sampling.clone();

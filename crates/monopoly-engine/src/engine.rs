@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -43,6 +44,8 @@ pub enum Work {
     DraftRead { stream: usize, rows: usize },
     /// So many guesses at once.
     DraftBlock { stream: usize, n: usize },
+    /// So many guesses among the first tokens of the vocabulary, one after the other.
+    DraftChain { stream: usize, n: usize, vocabulary: usize },
     /// A pass over so many tokens of a stream that can be taken back.
     Check { stream: usize, t: usize },
     /// Taking drafts back: only the first `n` tokens of a pass stay.
@@ -293,7 +296,8 @@ impl<N: Network> Engine<N> {
         let chunk = self.chunk.min(tokens.len());
         self.ensure_batch(chunk)?;
         let mut done = 0;
-        for chunk in tokens.chunks(chunk) {
+        while done < tokens.len() {
+            let chunk = &tokens[done..self.end_of_chunk(stream, tokens, done, chunk, images)];
             self.streams[stream].add(chunk);
             done += chunk.len();
             if let Some(offload) = &self.offload {
@@ -309,9 +313,49 @@ impl<N: Network> Engine<N> {
         Ok(true)
     }
 
+    /// Where a chunk of up to `chunk` tokens after the first `done` ends: not in an image that has to be whole.
+    fn end_of_chunk(
+        &self,
+        stream: usize,
+        tokens: &[u32],
+        done: usize,
+        chunk: usize,
+        images: &[ImageRows],
+    ) -> usize {
+        let end = (done + chunk).min(tokens.len());
+        if !self.net.images_whole() {
+            return end;
+        }
+        // positions of the stream
+        let start = self.streams[stream].tokens.len();
+        let last = start + end - done;
+        let splits = |image: &&ImageRows| image.first < last && image.end(self.shape.width) > last;
+        let cut = images.iter().find(splits).filter(|image| image.first > start);
+        cut.map_or(end, |image| done + image.first - start)
+    }
+
     /// The last `n` tokens of a stream as a chunk, for the drafter too. `last`: with logits.
     fn read_chunk(&self, stream: usize, n: usize, images: &[ImageRows], last: bool) -> Result<()> {
-        let pass = self.run_last(stream, n, images)?;
+        let remembering = self.shape.remembering();
+        let only_last = remembering < self.shape.layers.len()
+            && self.drafting.as_ref().is_none_or(|d| !d.drafter.reads_all());
+        let pass = if only_last {
+            let pass = self.last_as_chunk(stream, n, images)?;
+            pass.layers_until(remembering)?;
+            if !last {
+                return Ok(());
+            }
+            self.settle_weights(1)?;
+            let b = &self.single;
+            self.gpu.write(b.position.ptr, &[self.streams[stream].tokens.len() as i32 - 1])?;
+            let next = Tokens::Next { stream, first: None, slots: None };
+            let one = Pass { from: remembering, ..self.pass(b, 1, next) };
+            pass.last_goes_on(&one)?;
+            one
+        } else {
+            self.run_last(stream, n, images)?
+        };
+        let n = pass.t;
         if self.drafting.is_none() && !last {
             return Ok(());
         }
@@ -444,7 +488,8 @@ impl<N: Network> Engine<N> {
     pub fn pass<'a>(&'a self, b: &'a Scratch, t: usize, rows: Tokens<'a>) -> Pass<'a, N> {
         let eps = self.net.trunk().eps;
         let (gpu, net, state, offload) = (&self.gpu, &self.net, &self.state, self.offload.as_ref());
-        Pass { gpu, net, state, b, t, rows, eps, images: &[], offload, sets: None }
+        let width = self.shape.width;
+        Pass { gpu, net, state, b, t, width, rows, eps, images: &[], offload, sets: None, ends: 0, from: 0 }
     }
 
     /// Something else than a step is about to run.
@@ -479,14 +524,39 @@ impl<N: Network> Engine<N> {
 
     /// Run the last `n` tokens of a stream through the layers as a chunk.
     fn run_last<'a>(&'a self, stream: usize, n: usize, images: &'a [ImageRows]) -> Result<Pass<'a, N>> {
+        let pass = self.last_as_chunk(stream, n, images)?;
+        pass.layers()?;
+        Ok(pass)
+    }
+
+    /// The pass for that.
+    fn last_as_chunk<'a>(&'a self, stream: usize, n: usize, images: &'a [ImageRows]) -> Result<Pass<'a, N>> {
         let tokens = &self.streams[stream].tokens;
         let first = tokens.len() - n;
         let b = self.batch.as_ref().expect("no room for a chunk");
         self.settle_weights(n)?;
         self.gpu.write(b.tokens.ptr, &tokens[first..])?;
         self.gpu.write(b.position.ptr, &[first as i32])?;
-        let pass = Pass { images, ..self.pass(b, n, Tokens::Next { stream, first: Some(first), slots: None }) };
-        pass.layers()?;
-        Ok(pass)
+        let ends = if self.net.images_whole() { self.ends(b, first..first + n, images)? } else { 0 };
+        let rows = Tokens::Next { stream, first: Some(first), slots: None };
+        Ok(Pass { images, ends, ..self.pass(b, n, rows) })
+    }
+
+    /// How far the tokens at these positions see (`Pass::ends`), if there are images among them.
+    fn ends(&self, b: &Scratch, positions: Range<usize>, images: &[ImageRows]) -> Result<u64> {
+        let mut ends: Vec<i32> = positions.clone().map(|p| p as i32).collect();
+        let mut any = false;
+        for image in images {
+            let from = image.first.max(positions.start);
+            let to = image.end(self.shape.width).min(positions.end);
+            for p in from..to {
+                ends[p - positions.start] = to as i32 - 1;
+                any = true;
+            }
+        }
+        if any {
+            self.gpu.write(b.ends.ptr, &ends)?;
+        }
+        Ok(if any { b.ends.ptr } else { 0 })
     }
 }

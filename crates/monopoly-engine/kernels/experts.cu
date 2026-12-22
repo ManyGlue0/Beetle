@@ -1,4 +1,4 @@
-// The routing to experts and the sum of what they say. Their products are shared kernels, and `mp_swiglu` goes between.
+// The routing to experts and the sum of what they say. Their products are shared kernels, and `mp_gated` goes between.
 #include "argmax.cuh"
 #include "activations.cuh"
 
@@ -7,9 +7,9 @@ constexpr int ROUTED_VALUES = 16;
 
 // The experts of T tokens: grid T, 32 threads. A token's scores are the softmax of its N logits (score 0) or their
 // sigmoid (score 1). It goes to the `used` experts with the largest score, ties to the lower one, after `bias` is added
-// if there is one; their weights are the scores without it, divided by their sum, times `scale`. ids, weights: [T][used],
-// used <= 32.
-MP_KERNEL void __launch_bounds__(32) mp_route(const float* __restrict__ logits, const float* __restrict__ bias, int score, float scale, int N, int used,
+// if there is one; their weights are the scores without it, divided by their sum, times `scale` and, if there are `shares`, the
+// expert's own of those. ids, weights: [T][used], used <= 32.
+MP_KERNEL void __launch_bounds__(32) mp_route(const float* __restrict__ logits, const float* __restrict__ bias, const float* __restrict__ shares, int score, float scale, int N, int used,
                                               int* __restrict__ ids, float* __restrict__ weights) {
     const int lane = threadIdx.x;
     logits += (size_t)blockIdx.x * N;
@@ -55,7 +55,7 @@ MP_KERNEL void __launch_bounds__(32) mp_route(const float* __restrict__ logits, 
     }
     if (lane < used) {
         ids[blockIdx.x * used + lane] = id;
-        weights[blockIdx.x * used + lane] = mine / fmaxf(total, 6.103515625e-5f) * scale;
+        weights[blockIdx.x * used + lane] = mine / fmaxf(total, 6.103515625e-5f) * scale * (shares ? shares[id] : 1.0f);
     }
 }
 

@@ -7,7 +7,7 @@ use monopoly_core::{Header, Tokenizer};
 use monopoly_cuda::DevBuf;
 use monopoly_cuda::attention::Attention;
 use monopoly_cuda::shortconv::ShortConv;
-use monopoly_engine::{After, Experts, FeedForward, Loader, Network, Pass, Trunk};
+use monopoly_engine::{After, Experts, FeedForward, Gating, Loader, Network, Pass, Trunk};
 use monopoly_runtime::ChatFormat;
 use monopoly_vision::Reader;
 
@@ -56,7 +56,7 @@ impl Layer {
             norm_ff: norm("ffn_norm")?,
             ff: match c.experts_of(l) {
                 Some(of) => Inner::Experts(loader.experts(l, c.n_embd, of)?),
-                None => Inner::Dense(loader.feed_forward(l, c.n_embd, c.n_ff)?),
+                None => Inner::Dense(loader.feed_forward(l, c.n_embd, c.n_ff, Gating::Silu)?),
             },
             after_ff: after("post_ffw_norm")?,
         };
@@ -112,6 +112,6 @@ impl Network for Model {
 
 impl Model {
     fn added<'a>(&self, norm: &'a Option<DevBuf>) -> After<'a> {
-        norm.as_ref().map_or(After::Add, |w| After::AddNormed { w, eps: self.cfg.rms_eps })
+        norm.as_ref().map_or(After::Add, |w| After::AddNormed { w, eps: self.cfg.rms_eps, scale: 1.0 })
     }
 }

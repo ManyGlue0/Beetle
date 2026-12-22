@@ -38,7 +38,7 @@ pub struct Shape {
     /// Values of the sums that go from layer to layer.
     pub width: usize,
     pub context: usize,
-    /// What each layer remembers of a stream.
+    /// What each layer remembers of a stream; nothing if it reads what another one does.
     pub layers: Vec<Vec<Memory>>,
     pub ropes: Vec<Rope>,
     /// The widest input of a product, and the widest output of one that is split along its input.
@@ -52,6 +52,11 @@ impl Shape {
     /// Whether only the drafter reads this tensor.
     pub fn is_drafting(&self, tensor: &str) -> bool {
         self.drafting.iter().any(|start| tensor.starts_with(start))
+    }
+
+    /// The layers up to the last one that remembers something: only the last token of a prompt has to go on.
+    pub fn remembering(&self) -> usize {
+        self.layers.iter().rposition(|memories| !memories.is_empty()).map_or(self.layers.len(), |l| l + 1)
     }
 
     /// The different windows of the layers, 0 for none.
@@ -129,6 +134,23 @@ pub trait Network: Sized + 'static {
     fn load(loader: &Loader, cfg: &Self::Config, progress: &mut dyn FnMut(usize)) -> Result<Self>;
 
     fn trunk(&self) -> &Trunk;
+
+    /// Whether the tokens of an image all see each other in the layers with a window. An image is then never split,
+    /// unless it is larger than a chunk.
+    fn images_whole(&self) -> bool {
+        false
+    }
+
+    /// Prepare what the layers need besides the sums, when the embeddings are in `b.h`.
+    fn embedded(&self, _pass: &Pass<Self>) -> Result<()> {
+        Ok(())
+    }
+
+    /// Token `row` of a pass goes on alone in another one, as the last layers remember nothing: copy what it needs
+    /// besides the sums.
+    fn goes_on(&self, _from: &Pass<Self>, _row: usize, _to: &Pass<Self>) -> Result<()> {
+        Ok(())
+    }
 
     /// Take the tokens of a pass through layer `l`: from the sums in `b.h` to an output in `b.y`, which stays pending.
     fn layer(&self, pass: &Pass<Self>, l: usize) -> Result<()>;

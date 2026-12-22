@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use monopoly_core::{Gguf, Header, Value, codecs};
+use monopoly_cpu::Gating;
 use monopoly_cuda::attention::{self, Attention, Cache, Heads, Places};
 use monopoly_cuda::gated::Step;
 use monopoly_cuda::kv::KvFormats;
@@ -240,7 +241,7 @@ impl DFlash {
                 attention: loader.attention(l, c.width, c.heads)?,
                 attention_conv: conv("attn_conv")?,
                 norm_ff: loader.vector(&name("ffn_norm.weight"), c.width)?,
-                ff: loader.feed_forward(l, c.width, c.n_ff)?,
+                ff: loader.feed_forward(l, c.width, c.n_ff, Gating::Silu)?,
                 ff_conv: conv("ffn_conv")?,
             })
         };
@@ -292,7 +293,8 @@ impl DFlash {
         let rope = &e.state().ropes.last().expect("the drafter's rope").all;
         for (l, layer) in self.layers.iter().enumerate() {
             let w = &layer.attention;
-            p.step().products(b.x.ptr, &[(&w.k, k), (&w.v, v)])?;
+            let products: Vec<_> = w.k.iter().zip([k]).chain(w.v.iter().zip([v])).collect();
+            p.step().products(b.x.ptr, &products)?;
             p.step().remember_only(w, c.heads, self.cache(e, l), Places { position: rows.position, rope }, &m)?;
         }
         Ok(())

@@ -344,7 +344,8 @@ impl Pass<'_> {
         };
         let everything = end.filter(|end| step.has_prefix() && end / block <= c.idx_top_k / block);
 
-        let mut products = vec![(&w.gated.q, m.q_gate), (&w.gated.k, m.k), (&w.gated.v, m.v), (&w.idx_k, i.k)];
+        let mut products = step.attention_in(&w.gated, c.heads(), m);
+        products.push((&w.idx_k, i.k));
         if everything.is_none() {
             products.push((&w.idx_q, i.q));
         }
@@ -377,7 +378,7 @@ impl Pass<'_> {
         step.remember(&w.gated, c.heads(), cache.kv, Places { position, rope: &self.state.rope }, m)?;
         match everything {
             Some(end) => {
-                let prefix = Prefix { position, end: Some(end), window: 0 };
+                let prefix = Prefix { position, end: Some(end), window: 0, ends: 0 };
                 step.attend_prefix(&w.gated, c.heads(), cache.kv, prefix, m, b.y.ptr)
             },
             None => self.attend(w, cache.kv),

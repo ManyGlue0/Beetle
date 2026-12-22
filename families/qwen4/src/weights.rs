@@ -257,15 +257,17 @@ impl Loader<'_> {
             let g = attention::Attention {
                 q: matrix("attn_q.weight")?,
                 gate: Gate::PerHead,
-                k: matrix("attn_k.weight")?,
-                v: matrix("attn_v.weight")?,
+                k: Some(matrix("attn_k.weight")?),
+                v: Some(matrix("attn_v.weight")?),
+                unit_values: false,
                 q_norm: Some(vector("attn_q_norm.weight", c.head_dim)?),
                 k_norm: Some(vector("attn_k_norm.weight", c.head_dim)?),
                 out: matrix("attn_output.weight")?,
             };
             check(&g.q, 2 * c.n_head * c.head_dim, c.n_embd, || name("attn_q"))?;
-            check(&g.k, c.n_head_kv * c.head_dim, c.n_embd, || name("attn_k"))?;
-            check(&g.v, c.n_head_kv * c.head_dim, c.n_embd, || name("attn_v"))?;
+            for m in g.k.iter().chain(&g.v) {
+                check(m, c.n_head_kv * c.head_dim, c.n_embd, || name("attn_k or attn_v"))?;
+            }
             check(&g.out, c.n_embd, c.n_head * c.head_dim, || name("attn_output"))?;
             let m = Attention {
                 gated: g,

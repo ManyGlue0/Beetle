@@ -203,7 +203,7 @@ impl ChatFormat for Plain {
         unreachable!()
     }
 
-    fn parser(&self, _: &[Value], _: Effort) -> Box<dyn AnswerParser> {
+    fn parser(&self, _: &[Value], _: Effort, _: bool) -> Box<dyn AnswerParser> {
         unreachable!()
     }
 

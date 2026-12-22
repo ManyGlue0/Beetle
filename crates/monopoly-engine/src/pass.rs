@@ -5,11 +5,13 @@
 //! A block's output is not added to the sums by itself: it stays pending in `y` until the next norm, whose kernel reads
 //! and writes the sums anyway.
 
-use anyhow::Result;
+use anyhow::{Result, bail};
+use monopoly_core::codecs;
+use monopoly_cpu::Gating;
 use monopoly_cuda::attention::{Attention, Cache, Cells, Heads, Places, Prefix, Sets};
 use monopoly_cuda::gated::{self, Step};
-use monopoly_cuda::ops;
-use monopoly_cuda::shortconv::{Rows, ShortConv};
+use monopoly_cuda::ops::{self, Matrix, Rows};
+use monopoly_cuda::shortconv::{self, ShortConv};
 use monopoly_cuda::{DevBuf, Gpu, args, attention};
 use monopoly_runtime::ImageRows;
 
@@ -28,6 +30,8 @@ pub struct Pass<'a, N> {
     pub b: &'a Scratch,
     /// Tokens.
     pub t: usize,
+    /// Values of the sums.
+    pub width: usize,
     pub rows: Tokens<'a>,
     /// Of the norms.
     pub eps: f32,
@@ -37,6 +41,10 @@ pub struct Pass<'a, N> {
     pub offload: Option<&'a Offload>,
     /// Which tokens see each other, if they do not only see those before them.
     pub sets: Option<&'a Seen>,
+    /// Where there is a window: how far each token sees (`Prefix::ends`), if not only up to itself; or 0.
+    pub ends: u64,
+    /// The first layer it goes through; the sums before it are complete.
+    pub from: usize,
 }
 
 /// What the tokens of a prompt that is read both ways attend to where there is no window.
@@ -67,8 +75,8 @@ pub enum After<'a> {
     Nothing,
     /// h += y.
     Add,
-    /// h += y / rms(y) * w.
-    AddNormed { w: &'a DevBuf, eps: f32 },
+    /// h = (h + y / rms(y) * w) * scale.
+    AddNormed { w: &'a DevBuf, eps: f32, scale: f32 },
 }
 
 /// Address of value `i` of a buffer of 4-byte values.
@@ -110,6 +118,10 @@ impl<N: Network> Pass<'_, N> {
         let (b, trunk) = (self.b, self.net.trunk());
         let d = trunk.output.k;
         ops::gather_rows(self.gpu, trunk.embeddings(), b.tokens.ptr, self.t, b.h.ptr)?;
+        if let Embed::Scale(scale) = trunk.embed {
+            let n = self.t * d;
+            self.gpu.launch("mp_scale", n.div_ceil(256), 256, args![b.h.ptr, n as i64, scale])?;
+        }
         let Tokens::Next { first: Some(start), .. } = self.rows else { return self.after_embed() };
         let mut images = self.images.iter().filter_map(|image| image.within(start, self.t, d));
         images.try_for_each(|(row, values)| self.gpu.write(at(&b.h, row * d), values))?;
@@ -119,7 +131,7 @@ impl<N: Network> Pass<'_, N> {
     fn after_embed(&self) -> Result<()> {
         let (b, trunk) = (self.b, self.net.trunk());
         match trunk.embed {
-            Embed::Nothing => Ok(()),
+            Embed::Nothing | Embed::Scale(_) => Ok(()),
             Embed::Norm => {
                 self.gpu.launch("mp_unit", self.t, 1024, args![b.h.ptr, trunk.output.k as i32, trunk.eps])
             }
@@ -134,15 +146,31 @@ impl<N: Network> Pass<'_, N> {
 
     /// The tokens in `b.tokens` through all layers. The last output is then pending.
     pub fn layers(&self) -> Result<()> {
+        self.layers_until(self.state.layers.len())
+    }
+
+    /// The same up to layer `end`, which is the first one left out.
+    pub fn layers_until(&self, end: usize) -> Result<()> {
         self.embed()?;
+        self.net.embedded(self)?;
         self.spans()?;
-        (0..self.state.layers.len()).try_for_each(|l| self.net.layer(self, l))
+        (0..end).try_for_each(|l| self.net.layer(self, l))
+    }
+
+    /// Take the last token on through the layers from `to.from` on, in another pass with room of its own.
+    pub fn last_goes_on(&self, to: &Pass<N>) -> Result<()> {
+        self.add(self.before(to.from))?;
+        let (last, d) = (self.t - 1, self.width);
+        self.gpu.copy(to.b.h.ptr, at(&self.b.h, last * d), d * 4)?;
+        self.net.goes_on(self, last, to)?;
+        to.spans()?;
+        (to.from..self.state.layers.len()).try_for_each(|l| self.net.layer(to, l))
     }
 
     /// Start layer `l`: `norm` after the output before it, and what the drafter reads there.
     pub fn enter(&self, l: usize, w: &DevBuf) -> Result<()> {
         self.norm(w, 0, self.t, self.before(l))?;
-        let (b, d) = (self.b, self.net.trunk().output.k);
+        let (b, d) = (self.b, self.width);
         let Some(i) = b.tapped.iter().position(|&layer| layer == l) else { return Ok(()) };
         let q = b.taps.q8();
         self.gpu.launch("mp_tap", (d.div_ceil(256), self.t), 256, args![
@@ -157,12 +185,13 @@ impl<N: Network> Pass<'_, N> {
         }
         self.b.windows.iter().try_for_each(|&window| {
             let (cells, ring) = self.state.rooms.cells(window);
-            self.step().spans(self.b.position.ptr, window, cells, ring, self.b.spans(window))
+            let ends = if window == 0 { 0 } else { self.ends };
+            self.step().spans_until(self.b.position.ptr, window, (cells, ring), ends, self.b.spans(window))
         })
     }
 
-    /// Attention over `b.x`, with its output in `b.y`. `kept`: the layer's keys and values; `rope`: the number of its
-    /// table; `scratch`: room for `Heads::scratch`.
+    /// Attention over `b.x`, with its output in `b.y`. `kept`: the keys and values, of this layer or of the one whose
+    /// it reads; `rope`: the number of its table; `scratch`: room for `Heads::scratch`.
     pub fn attention(&self, w: &Attention, h: Heads, kept: &[Kept], rope: usize, scratch: &[u64]) -> Result<()> {
         let [k, v] = kept else { unreachable!("attention remembers keys and values") };
         let Memory::Rows { window, .. } = k.memory else { unreachable!("keys are rows") };
@@ -183,7 +212,10 @@ impl<N: Network> Pass<'_, N> {
             None => {}
         }
         match self.prefix() {
-            Some(end) => step.attend_prefix(w, h, cache, Prefix { position, end, window }, m, b.y.ptr),
+            Some(end) => {
+                let ends = if window == 0 { 0 } else { self.ends };
+                step.attend_prefix(w, h, cache, Prefix { position, end, window, ends }, m, b.y.ptr)
+            }
             None => step.attend(w, h, cache, Cells::Spans(b.spans(window)), m, b.y.ptr),
         }
     }
@@ -194,13 +226,13 @@ impl<N: Network> Pass<'_, N> {
         let (b, &[ref kept]) = (self.b, kept) else { unreachable!("a short convolution has one memory") };
         let (cells, ring, _) = self.state.rooms.of(kept.memory).expect("it is kept by position");
         let &[product, out] = scratch else { unreachable!("a short convolution has two buffers") };
-        let rows = Rows { all: &kept.all, cells, ring };
+        let rows = shortconv::Rows { all: &kept.all, cells, ring };
         self.step().short_conv(w, rows, b.position.ptr, [product, out], b.x.ptr, b.y.ptr)
     }
 
     /// How the output before layer `l` is added.
     pub fn before(&self, l: usize) -> After<'_> {
-        if l == 0 { After::Nothing } else { self.net.after(l - 1) }
+        if l == self.from { After::Nothing } else { self.net.after(l - 1) }
     }
 
     /// How the last layer's is.
@@ -259,15 +291,15 @@ impl<N: Network> Pass<'_, N> {
     /// products: rows 0.. of `b.x` and `b.q8`.
     pub fn norm(&self, w: &DevBuf, first: usize, n: usize, after: After) -> Result<()> {
         let b = self.b;
-        let (d, eps) = (self.net.trunk().output.k, self.eps);
+        let (d, eps) = (self.width, self.eps);
         let (h, q) = (at(&b.h, first * d), b.q8.q8());
         let y = match after {
             After::Nothing => 0,
             _ => at(&b.y, first * d),
         };
-        if let (true, After::AddNormed { w: after, eps: after_eps }) = (n > FEW, after) {
+        if let (true, After::AddNormed { w: after, eps: after_eps, scale }) = (n > FEW, after) {
             return self.gpu.launch("mp_norm_both", n, 1024, args![
-                h, y, after.ptr, after_eps, w.ptr, b.x.ptr, q.values, q.scales, d as i32, eps,
+                h, y, after.ptr, after_eps, scale, w.ptr, b.x.ptr, q.values, q.scales, d as i32, eps,
             ]);
         }
         if n > FEW {
@@ -276,9 +308,9 @@ impl<N: Network> Pass<'_, N> {
             ]);
         }
         let (grid, mut parts) = ((d.div_ceil(256), n), b.parts.ptr);
-        if let After::AddNormed { w, eps } = after {
+        if let After::AddNormed { w, eps, scale } = after {
             self.gpu.launch("mp_norm_sum", grid, 256, args![y, 0u64, parts, d as i32])?;
-            self.gpu.launch("mp_norm_add", grid, 256, args![h, y, w.ptr, parts, d as i32, eps])?;
+            self.gpu.launch("mp_norm_add", grid, 256, args![h, y, w.ptr, parts, d as i32, eps, scale])?;
             parts = at(&b.parts, grid.0 * n);
         } else {
             self.gpu.launch("mp_norm_sum", grid, 256, args![h, y, parts, d as i32])?;
@@ -288,28 +320,67 @@ impl<N: Network> Pass<'_, N> {
         ])
     }
 
+    /// Bring the sums up to date without a norm.
+    pub fn add(&self, after: After) -> Result<()> {
+        let (b, d) = (self.b, self.width);
+        match after {
+            After::Nothing => Ok(()),
+            After::Add => self.gpu.launch("mp_norm_sum", (d.div_ceil(256), self.t), 256, args![
+                b.h.ptr, b.y.ptr, b.parts.ptr, d as i32,
+            ]),
+            After::AddNormed { w, eps, scale } => self.gpu.launch("mp_add_normed", self.t, 1024, args![
+                b.h.ptr, b.y.ptr, w.ptr, d as i32, eps, scale,
+            ]),
+        }
+    }
+
+    /// Products of something else than the input of a block: rows of floats at `x`. They take the place of what was
+    /// rounded for the last products.
+    pub fn products_of(&self, x: u64, products: &[(&Matrix, u64)]) -> Result<()> {
+        if products.iter().any(|(w, _)| !codecs::is_float(w.fmt) || !w.changes.is_empty()) {
+            self.b.q8.q8().quantize(self.gpu, x, self.t * products[0].0.k)?;
+        }
+        self.step().products(x, products)
+    }
+
+    /// z = act(gate) * up for rows of `n` values, `gate.stride` and `up.stride` apart; also as the input of the next
+    /// products.
+    pub fn gated(&self, act: Gating, gate: Rows, up: Rows, z: u64, n: usize, rows: usize) -> Result<()> {
+        let q = self.b.q8.q8();
+        let act = match act {
+            Gating::Silu => 0,
+            Gating::Gelu => 1,
+            Gating::Soft { .. } => bail!("there is no kernel for {act:?}"),
+        };
+        self.gpu.launch("mp_gated", (n.div_ceil(256), rows), 256, args![
+            gate.ptr, gate.stride as i32, up.ptr, up.stride as i32, act, z, q.values, q.scales, n as i32,
+        ])
+    }
+
     /// A feed-forward block over `b.x`, with its output in `b.y`. `scratch`: room for [2, 1] times the inner width.
     pub fn feed_forward(&self, w: &FeedForward, scratch: &[u64]) -> Result<()> {
+        self.feed_forward_to(w, scratch, self.b.y.ptr)
+    }
+
+    /// The same with its output elsewhere.
+    pub fn feed_forward_to(&self, w: &FeedForward, scratch: &[u64], y: u64) -> Result<()> {
         if let (Some(l), Some(offload)) = (w.home, self.offload) {
             let x = Input { floats: self.b.x.ptr, q8: self.b.q8.q8(), route: None };
-            return offload.run(self.gpu, (l, self.t), (x, self.b.y.ptr), || self.dense(w, scratch));
+            return offload.run(self.gpu, (l, self.t), (x, y), || self.dense(w, scratch, y));
         }
-        self.dense(w, scratch)
+        self.dense(w, scratch, y)
     }
 
     /// The same with the weights in VRAM.
-    fn dense(&self, w: &FeedForward, scratch: &[u64]) -> Result<()> {
-        let (b, n, step) = (self.b, w.down.k, self.step());
+    fn dense(&self, w: &FeedForward, scratch: &[u64], y: u64) -> Result<()> {
+        let (n, step) = (w.down.k, self.step());
         let &[gate, inner] = scratch else { unreachable!("a feed-forward block has two buffers") };
         // in one matrix every row has both
         let (up, stride) = if w.gate_up.len() == 1 { (n, 2 * n) } else { (self.t * n, n) };
         let up = gate + (up * 4) as u64;
         let products: Vec<_> = w.gate_up.iter().zip([gate, up]).collect();
-        step.products(b.x.ptr, &products)?;
-        let q = b.q8.q8();
-        self.gpu.launch("mp_swiglu", (n.div_ceil(256), self.t), 256, args![
-            gate, up, stride as i32, inner, q.values, q.scales, n as i32,
-        ])?;
-        step.products(inner, &[(&w.down, b.y.ptr)])
+        step.products(self.b.x.ptr, &products)?;
+        self.gated(w.gating, Rows { ptr: gate, stride }, Rows { ptr: up, stride }, inner, n, self.t)?;
+        step.products(inner, &[(&w.down, y)])
     }
 }

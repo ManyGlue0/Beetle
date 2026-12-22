@@ -26,6 +26,7 @@ pub struct Mixture {
     pub score: Score,
     /// Times what the weights of a token's experts add up to.
     pub scale: f32,
+    pub gating: Gating,
 }
 
 /// The function on the router's output.
@@ -42,6 +43,8 @@ pub struct Experts {
     router: Matrix,
     /// What is added to the scores to pick by, but not to the weights.
     bias: Option<DevBuf>,
+    /// What each expert's output is multiplied by.
+    shares: Option<DevBuf>,
     /// For each expert the gate's rows and then those of up, or two matrices if they have different formats.
     gate_up: Vec<Matrix>,
     down: Matrix,
@@ -64,10 +67,11 @@ impl Mixture {
         let scale = model.f64(&format!("{arch}.expert_weights_scale")).unwrap_or(1.0) as f32;
         let (used, inner) = (int("expert_used_count")?, int("expert_feed_forward_length")?);
         ensure!(count <= COUNT && (1..=USED.min(count)).contains(&used), "{used} of {count} experts for each token");
-        ensure!(inner > 0 && inner % 128 == 0 && inner <= 1 << 16, "experts of size {inner} (a multiple of 128)");
+        ensure!(inner > 0 && inner % 64 == 0 && inner <= 1 << 16, "experts of size {inner} (a multiple of 64)");
         ensure!(scale.is_finite(), "weights times {scale}");
+        let gating = Gating::Silu;
         // 0 is for none
-        Ok(Some(Self { count, used, inner, score, scale: if scale == 0.0 { 1.0 } else { scale } }))
+        Ok(Some(Self { count, used, inner, score, scale: if scale == 0.0 { 1.0 } else { scale }, gating }))
     }
 
     /// Values per token of each part of the scratch: the router's output, the experts and their weights, gate and up,
@@ -84,14 +88,25 @@ impl Mixture {
 }
 
 impl Loader<'_> {
-    /// The experts of layer `l`, whose tensors have their usual names; a bias only if it is there.
+    /// The experts of layer `l`, whose tensors have their usual names; a bias and shares only if they are there.
     pub fn experts(&self, l: usize, width: usize, of: Mixture) -> Result<Experts> {
-        let [router, gate, up, down] =
-            ["gate_inp", "gate_exps", "up_exps", "down_exps"].map(|s| format!("blk.{l}.ffn_{s}.weight"));
-        let bias = format!("blk.{l}.exp_probs_b.bias");
+        let router = self.matrix(&format!("blk.{l}.ffn_gate_inp.weight"), of.count, width)?;
+        self.experts_after(router, l, width, of)
+    }
+
+    /// The same with this router.
+    pub fn experts_after(&self, router: Matrix, l: usize, width: usize, of: Mixture) -> Result<Experts> {
+        let [gate, up, gate_up, down] =
+            ["gate_exps", "up_exps", "gate_up_exps", "down_exps"].map(|s| format!("blk.{l}.ffn_{s}.weight"));
+        let vector = |name: String| self.model.tensor(&name).map(|_| self.vector(&name, of.count)).transpose();
         let rows = of.count * of.inner;
         let mut home = self.home(l)?;
-        let gate_up = match self.interleaved_at(home.as_mut(), [&gate, &up], of.count)? {
+        let both = if self.model.tensor(&gate_up).is_some() {
+            Some(self.quantized_at(home.as_mut(), &gate_up, 2 * rows, width)?)
+        } else {
+            self.interleaved_at(home.as_mut(), [&gate, &up], of.count)?
+        };
+        let gate_up = match both {
             Some(both) => {
                 check(&both, 2 * rows, width, &gate)?;
                 vec![both]
@@ -104,8 +119,9 @@ impl Loader<'_> {
         let experts = Experts {
             home: home.is_some().then_some(l),
             of,
-            router: self.matrix(&router, of.count, width)?,
-            bias: self.model.tensor(&bias).map(|_| self.vector(&bias, of.count)).transpose()?,
+            router,
+            bias: vector(format!("blk.{l}.exp_probs_b.bias"))?,
+            shares: vector(format!("blk.{l}.ffn_down_exps.scale"))?,
             gate_up,
             down: self.quantized_at(home.as_mut(), &down, of.count * width, of.inner)?,
         };
@@ -127,7 +143,7 @@ impl Loader<'_> {
                 hidden: of.inner,
                 n_expert: of.count,
                 used: of.used,
-                gating: Gating::Silu,
+                gating: of.gating,
                 add_up: true,
             };
             homes.left.borrow_mut().insert(l, (home, Block::Experts(sizes, layer)));
@@ -145,8 +161,9 @@ impl<N: Network> Pass<'_, N> {
             unreachable!("a block of experts has seven buffers")
         };
         step.products(b.x.ptr, &[(&w.router, router)])?;
+        let [bias, shares] = [&w.bias, &w.shares].map(|v| v.as_ref().map_or(0, |v| v.ptr));
         gpu.launch("mp_route", t, 32, args![
-            router, w.bias.as_ref().map_or(0, |b| b.ptr), score as i32, scale, count as i32, used as i32, ids, weights,
+            router, bias, shares, score as i32, scale, count as i32, used as i32, ids, weights,
         ])?;
 
         if let (Some(l), Some(offload)) = (w.home, self.offload) {
@@ -159,7 +176,7 @@ impl<N: Network> Pass<'_, N> {
     /// The experts that have been chosen, on the GPU.
     fn routed(&self, w: &Experts, scratch: &[u64]) -> Result<()> {
         let (b, gpu, t, step) = (self.b, self.gpu, self.t, self.step());
-        let (Mixture { count, used, inner, .. }, d) = (w.of, self.net.trunk().output.k);
+        let (Mixture { count, used, inner, gating, .. }, d) = (w.of, self.width);
         let &[_, ids, weights, gate_up, between, outputs, groups] = scratch else {
             unreachable!("a block of experts has seven buffers")
         };
@@ -188,9 +205,8 @@ impl<N: Network> Pass<'_, N> {
         for (w, ptr) in w.gate_up.iter().zip([gate_up, up]) {
             product(w, false, Rows { ptr, stride: 2 * inner })?;
         }
-        gpu.launch("mp_swiglu", (inner.div_ceil(256), slots), 256, args![
-            gate_up, up, (2 * inner) as i32, between, q.values, q.scales, inner as i32,
-        ])?;
+        let rows = |ptr| Rows { ptr, stride: 2 * inner };
+        self.gated(gating, rows(gate_up), rows(up), between, inner, slots)?;
         product(&w.down, true, Rows { ptr: outputs, stride: d })?;
         gpu.launch("mp_experts_sum", (d.div_ceil(256), t), 256, args![
             outputs, weights, used as i32, b.y.ptr, d as i32,
