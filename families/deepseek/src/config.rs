@@ -138,6 +138,8 @@ impl Config {
         for (name, v, step, most) in limits {
             ensure!(v > 0 && v % step == 0 && v <= most, "{name} size {v} (a multiple of {step}, up to {most})");
         }
+        // the experts' kernels share a row among at least 8 threads
+        ensure!(c.n_embd.min(c.n_ff) >= 8 * BLOCK, "experts of {} by {} values", c.n_embd, c.n_ff);
         ensure!((1..=256).contains(&c.n_head), "{} heads", c.n_head);
         ensure!((c.n_head * c.head).is_multiple_of(BLOCK), "{} heads of {}", c.n_head, c.head);
         ensure!(c.ratios.iter().all(|&r| r <= 4096), "compression ratios {:?}", c.ratios);

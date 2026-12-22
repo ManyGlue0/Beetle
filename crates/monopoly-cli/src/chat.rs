@@ -156,12 +156,13 @@ impl Chat<'_> {
         printer.end()?;
         let (used, context) = (self.read.len(), self.model.context());
         let speed = done.speed();
+        let digits = if speed < 10.0 { 1 } else { 0 };
         let why = match () {
             () if ended => "",
             () if used >= context => "; the context is full, /new starts another conversation",
             () => "; stopped",
         };
-        eprintln!("[{} tokens, {speed:.0} tok/s, {used} of {context} used{why}]\n", done.tokens);
+        eprintln!("[{} tokens, {speed:.digits$} tok/s, {used} of {context} used{why}]\n", done.tokens);
         self.model.remember()
     }
 }
