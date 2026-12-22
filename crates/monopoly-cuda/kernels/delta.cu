@@ -101,14 +101,16 @@ MP_KERNEL void __launch_bounds__(128) qw_deltanet_seq(const float* __restrict__ 
     deltanet_run(conv, ldc, ba, ldba, dt_bias, ssm_a, S, o, nk, nv, T, slots, ns);
 }
 
-// qw_delta_out over T tokens: grid (nv, T), 128 threads. o [T][nv 128], z rows ldz apart; q8_1 out [T][nv 128].
+// qw_delta_out over T tokens: grid (nv, T), 128 threads. o [T][nv 128], z rows ldz apart; q8_1 out [T][nv 128]. The
+// gate is the sigmoid of z, or its silu.
 MP_KERNEL void __launch_bounds__(128) qw_delta_out(const float* __restrict__ o, const float* __restrict__ z, int ldz, const float* __restrict__ norm_w,
-                                                     int8_t* __restrict__ xq, float* __restrict__ xd, float eps) {
+                                                     int8_t* __restrict__ xq, float* __restrict__ xd, float eps, int silu) {
     constexpr int DH = 128;
     const size_t i = ((size_t)blockIdx.y * gridDim.x + blockIdx.x) * DH + threadIdx.x;
     const float v = o[i];
     const float so = block_sum(v * v);
-    const float r = v / sqrtf(so / DH + eps) * norm_w[threadIdx.x] * sigm(z[(size_t)blockIdx.y * ldz + blockIdx.x * DH + threadIdx.x]);
+    const float gate = z[(size_t)blockIdx.y * ldz + blockIdx.x * DH + threadIdx.x];
+    const float r = v / sqrtf(so / DH + eps) * norm_w[threadIdx.x] * (silu ? siluf(gate) : sigm(gate));
     const float amax = warp_max(fabsf(r));
     const float d = amax / 127.0f;
     xq[i] = amax == 0.0f ? 0 : (int8_t)roundf(r / d);

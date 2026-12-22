@@ -4,6 +4,7 @@ use std::cell::RefCell;
 
 use anyhow::{Result, ensure};
 use monopoly_core::{Gguf, Header, TensorInfo, codecs};
+use monopoly_cuda::gated::{self, DeltaNet};
 use monopoly_cuda::ops::{self, Matrix};
 use monopoly_cuda::{DevBuf, Gpu};
 use monopoly_runtime::Place;
@@ -30,25 +31,8 @@ pub struct Moe {
     pub shared_down: Matrix,
 }
 
-pub struct DeltaNet {
-    /// Queries, keys, values and the output gate.
-    pub qkvz: Matrix,
-    pub beta_alpha: Matrix,
-    pub conv: DevBuf,
-    pub dt_bias: DevBuf,
-    pub a: DevBuf,
-    pub norm: DevBuf,
-    pub out: Matrix,
-}
-
 pub struct Attention {
-    /// Queries and the output gate.
-    pub q: Matrix,
-    pub k: Matrix,
-    pub v: Matrix,
-    pub q_norm: DevBuf,
-    pub k_norm: DevBuf,
-    pub out: Matrix,
+    pub gated: gated::Attention,
     /// The indexer, which chooses the cells to attend to.
     pub idx_k: Matrix,
     pub idx_q: Matrix,
@@ -254,7 +238,8 @@ impl Loader<'_> {
         };
         let mixer = if c.is_recurrent[l] {
             let m = DeltaNet {
-                qkvz: matrix("attn_qkv_gate.weight")?,
+                qkv: matrix("attn_qkv_gate.weight")?,
+                z: None,
                 beta_alpha: matrix("ssm_beta_alpha.weight")?,
                 conv: vector("ssm_conv1d.weight", c.ssm_conv_dim() * c.ssm_conv)?,
                 dt_bias: vector("ssm_dt.bias", c.ssm_v_heads)?,
@@ -262,28 +247,31 @@ impl Loader<'_> {
                 norm: vector("ssm_norm.weight", c.ssm_head_dim)?,
                 out: matrix("ssm_out.weight")?,
             };
-            check(&m.qkvz, c.ssm_conv_dim() + c.ssm_value_dim(), c.n_embd, || name("attn_qkv_gate"))?;
+            check(&m.qkv, c.ssm_conv_dim() + c.ssm_value_dim(), c.n_embd, || name("attn_qkv_gate"))?;
             check(&m.beta_alpha, 2 * c.ssm_v_heads, c.n_embd, || name("ssm_beta_alpha"))?;
             check(&m.out, c.n_embd, c.ssm_value_dim(), || name("ssm_out"))?;
             ensure!(!codecs::is_float(m.out.fmt), "{} is not quantized", name("ssm_out"));
             Mixer::DeltaNet(m)
         } else {
-            let m = Attention {
+            let g = gated::Attention {
                 q: matrix("attn_q.weight")?,
                 k: matrix("attn_k.weight")?,
                 v: matrix("attn_v.weight")?,
                 q_norm: vector("attn_q_norm.weight", c.head_dim)?,
                 k_norm: vector("attn_k_norm.weight", c.head_dim)?,
                 out: matrix("attn_output.weight")?,
+            };
+            check(&g.q, 2 * c.n_head * c.head_dim, c.n_embd, || name("attn_q"))?;
+            check(&g.k, c.n_head_kv * c.head_dim, c.n_embd, || name("attn_k"))?;
+            check(&g.v, c.n_head_kv * c.head_dim, c.n_embd, || name("attn_v"))?;
+            check(&g.out, c.n_embd, c.n_head * c.head_dim, || name("attn_output"))?;
+            let m = Attention {
+                gated: g,
                 idx_k: matrix("indexer.k_proj.weight")?,
                 idx_q: matrix("indexer.q_proj.weight")?,
                 idx_k_norm: vector("indexer.k_norm.weight", c.idx_head_dim)?,
                 idx_q_norm: vector("indexer.q_norm.weight", c.idx_head_dim)?,
             };
-            check(&m.q, 2 * c.n_head * c.head_dim, c.n_embd, || name("attn_q"))?;
-            check(&m.k, c.n_head_kv * c.head_dim, c.n_embd, || name("attn_k"))?;
-            check(&m.v, c.n_head_kv * c.head_dim, c.n_embd, || name("attn_v"))?;
-            check(&m.out, c.n_embd, c.n_head * c.head_dim, || name("attn_output"))?;
             check(&m.idx_k, c.idx_head_dim, c.n_embd, || name("indexer.k_proj"))?;
             check(&m.idx_q, c.idx_n_head * c.idx_head_dim, c.n_embd, || name("indexer.q_proj"))?;
             Mixer::Attention(m)

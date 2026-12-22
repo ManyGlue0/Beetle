@@ -1,12 +1,13 @@
 //! What a pass reads and writes on the GPU besides the weights: the state of the streams and the scratch.
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
+use monopoly_cuda::gated::{AttentionScratch, DeltaScratch, rope_table};
+use monopoly_cuda::kv::KvFormats;
 use monopoly_cuda::ops::{GroupBuf, Q8Buf};
 use monopoly_cuda::{DevBuf, Gpu, PerStream};
 use monopoly_runtime::Span;
 
 use crate::config::Config;
-use crate::kv::KvFormats;
 use crate::vision::rope_places;
 
 const F32: usize = size_of::<f32>();
@@ -156,24 +157,6 @@ impl Slots {
     }
 }
 
-/// What the kernels' `mrope_pos` reads: the frequency of each rotated pair as ggml computes it, then as integers the
-/// position (0 time, 1 height, 2 width) each pair turns with, then a header that says there are no images.
-fn rope_table(base: f32, n_rot: usize, sections: [u32; 4]) -> Result<Vec<f32>> {
-    let scale = base.powf(-2.0 / n_rot as f32);
-    let pairs = n_rot / 2;
-    // not powi, which rounds differently
-    let mut table: Vec<f32> = (0..pairs).map(|p| scale.powf(p as f32)).collect();
-    let plain = sections.iter().all(|&s| s == 0);
-    for p in 0..pairs {
-        let section = p % 3;
-        // a pair outside the three sections would turn text differently from plain rope
-        ensure!(plain || p < 3 * sections[section] as usize, "rope sections {sections:?} do not cover pair {p}");
-        table.push(f32::from_bits(if plain { 0 } else { section as u32 }));
-    }
-    table.extend([0.0; 4]);
-    Ok(table)
-}
-
 /// Rows of a chunk whose block scores are held at once: they take 4 bytes per block of the context each.
 pub const SCORE_ROWS: usize = 128;
 
@@ -211,13 +194,12 @@ pub struct Scratch {
     /// The engram rows, written by the CPU.
     pub engram: DevBuf,
     pub scores: DevBuf,
-    /// Chunks the cells are split into per KV head.
-    pub cell_chunks: usize,
     pub delta: DeltaScratch,
     pub attention: AttentionScratch,
+    pub index: IndexScratch,
     pub memory: EngramScratch,
     pub head: Option<HeadScratch>,
-    /// Holds the last three, of which only one is in use at a time.
+    /// Holds the last four before the head, of which only one is in use at a time.
     _region: DevBuf,
 }
 
@@ -229,25 +211,10 @@ pub struct HeadScratch {
     pub input: DevBuf,
 }
 
-pub struct DeltaScratch {
-    pub qkvz: u64,
-    pub beta_alpha: u64,
-    pub conv: u64,
-    pub out: u64,
-}
-
-pub struct AttentionScratch {
-    /// Queries with the output gate.
-    pub q_gate: u64,
-    pub k: u64,
-    pub v: u64,
+/// The indexer's part of the attention.
+pub struct IndexScratch {
     pub q: u64,
-    pub out: u64,
-    /// Per chunk of cells: the partial output, and its largest score with its sum of weights.
-    pub partial: u64,
-    pub partial_sums: u64,
-    pub idx_q: u64,
-    pub idx_k: u64,
+    pub k: u64,
     pub cells: u64,
     pub n_cells: u64,
 }
@@ -274,21 +241,17 @@ impl Scratch {
     pub fn new(gpu: &Gpu, c: &Config, positions: usize, cap: usize, head: bool) -> Result<Self> {
         let (d, hcd, ff, slots) = (c.n_embd, c.hc_dim(), c.n_ff_exp, c.n_expert_used + 1);
         let f = |per_token: usize| gpu.alloc(cap * per_token * F32);
-        // for one token, two blocks per SM over the KV heads
-        let cell_chunks = if cap == 1 { (2 * gpu.info.sm_count / c.n_head_kv).clamp(1, 64) } else { 8 };
-        let (q, kv, idx) = (c.n_head * c.head_dim, c.n_head_kv * c.head_dim, c.idx_head_dim);
-
-        let delta = [c.ssm_conv_dim() + c.ssm_value_dim(), 2 * c.ssm_v_heads, c.ssm_conv_dim(), c.ssm_value_dim()];
-        let attention = [
-            2 * q, kv, kv, q, q, q * cell_chunks, 2 * c.n_head * cell_chunks, c.idx_n_head * idx, idx, max_cells(c), 1,
-        ];
+        let (heads, delta) = (c.heads(), c.delta_shape().scratch());
+        let chunks = heads.chunks(gpu, cap);
+        let mut attention = heads.scratch(chunks).to_vec();
+        attention.extend([c.idx_n_head * c.idx_head_dim, c.idx_head_dim, max_cells(c), 1]);
         let memory = [hcd, hcd, hcd, c.hc, d, hcd, hcd, hcd];
         let size = |per_token: usize| (cap * per_token * F32).next_multiple_of(256);
         let total = |parts: &[usize]| parts.iter().map(|&n| size(n)).sum::<usize>();
         let region = gpu.alloc(total(&delta).max(total(&attention)).max(total(&memory)))?;
         let at = |parts: &[usize], i: usize| region.at(total(&parts[..i]));
 
-        let widest = (if head { 2 * hcd } else { hcd }).max(slots * ff).max(q).max(c.ssm_value_dim());
+        let widest = (if head { 2 * hcd } else { hcd }).max(slots * ff).max(c.n_head * c.head_dim).max(c.ssm_value_dim());
         Ok(Self {
             cap,
             tokens: f(1)?,
@@ -311,7 +274,6 @@ impl Scratch {
             experts: f(slots * d)?,
             engram: f(d)?,
             scores: gpu.alloc(cap.min(SCORE_ROWS) * positions.div_ceil(c.idx_block) * F32)?,
-            cell_chunks,
             delta: DeltaScratch {
                 qkvz: at(&delta, 0),
                 beta_alpha: at(&delta, 1),
@@ -326,8 +288,11 @@ impl Scratch {
                 out: at(&attention, 4),
                 partial: at(&attention, 5),
                 partial_sums: at(&attention, 6),
-                idx_q: at(&attention, 7),
-                idx_k: at(&attention, 8),
+                chunks,
+            },
+            index: IndexScratch {
+                q: at(&attention, 7),
+                k: at(&attention, 8),
                 cells: at(&attention, 9),
                 n_cells: at(&attention, 10),
             },

@@ -7,7 +7,7 @@
 
 namespace fa {
 constexpr int HD = 256;  // head size
-constexpr int R = 64;    // query rows per block: 64 / G tokens x the G heads of one KV head
+constexpr int R = 64;    // query rows per block: 64 / G tokens x the G heads of one KV head (rows left over: unused)
 constexpr int BC = 16;   // cells per KV tile
 
 // [rows][256] f16 tiles without padding: 16-byte chunk c of row r stored at chunk c ^ (r & 7), so the 8 row
@@ -163,7 +163,7 @@ __device__ __forceinline__ void attn_pf(const float* __restrict__ q, const void*
 #pragma unroll
     for (int hf = 0; hf < 2; ++hf) {
         const int r = hf ? rb : ra, x = t0 + r / G;
-        if (x >= T) continue;
+        if (x >= T || r >= TQ * G) continue;
         const size_t idx = ((size_t)x * n_head + kvh * G + r % G) * NS + sp;
         float* po = part + idx * HD + 2 * t4;
 #pragma unroll
@@ -182,6 +182,7 @@ __device__ __forceinline__ void attn_pf(const float* __restrict__ q, const void*
 QW_ATTN_PREFIX(1)
 QW_ATTN_PREFIX(2)
 QW_ATTN_PREFIX(4)
+QW_ATTN_PREFIX(6)
 QW_ATTN_PREFIX(8)
 
 // Grid (n_head, T), hd threads: token z (position *posp + z) merges its chunks 0 .. position / CH of qw_attn_prefix,

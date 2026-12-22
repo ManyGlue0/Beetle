@@ -5,7 +5,9 @@
 
 pub mod budget;
 pub mod check;
+pub mod gated;
 mod host;
+pub mod kv;
 mod memory;
 mod nvml;
 pub mod ops;

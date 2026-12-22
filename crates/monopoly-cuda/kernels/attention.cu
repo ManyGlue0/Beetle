@@ -38,25 +38,32 @@ MP_KERNEL void qw_attn_prep(const float* __restrict__ qg, const float* __restric
 // Chunks in use for T cells: at least 32 cells each (4 per warp), at most the NS of the grid.
 __device__ __forceinline__ int attn_chunks(int T, int NS) { return max(1, min(NS, (T + 15) / 16)); }
 
-// Grid (n_kv, NS, tokens), 256 threads; token z's cells at cells + z cstride (batched prefill; one token: z = 0). Block (kvh, sp) takes the sp-th of attn_chunks equal chunks of the cells (0..T-1,
-// or with `cells` set the *n_cells listed there; blocks past the chunks in use exit); warp w every 8th cell of it, lane the dims 8 lane .. 8 lane + 7. Online
+// The cells of tokens that attend to everything up to themselves, for qw_attn_split_G without a list: spans [T][2] =
+// how many, and the first one. The tokens are at *posp and on, or those of rt (as in delta.cu; ctx cells per stream).
+MP_KERNEL void qw_attn_spans(const int* __restrict__ posp, const int* __restrict__ rt, int ctx, int T, int* __restrict__ spans) {
+    const int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= T) return;
+    spans[2 * t] = (rt ? rt[2 * t + 1] : *posp + t) + 1;
+    spans[2 * t + 1] = rt ? rt[2 * t] * ctx : 0;
+}
+
+// Grid (n_kv, NS, tokens), 256 threads. Token z attends to the n_cells[z] cells listed at cells + z cstride, or
+// without a list to n_cells[2 z] cells from n_cells[2 z + 1] on. Block (kvh, sp) takes the sp-th of attn_chunks equal
+// chunks of them (blocks past the chunks in use exit); warp w every 8th cell of it, lane the dims 8 lane .. 8 lane + 7. Online
 // softmax per warp, merged over the warps: per query head g, part[(kvh NS + sp) G + g][256] = sum p v and
 // ml[..] = (max score, sum p) relative to that max (-inf, 0 for an empty chunk).
 template <int G>
 __device__ __forceinline__ void attn_split(const float* __restrict__ q, const void* __restrict__ kc, const void* __restrict__ vc, int kf, int vf,
                                            const int* __restrict__ cells, const int* __restrict__ n_cells, float* __restrict__ part,
-                                           float* __restrict__ ml, int T, int n_kv, float scale, int cstride) {
+                                           float* __restrict__ ml, int n_kv, float scale, int cstride) {
     constexpr int HD = 256;
     const int kvh = blockIdx.x, sp = blockIdx.y, NS = gridDim.y, w = threadIdx.x >> 5, lane = threadIdx.x & 31, z = blockIdx.z;
     // batched (grid z = tokens): token z's query, cell list and partials
     q += (size_t)z * n_kv * G * HD;
     part += (size_t)z * n_kv * NS * G * HD;
     ml += (size_t)z * n_kv * NS * G * 2;
-    if (cells) {
-        cells += (size_t)z * cstride;
-        n_cells += z;
-        T = *n_cells;
-    }
+    if (cells) cells += (size_t)z * cstride;
+    const int T = n_cells[cells ? z : 2 * z], first = cells ? 0 : n_cells[2 * z + 1];
     const int nc = attn_chunks(T, NS);
     if (sp >= nc) return;
     const int chunk = (T + nc - 1) / nc, t0 = sp * chunk, t1 = min(T, t0 + chunk);
@@ -74,8 +81,8 @@ __device__ __forceinline__ void attn_split(const float* __restrict__ q, const vo
     // two cells per step (their loads in flight together); t1 - t0 is padded by a masked cell when odd
     for (int t = t0 + w; t < t1; t += 16) {
         const bool two = t + 8 < t1;
-        const size_t c = (size_t)(cells ? cells[t] : t) * n_kv + kvh;
-        const size_t c2 = two ? (size_t)(cells ? cells[t + 8] : t + 8) * n_kv + kvh : c;
+        const size_t c = (size_t)(cells ? cells[t] : first + t) * n_kv + kvh;
+        const size_t c2 = two ? (size_t)(cells ? cells[t + 8] : first + t + 8) * n_kv + kvh : c;
         float k[2][8], v[2][8];
         kv_load8(kc, kf, c, lane, k[0]);
         kv_load8(kc, kf, c2, lane, k[1]);
@@ -133,26 +140,25 @@ __device__ __forceinline__ void attn_split(const float* __restrict__ q, const vo
     MP_KERNEL void __launch_bounds__(256)                                                                              \
         qw_attn_split_##G(const float* __restrict__ q, const void* __restrict__ kc, const void* __restrict__ vc, int kf, int vf, \
                           const int* __restrict__ cells, const int* __restrict__ n_cells, float* __restrict__ part,     \
-                          float* __restrict__ ml, int T, int n_kv, float scale, int cstride) {                          \
-        attn_split<G>(q, kc, vc, kf, vf, cells, n_cells, part, ml, T, n_kv, scale, cstride);                            \
+                          float* __restrict__ ml, int n_kv, float scale, int cstride) {                                 \
+        attn_split<G>(q, kc, vc, kf, vf, cells, n_cells, part, ml, n_kv, scale, cstride);                               \
     }
 QW_ATTN_SPLIT(1)
 QW_ATTN_SPLIT(2)
 QW_ATTN_SPLIT(4)
+QW_ATTN_SPLIT(6)
 QW_ATTN_SPLIT(8)
 
-// Grid (n_head, tokens), hd threads (token y's partials, cells at cells + y cstride, gate and output): merges the partials of head h (the chunks in use for T cells, or *n_cells with `cells`
-// set; at most 64), out[h] = attention * sigmoid(gate[h]) (gate from qg).
+// Grid (n_head, tokens), hd threads (token y's partials, gate and output; cells as in qw_attn_split_G): merges the partials of head h (the chunks in use for its cells;
+// at most 64), out[h] = attention * sigmoid(gate[h]) (gate from qg).
 MP_KERNEL void qw_attn_combine(const float* __restrict__ part, const float* __restrict__ ml, const float* __restrict__ qg, float* __restrict__ out,
-                               int n_head, int n_kv, int NS, int hd, const int* __restrict__ cells, const int* __restrict__ n_cells, int T,
-                               int cstride) {
+                               int n_head, int n_kv, int NS, int hd, const int* __restrict__ cells, const int* __restrict__ n_cells) {
     const int h = blockIdx.x, G = n_head / n_kv, kvh = h / G, g = h % G, i = threadIdx.x, z = blockIdx.y;
     part += (size_t)z * n_head * NS * hd;
     ml += (size_t)z * n_head * NS * 2;
     qg += (size_t)z * 2 * n_head * hd;
     out += (size_t)z * n_head * hd;
-    if (cells) cells += (size_t)z * cstride, n_cells += z;
-    const int nc = attn_chunks(cells ? *n_cells : T, NS);
+    const int nc = attn_chunks(n_cells[cells ? z : 2 * z], NS);
     const size_t o0 = (size_t)kvh * NS * G + g;  // partial of chunk sp: o0 + sp G
     // chunk weights exp(max_sp - max) in parallel (thread sp), their sum L
     __shared__ float wsp[64];
