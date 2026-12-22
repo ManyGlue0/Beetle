@@ -64,6 +64,9 @@ const PRE_TOKENIZERS: &[PreTokenizer] = &[
     },
 ];
 
+/// Pre-tokenizers of models that expect every text to start with their first token.
+const STARTED: [&str; 1] = ["lfm2"];
+
 const TYPE_CONTROL: u64 = 3;
 const TYPE_USER_DEFINED: u64 = 4;
 
@@ -84,6 +87,8 @@ pub struct Tokenizer {
     splits: Vec<Regex>,
     whole_tokens: bool,
     pub bos: Option<u32>,
+    /// Whether a text that is not a chat starts with `bos`.
+    starts: bool,
     pub eos: Option<u32>,
 }
 
@@ -162,9 +167,12 @@ impl Tokenizer {
         }
         specials.values_mut().for_each(|group| group.sort_by_key(|(s, _)| Reverse(s.len())));
 
+        // where the file doesn't say
+        let starts = STARTED.contains(&name);
         let id_of = |key: &str| g.get(key).and_then(Value::as_u64).and_then(|v| v.try_into().ok());
         Ok(Self {
             bos: id_of("tokenizer.ggml.bos_token_id"),
+            starts: g.get("tokenizer.ggml.add_bos_token").map_or(starts, |v| matches!(v, Value::Bool(true))),
             eos: id_of("tokenizer.ggml.eos_token_id"),
             splits: pre.splits.iter().map(|p| Regex::new(p)).collect::<Result<_, _>>()?,
             whole_tokens: pre.whole_tokens,
@@ -198,6 +206,16 @@ impl Tokenizer {
         let mut out = Vec::with_capacity(text.len() / 3 + 4);
         self.split_and_merge(text, &mut out)?;
         Ok(out)
+    }
+
+    /// Encode a text to go on with: special-token strings become their tokens, and the first token is the one with which
+    /// texts start, if the model expects that.
+    pub fn encode_start(&self, text: &str) -> Result<Vec<u32>> {
+        let mut tokens = self.encode_prompt(text, &[])?;
+        if let Some(bos) = self.bos.filter(|&bos| self.starts && tokens.first() != Some(&bos)) {
+            tokens.insert(0, bos);
+        }
+        Ok(tokens)
     }
 
     /// Encode a rendered prompt: special-token strings become their tokens, except where they overlap one of the
@@ -514,6 +532,16 @@ mod tests {
         assert_eq!(t.encode_text(&"a".repeat(400_000)).unwrap().len(), 100_000);
         assert_eq!(t.encode_prompt(&"hi <|user|>".repeat(20_000), &[]).unwrap().len(), 80_000);
         assert!(start.elapsed().as_secs() < 5, "took {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn a_text_starts_once() {
+        let mut t = tokenizer("lfm2", &[], &[], &["<s>"]);
+        t.bos = t.id("<s>");
+        for (starts, tokens) in [(true, [2, 2]), (false, [1, 2])] {
+            t.starts = starts;
+            assert_eq!(["a", "<s>a"].map(|text| t.encode_start(text).unwrap().len()), tokens);
+        }
     }
 
     #[test]

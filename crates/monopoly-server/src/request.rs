@@ -152,7 +152,7 @@ fn completion_prompt(service: &Service, body: &Value) -> Result<Input> {
     };
     let token = |v: &Value| v.as_u64().filter(|&t| t < service.tokenizer.n_vocab() as u64).map(|t| t as u32);
     let tokens = match prompt {
-        Value::String(text) => service.tokenizer.encode_prompt(text, &[])?,
+        Value::String(text) => service.tokenizer.encode_start(text)?,
         Value::Array(all) => {
             all.iter().map(token).collect::<Option<Vec<_>>>().context("a prompt with an unknown token")?
         }

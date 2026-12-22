@@ -96,7 +96,7 @@ pub fn generate(
 /// Continue `prompt` by up to `n` tokens.
 pub fn run(engine: &mut dyn Engine, prompt: &str, n: usize, sampling: &Sampling) -> Result<()> {
     let tokenizer = engine.tokenizer().clone();
-    let tokens = tokenizer.encode_prompt(prompt, &[])?.into();
+    let tokens = tokenizer.encode_start(prompt)?.into();
     let eos = engine.file().u64("tokenizer.ggml.eos_token_id").ok();
     print!("{prompt}");
     let mut text = Utf8Stream::default();

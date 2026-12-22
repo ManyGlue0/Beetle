@@ -1,14 +1,14 @@
-//! Model hyperparameters from the GGUF metadata (`lfm2.*`, `lfm3.*`), checked against what the kernels can run.
+//! Model hyperparameters from the GGUF metadata (`lfm2.*`, `lfm2moe.*`, `lfm3.*`), checked against what the kernels can run.
 
 use anyhow::{Context, Result, ensure};
 use monopoly_core::{Header, Value};
 use monopoly_cuda::attention::Heads;
 use monopoly_cuda::kv::KvFormats;
 use monopoly_cuda::shortconv::ShortConv;
-use monopoly_engine::{Memory, Rope, Shape};
+use monopoly_engine::{Memory, Mixture, Rope, Shape};
 
 /// `general.architecture` of the models.
-pub const ARCHITECTURES: [&str; 2] = ["lfm2", "lfm3"];
+pub const ARCHITECTURES: [&str; 3] = ["lfm2", "lfm2moe", "lfm3"];
 /// In LFM3: what the pairs of values turn slower by in the layers that attend to everything.
 const FACTORS: &str = "rope_freqs.weight";
 
@@ -25,6 +25,8 @@ pub struct Config {
     pub n_embd: usize,
     pub n_vocab: usize,
     pub n_ff: usize,
+    /// The experts, and the number of layers before the first that has them.
+    pub experts: Option<(Mixture, usize)>,
     pub rms_eps: f32,
     pub context_length: usize,
     pub mixers: Vec<Mixer>,
@@ -78,6 +80,7 @@ impl monopoly_engine::Config for Config {
             n_embd,
             n_vocab: g.tensor("token_embd.weight").context("there is no token_embd.weight")?.n_rows(),
             n_ff: int("feed_forward_length")?,
+            experts: Mixture::from_gguf(g)?.map(|of| (of, int("leading_dense_block_count").unwrap_or(0))),
             rms_eps,
             context_length: int("context_length")?,
             mixers,
@@ -97,19 +100,20 @@ impl monopoly_engine::Config for Config {
                 [kv.keys, kv.values].map(|f| Memory::Rows { bytes: rows(f), window }).to_vec()
             }
         };
+        let experts = self.experts.map_or(0, |(of, _)| of.widest());
         Shape {
             vocab: self.n_vocab,
             width: self.n_embd,
             context: self.context_length,
             layers: self.mixers.iter().map(layer).collect(),
             ropes: self.ropes.clone(),
-            widest: self.n_embd.max(self.n_ff).max(self.heads.values()),
+            widest: self.n_embd.max(self.n_ff).max(self.heads.values()).max(experts),
             parts: (2 * self.n_ff).max(3 * self.n_embd),
             drafting: Vec::new(),
         }
     }
 
-    /// The convolution's, the attention's, the feed-forward block's.
+    /// The convolution's, the attention's, the feed-forward block's, the experts'.
     fn scratch(&self, chunks: &dyn Fn(usize) -> usize) -> Vec<Vec<usize>> {
         let kv = |mixer: &Mixer| if let Mixer::Attention { kv, .. } = *mixer { Some(kv) } else { None };
         let kv = self.mixers.iter().filter_map(kv).max().unwrap_or(1);
@@ -117,6 +121,7 @@ impl monopoly_engine::Config for Config {
             ShortConv::scratch(self.n_embd).to_vec(),
             self.heads_of(kv).scratch(chunks(kv)).to_vec(),
             vec![2 * self.n_ff, self.n_ff],
+            self.experts.map_or(Vec::new(), |(of, _)| of.scratch(self.n_embd).to_vec()),
         ]
     }
 }
@@ -149,6 +154,11 @@ impl Config {
     /// Of an attention layer with so many KV heads.
     pub fn heads_of(&self, kv: usize) -> Heads {
         Heads { kv, ..self.heads }
+    }
+
+    /// The experts of layer `l`, if it has any.
+    pub fn experts_of(&self, l: usize) -> Option<Mixture> {
+        self.experts.filter(|&(_, dense)| l >= dense).map(|(of, _)| of)
     }
 
     /// The number of the rope table of an attention layer.

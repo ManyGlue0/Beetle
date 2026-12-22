@@ -11,23 +11,28 @@ use monopoly_testing::{Build, adapters, alone, begin, going_back, text};
 const D: usize = 384;
 const FF: usize = 640;
 const VOCAB: usize = 288;
+/// Experts, those a token goes to, their size, and the layers before the first that has them. About half of the scores are
+/// near 0, so that it matters little which of two experts a token goes to after a near-tie.
+const EXPERTS: [usize; 4] = [24, 16, 256, 2];
 const WINDOW: usize = 40;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Version {
     /// Heads of 64, all attention over everything, and convolutions over 3 tokens.
     Lfm2,
+    /// The same with experts after the first layers.
+    Moe,
     /// Heads of 128 with gates and norms after the blocks, windows, two rope bases, and convolutions over 7 tokens.
     Lfm3,
 }
 
-use Version::{Lfm2, Lfm3};
+use Version::{Lfm2, Lfm3, Moe};
 
 /// KV heads of each layer, 0 for a convolution, and whether its attention has a window.
 const LAYERS: [(usize, bool); 6] = [(0, false), (2, true), (0, false), (0, false), (2, false), (0, false)];
 
 fn model(version: Version) -> PathBuf {
-    static PATHS: [OnceLock<PathBuf>; 2] = [OnceLock::new(), OnceLock::new()];
+    static PATHS: [OnceLock<PathBuf>; 3] = [const { OnceLock::new() }; 3];
     PATHS[version as usize].get_or_init(|| write(version, HashMap::new())).clone()
 }
 
@@ -38,7 +43,11 @@ fn write(version: Version, merged: HashMap<String, Vec<f32>>) -> PathBuf {
     let mut b = Build::new(5);
     b.merged = merged;
     let newer = version == Lfm3;
-    let (arch, heads, size, conv) = if newer { ("lfm3", 4, 128, 7) } else { ("lfm2", 8, 64, 3) };
+    let (arch, heads, size, conv) = match version {
+        Lfm2 => ("lfm2", 8, 64, 3),
+        Moe => ("lfm2moe", 8, 64, 3),
+        Lfm3 => ("lfm3", 4, 128, 7),
+    };
     b.file.kv("general.architecture", Value::Str(arch.into()));
     for (key, v) in [
         ("block_count", LAYERS.len()),
@@ -55,6 +64,17 @@ fn write(version: Version, merged: HashMap<String, Vec<f32>>) -> PathBuf {
     b.float(&format!("{arch}.rope.freq_base"), 1e6);
     let kv_heads = LAYERS.map(|(kv, _)| Value::I32(kv as i32)).to_vec();
     b.file.kv(format!("{arch}.attention.head_count_kv"), Value::Arr(kv_heads));
+    let [experts, used, inner, dense] = EXPERTS;
+    if version == Moe {
+        let numbers = [
+            ("count", experts),
+            ("used_count", used),
+            ("feed_forward_length", inner),
+            ("gating_func", 2),
+        ];
+        numbers.into_iter().for_each(|(key, v)| b.number(&format!("{arch}.expert_{key}"), v));
+        b.number("lfm2moe.leading_dense_block_count", dense);
+    }
     if newer {
         b.number("lfm3.attention.sliding_window", WINDOW);
         b.float("lfm3.rope.freq_base_swa", 1e4);
@@ -91,6 +111,14 @@ fn write(version: Version, merged: HashMap<String, Vec<f32>>) -> PathBuf {
                 b.matrix(&name("attn_gate"), D, heads, false);
             }
         }
+        if version == Moe && l >= dense {
+            b.values(&name("ffn_gate_inp"), &[D, experts], 0.0, 0.5);
+            b.values(&format!("blk.{l}.exp_probs_b.bias"), &[experts], 0.0, 0.01);
+            b.matrix(&name("ffn_gate_exps"), D, inner * experts, false);
+            b.matrix(&name("ffn_up_exps"), D, inner * experts, false);
+            b.matrix(&name("ffn_down_exps"), inner, D * experts, false);
+            continue;
+        }
         b.matrix(&name("ffn_gate"), D, FF, false);
         b.matrix(&name("ffn_up"), D, FF, false);
         b.matrix(&name("ffn_down"), FF, D, false);
@@ -107,7 +135,7 @@ fn load(version: Version, options: Options) -> Engine {
 #[test]
 fn chunks_and_steps() {
     let _alone = alone();
-    for version in [Lfm2, Lfm3] {
+    for version in [Lfm2, Moe, Lfm3] {
         let load = |chunk| load(version, Options { chunk: Some(chunk), ..Options::default() });
         monopoly_testing::chunks_and_steps(load, VOCAB);
     }
@@ -129,7 +157,7 @@ fn recorded() {
 #[test]
 fn streams() {
     let _alone = alone();
-    for version in [Lfm2, Lfm3] {
+    for version in [Lfm2, Moe, Lfm3] {
         let mut e = load(version, Options { streams: 3, chunk: Some(16), ..Options::default() });
         monopoly_testing::streams(&mut e, [100, 3, 170], VOCAB);
     }

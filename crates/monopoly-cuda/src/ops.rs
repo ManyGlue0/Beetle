@@ -281,25 +281,56 @@ pub struct Groups {
     t: usize,
 }
 
-/// Room for the groups of a batch.
+/// Room for the groups of a batch in memory that the caller keeps.
+#[derive(Clone, Copy)]
+pub struct GroupRoom {
+    entries: u64,
+    tiles: u64,
+    count: u64,
+    most: usize,
+}
+
+/// `GroupRoom` with its memory.
 pub struct GroupBuf {
-    entries: DevBuf,
-    tiles: DevBuf,
-    count: DevBuf,
+    room: GroupRoom,
+    _memory: DevBuf,
 }
 
 impl GroupBuf {
     pub fn new(gpu: &Gpu, entries: usize) -> Result<Self> {
-        // no tile is empty
-        Ok(Self { entries: gpu.alloc(entries * 4)?, tiles: gpu.alloc(entries * 16)?, count: gpu.alloc(4)? })
+        let memory = gpu.alloc(GroupRoom::values(entries) * 4)?;
+        Ok(Self { room: GroupRoom::new(memory.ptr, entries), _memory: memory })
+    }
+}
+
+impl Deref for GroupBuf {
+    type Target = GroupRoom;
+
+    fn deref(&self) -> &GroupRoom {
+        &self.room
+    }
+}
+
+impl GroupRoom {
+    /// Values of 4 bytes that so many entries take; for several times as many it is enough to take as much each time.
+    pub const fn values(entries: usize) -> usize {
+        // no tile is empty; the number of tiles takes one more, and keeps the tiles where they may be
+        5 * entries + 1
+    }
+
+    /// Room for `entries` at `ptr`, a multiple of 16.
+    pub fn new(ptr: u64, entries: usize) -> Self {
+        assert!(ptr.is_multiple_of(16), "tiles have to start at a multiple of 16 bytes");
+        let at = |values: usize| ptr + (values * 4) as u64;
+        Self { tiles: ptr, entries: at(4 * entries), count: at(5 * entries), most: entries }
     }
 
     /// Group the entries of `t` tokens that use `used` experts each, `ids` (i32, on the device), with `width` (8, 16,
     /// 32 or 64) entries to a tile.
     pub fn group(&self, gpu: &Gpu, ids: u64, t: usize, used: usize, n_experts: usize, width: usize) -> Result<Groups> {
         let n = t * used;
-        ensure!(n * 4 <= self.entries.bytes && n_experts <= 1024, "cannot group {n} uses of {n_experts} experts");
-        let (entries, tiles, count) = (self.entries.ptr, self.tiles.ptr, self.count.ptr);
+        ensure!(n <= self.most && n_experts <= 1024, "cannot group {n} uses of {n_experts} experts");
+        let &Self { entries, tiles, count, .. } = self;
         let args = args![ids, n as i32, n_experts as i32, width as i32, entries, tiles, count];
         gpu.launch("mp_moe_group", 1, 1024, args)?;
         Ok(Groups { entries, tiles, count, width, most: (n.div_ceil(width) + n_experts).min(n), t })

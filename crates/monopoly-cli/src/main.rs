@@ -568,7 +568,7 @@ fn dev(command: Dev) -> Result<()> {
         Dev::Logits { load, text, out, n, steps, special } => {
             let mut engine = generate::load(&load.model, &load.options()?)?;
             let (text, tokenizer) = (std::fs::read_to_string(text)?, engine.tokenizer());
-            let mut tokens = if special { tokenizer.encode_prompt(&text, &[])? } else { tokenizer.encode_text(&text)? };
+            let mut tokens = if special { tokenizer.encode_start(&text)? } else { tokenizer.encode_text(&text)? };
             tokens.truncate(n);
             let logits = engine.all_logits(&tokens, steps)?;
             std::fs::create_dir_all(&out)?;

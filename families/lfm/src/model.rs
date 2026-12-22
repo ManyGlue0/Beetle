@@ -7,7 +7,7 @@ use monopoly_core::{Header, Tokenizer};
 use monopoly_cuda::DevBuf;
 use monopoly_cuda::attention::Attention;
 use monopoly_cuda::shortconv::ShortConv;
-use monopoly_engine::{After, FeedForward, Loader, Network, Pass, Trunk};
+use monopoly_engine::{After, Experts, FeedForward, Loader, Network, Pass, Trunk};
 use monopoly_runtime::ChatFormat;
 use monopoly_vision::Reader;
 
@@ -26,13 +26,18 @@ struct Layer {
     /// Of the mixer's output, before it is added; LFM3 has it.
     after_mixer: Option<DevBuf>,
     norm_ff: DevBuf,
-    ff: FeedForward,
+    ff: Inner,
     after_ff: Option<DevBuf>,
 }
 
 enum Weights {
     Conv(ShortConv),
     Attention(Attention),
+}
+
+enum Inner {
+    Dense(FeedForward),
+    Experts(Experts),
 }
 
 impl Layer {
@@ -49,7 +54,10 @@ impl Layer {
             mixer,
             after_mixer: after("post_attention_norm")?,
             norm_ff: norm("ffn_norm")?,
-            ff: loader.feed_forward(l, c.n_embd, c.n_ff)?,
+            ff: match c.experts_of(l) {
+                Some(of) => Inner::Experts(loader.experts(l, c.n_embd, of)?),
+                None => Inner::Dense(loader.feed_forward(l, c.n_embd, c.n_ff)?),
+            },
             after_ff: after("post_ffw_norm")?,
         };
         ensure!(layer.after_mixer.is_some() == layer.after_ff.is_some(), "layer {l} has one of two norms after blocks");
@@ -85,7 +93,10 @@ impl Network for Model {
             _ => unreachable!("the weights are those of the mixer"),
         }
         p.norm(&layer.norm_ff, 0, p.t, self.added(&layer.after_mixer))?;
-        p.feed_forward(&layer.ff, p.b.list(2))
+        match &layer.ff {
+            Inner::Dense(w) => p.feed_forward(w, p.b.list(2)),
+            Inner::Experts(w) => p.experts(w, p.b.list(3)),
+        }
     }
 
     fn after(&self, l: usize) -> After<'_> {

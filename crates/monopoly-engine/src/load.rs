@@ -187,6 +187,26 @@ impl<'a> Loader<'a> {
         Ok(Some(matrix))
     }
 
+    /// Two tensors of experts as one matrix that has for each of the `count` experts its rows of the one and then those of
+    /// the other; None if their formats differ.
+    pub fn interleaved(&self, names: [&str; 2], count: usize) -> Result<Option<Matrix>> {
+        let tensors = [self.model.require(names[0])?, self.model.require(names[1])?];
+        let [a, b] = tensors;
+        if a.ty != b.ty {
+            return Ok(None);
+        }
+        for (t, name) in tensors.into_iter().zip(names) {
+            ensure!(!codecs::is_float(t.ty.id()), "{name} is not quantized ({}): use a quantized model", t.ty);
+            let fits = t.row_len() == a.row_len() && t.n_rows() % count == 0;
+            ensure!(fits, "{name} has {:?} values for {count} experts", t.dims);
+        }
+        let [first, second] = &mut *self.read.borrow_mut();
+        let (first, second) = (self.model.read(a, first)?, self.model.read(b, second)?);
+        let experts = first.chunks_exact(first.len() / count).zip(second.chunks_exact(second.len() / count));
+        let pieces: Vec<&[u8]> = experts.flat_map(|(a, b)| [a, b]).collect();
+        Ok(Some(Matrix::stack(self.gpu, a.ty.id(), a.row_len(), &pieces)?))
+    }
+
     /// `n` values as f32: norm weights, biases and conv kernels.
     pub fn vector(&self, name: &str, n: usize) -> Result<DevBuf> {
         let t = self.model.require(name)?;
