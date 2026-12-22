@@ -3,6 +3,8 @@
 use anyhow::{Context, Result, ensure};
 use monopoly_core::{Header, Value};
 use monopoly_cuda::gated::{ATTENTION_HEAD, DELTA_HEAD, DeltaShape, Gate, Heads};
+use monopoly_cuda::kv::KvFormats;
+use monopoly_engine::{Memory, Rope, Shape};
 
 /// `general.architecture` of the family.
 pub const ARCHITECTURE: &str = "qwen35";
@@ -28,8 +30,8 @@ pub struct Config {
     pub delta: DeltaShape,
 }
 
-impl Config {
-    pub fn from_gguf(g: &Header) -> Result<Self> {
+impl monopoly_engine::Config for Config {
+    fn from_gguf(g: &Header) -> Result<Self> {
         let arch = g.arch()?;
         ensure!(arch == ARCHITECTURE, "a `{arch}` model is not a Qwen3.5 (`{ARCHITECTURE}`) model");
         let key = |s: &str| format!("{ARCHITECTURE}.{s}");
@@ -94,6 +96,41 @@ impl Config {
         Ok(c)
     }
 
+    fn shape(&self, kv: KvFormats) -> Shape {
+        let (c, h) = (self, &self.heads);
+        let layer = |&recurrent: &bool| if recurrent { c.delta_net() } else { c.attention(kv) };
+        let input = if c.has_head { 2 * c.n_embd } else { c.n_embd };
+        Shape {
+            vocab: c.n_vocab,
+            width: c.n_embd,
+            context: c.context_length,
+            layers: c.is_recurrent.iter().map(layer).collect(),
+            ropes: vec![Rope { base: c.rope_base, n_rot: h.n_rot, sections: c.rope_sections }],
+            widest: input.max(c.n_ff).max(h.queries * ATTENTION_HEAD).max(c.delta.values()),
+            parts: 2 * c.n_ff,
+            drafting: (c.n_layer..c.n_layer + c.n_layer_mtp).map(|l| format!("blk.{l}.")).collect(),
+        }
+    }
+
+    /// The DeltaNet's, the attention's, the feed-forward block's.
+    fn scratch(&self, chunks: &dyn Fn(usize) -> usize) -> Vec<Vec<usize>> {
+        let attention = self.heads.scratch(chunks(self.heads.kv));
+        vec![self.delta.scratch().to_vec(), attention.to_vec(), vec![2 * self.n_ff, self.n_ff]]
+    }
+}
+
+impl Config {
+    /// What a DeltaNet remembers: the last inputs of its conv, and the state of each head.
+    fn delta_net(&self) -> Vec<Memory> {
+        let (conv, heads) = self.delta.state_bytes();
+        vec![Memory::Changing(conv), Memory::Changing(heads)]
+    }
+
+    /// What an attention layer does: keys and values.
+    pub fn attention(&self, kv: KvFormats) -> Vec<Memory> {
+        [kv.keys, kv.values].map(|f| Memory::Rows(self.heads.kv * f.row_bytes())).to_vec()
+    }
+
     /// The kernels trust the sizes they get, so everything that sizes a buffer is checked here.
     fn check(&self) -> Result<()> {
         let (c, h, d) = (self, &self.heads, &self.delta);
@@ -112,10 +149,5 @@ impl Config {
         ensure!(c.rms_eps.is_finite() && c.rms_eps >= 0.0, "epsilon {}", c.rms_eps);
         ensure!(c.context_length > 0, "a context of 0 tokens");
         Ok(())
-    }
-
-    /// Layers with attention, without the drafting head's.
-    pub fn attention_layers(&self) -> usize {
-        self.is_recurrent.iter().filter(|&&r| !r).count()
     }
 }

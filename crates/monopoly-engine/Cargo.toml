@@ -1,0 +1,18 @@
+[package]
+name = "monopoly-engine"
+description = "Streams, passes and drafts of models whose layers a family brings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[build-dependencies]
+monopoly-nvcc.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+monopoly-core.workspace = true
+monopoly-cpu.workspace = true
+monopoly-cuda.workspace = true
+monopoly-runtime.workspace = true

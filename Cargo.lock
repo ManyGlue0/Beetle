@@ -1097,6 +1097,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "monopoly-engine"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "monopoly-core",
+ "monopoly-cpu",
+ "monopoly-cuda",
+ "monopoly-nvcc",
+ "monopoly-runtime",
+]
+
+[[package]]
 name = "monopoly-families"
 version = "0.1.0"
 dependencies = [
@@ -1164,9 +1176,8 @@ dependencies = [
  "anyhow",
  "half",
  "monopoly-core",
- "monopoly-cpu",
  "monopoly-cuda",
- "monopoly-nvcc",
+ "monopoly-engine",
  "monopoly-runtime",
  "monopoly-vision",
  "serde_json",

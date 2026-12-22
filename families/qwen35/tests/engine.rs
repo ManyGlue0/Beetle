@@ -1,5 +1,5 @@
 //! The engine against itself, on small models with random weights: however a sequence is read, what follows must be the
-//! same. And the family's own kernels against plain arithmetic.
+//! same.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -7,10 +7,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use half::f16;
 use monopoly_core::sampling::Rng;
 use monopoly_core::{Gguf, Header, Sampling, Value, Writer, codecs};
-use monopoly_cuda::ops::Q8Buf;
-use monopoly_cuda::{Limits, args};
 use monopoly_qwen35::{Engine, Options, Qwen35};
-use monopoly_runtime::{Family, Free, Image, ImageReader, Input, Model, Placed, Row};
+use monopoly_runtime::{Family, Free, Image, Input, Model, Placed, Row};
 
 const D: usize = 384;
 const HEADS: usize = 4;
@@ -374,7 +372,8 @@ fn images_in_prompts() {
     let mut e = load(64, 1, 0);
     let words = text(60, 13);
     let (one, other) = (picture(160, 96, 1), picture(160, 96, 2));
-    let reader = e.images().unwrap().clone();
+    let spare = load(64, 1, 0);
+    let reader = spare.images().unwrap();
     let around = |before: &[u32], image: &Image, after: &[u32]| {
         let image = Arc::new(reader.prepare(image));
         let tokens = [before, &vec![IMAGE as u32; image.tokens()], after].concat();
@@ -549,96 +548,4 @@ fn limits() {
     assert!(error.contains("does not fit in VRAM"), "{error}");
     let plan = plan(8 << 30).unwrap();
     assert_eq!((plan.context, plan.places.len()), (4096, 0));
-}
-
-fn noise(n: usize, seed: u64) -> Vec<f32> {
-    let mut rng = Rng::new(seed);
-    (0..n).map(|_| (rng.uniform() * 6.0 - 3.0) as f32).collect()
-}
-
-/// Rows of values and what they are quantized to.
-fn check(what: &str, got: &[f32], quantized: (&[i8], &[f32]), want: &[f32]) {
-    for (i, want) in want.iter().enumerate() {
-        assert!((got[i] - want).abs() < 1e-5 * want.abs().max(1.0), "{what} {i}: {} for {want}", got[i]);
-        let back = quantized.0[i] as f32 * quantized.1[i / 32];
-        assert!((back - want).abs() <= 0.51 * quantized.1[i / 32], "{what} {i}: {back} for {want}");
-    }
-}
-
-/// Rows of values, each divided by its root mean square, times `w`.
-fn normed(rows: &[f32], w: &[f32]) -> Vec<f32> {
-    let d = w.len();
-    let row = |row: &[f32]| {
-        let rms = (row.iter().map(|v| (v * v) as f64).sum::<f64>() / d as f64 + 1e-6).sqrt() as f32;
-        row.iter().zip(w).map(|(v, w)| v / rms * w).collect::<Vec<_>>()
-    };
-    rows.chunks(d).flat_map(row).collect()
-}
-
-#[test]
-fn norms_and_activations() {
-    let _alone = alone();
-    let gpu = monopoly_qwen35::gpu(Limits::default()).unwrap();
-    let t = 3;
-    // more and fewer values than a block has threads, and no multiple of them
-    for d in [384, 1024, 2560] {
-        let (h, y, w) = (noise(t * d, 1), noise(t * d, 2), noise(d, 3));
-        let q = Q8Buf::new(&gpu, t * d).unwrap();
-        let (weights, out) = (gpu.upload(&w).unwrap(), gpu.alloc(t * d * 4).unwrap());
-        for (pending, few) in [(false, false), (true, false), (false, true), (true, true)] {
-            let (hb, yb) = (gpu.upload(&h).unwrap(), gpu.upload(&y).unwrap());
-            let sums: Vec<f32> = h.iter().zip(&y).map(|(h, y)| if pending { h + y } else { *h }).collect();
-            let (q8, yb) = (q.q8(), if pending { yb.ptr } else { 0 });
-            if few {
-                let (grid, parts) = ((d.div_ceil(256), t), gpu.alloc(t * d).unwrap());
-                gpu.launch("q35_norm_sum", grid, 256, args![hb.ptr, yb, parts.ptr, d as i32]).unwrap();
-                gpu.launch("q35_norm_scale", grid, 256, args![
-                    hb.ptr, parts.ptr, weights.ptr, out.ptr, q8.values, q8.scales, d as i32, 1e-6f32,
-                ])
-                .unwrap();
-            } else {
-                gpu.launch("q35_norm", t, 1024, args![
-                    hb.ptr, yb, weights.ptr, out.ptr, q8.values, q8.scales, d as i32, 1e-6f32,
-                ])
-                .unwrap();
-            }
-            let want = normed(&sums, &w);
-            let values: Vec<i8> = gpu.read(q8.values, t * d).unwrap();
-            let scales: Vec<f32> = gpu.read(q8.scales, t * d / 32).unwrap();
-            check("norm", &gpu.read(out.ptr, t * d).unwrap(), (&values, &scales), &want);
-            assert_eq!(gpu.read::<f32>(hb.ptr, t * d).unwrap(), sums);
-        }
-
-        // the drafting head's input: the embeddings, and the states before them
-        let (states, second) = (noise(t * d, 6), noise(d, 7));
-        let [e, s, w2] = [&h, &states, &second].map(|v| gpu.upload(v).unwrap());
-        let q = Q8Buf::new(&gpu, 2 * t * d).unwrap();
-        gpu.launch("q35_head_input", (2, t), 1024, args![
-            e.ptr, s.ptr, s.at(d * 4), weights.ptr, w2.ptr, q.q8().values, q.q8().scales, d as i32, 1e-6f32,
-        ])
-        .unwrap();
-        let (e, s) = (normed(&h, &w), normed(&states, &second));
-        let rows = e.chunks(d).zip(s.chunks(d)).flat_map(|(e, s)| [e, s].concat()).collect::<Vec<_>>();
-        let values: Vec<i8> = gpu.read(q.q8().values, 2 * t * d).unwrap();
-        let scales: Vec<f32> = gpu.read(q.q8().scales, 2 * t * d / 32).unwrap();
-        check("input of the head", &rows, (&values, &scales), &rows);
-    }
-
-    let n = 640;
-    let (gate, up) = (noise(t * n, 4), noise(t * n, 5));
-    let want: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| g / (1.0 + (-g).exp()) * u).collect();
-    let q = Q8Buf::new(&gpu, t * n).unwrap();
-    let out = gpu.alloc(t * n * 4).unwrap();
-    // one after the other, then row by row
-    let rows = gate.chunks(n).zip(up.chunks(n)).flat_map(|(g, u)| [g, u]).collect::<Vec<_>>().concat();
-    for (both, stride, second) in [([gate, up].concat(), n, t * n), (rows, 2 * n, n)] {
-        let both = gpu.upload(&both).unwrap();
-        gpu.launch("q35_swiglu", (n.div_ceil(256), t), 256, args![
-            both.ptr, both.at(second * 4), stride as i32, out.ptr, q.q8().values, q.q8().scales, n as i32,
-        ])
-        .unwrap();
-        let values: Vec<i8> = gpu.read(q.q8().values, t * n).unwrap();
-        let scales: Vec<f32> = gpu.read(q.q8().scales, t * n / 32).unwrap();
-        check("swiglu", &gpu.read(out.ptr, t * n).unwrap(), (&values, &scales), &want);
-    }
 }

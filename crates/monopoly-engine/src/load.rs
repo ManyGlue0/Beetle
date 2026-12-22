@@ -1,0 +1,141 @@
+//! Tensors to the GPU.
+
+use std::cell::RefCell;
+
+use anyhow::{Result, ensure};
+use monopoly_core::{Gguf, Header, TensorInfo, codecs};
+use monopoly_cuda::ops::Matrix;
+use monopoly_cuda::{DevBuf, Gpu};
+
+use crate::network::Shape;
+
+/// What is around the layers of every model.
+pub struct Trunk {
+    /// In pinned RAM, as a step reads one row, unless they are the output matrix too.
+    pub embeddings: Option<Matrix>,
+    pub norm: DevBuf,
+    pub output: Matrix,
+    pub eps: f32,
+}
+
+/// `down(act(gate x) * up x)`.
+pub struct FeedForward {
+    /// The gate's rows and then those of up in one matrix, or two if they have different formats.
+    pub gate_up: Vec<Matrix>,
+    pub down: Matrix,
+}
+
+const EMBEDDINGS: &str = "token_embd.weight";
+const OUTPUT: &str = "output.weight";
+const MIB: usize = 1 << 20;
+
+/// Bytes that some tensors take in VRAM. CUDA rounds large buffers up.
+pub fn room<'a>(tensors: impl Iterator<Item = &'a TensorInfo>) -> usize {
+    let room = |n: usize| if n < MIB { n } else { n + 2 * MIB / 5 };
+    tensors.map(|t| room(t.n_bytes as usize)).sum()
+}
+
+/// Bytes of the model's own tensors that go to VRAM.
+pub(crate) fn vram_bytes(model: &Header, shape: &Shape) -> usize {
+    let tied = model.tensor(OUTPUT).is_none();
+    let drafting = |t: &TensorInfo| shape.drafting.iter().any(|start| t.name.starts_with(start));
+    room(model.tensors.iter().filter(|t| (t.name != EMBEDDINGS || tied) && !drafting(t)))
+}
+
+/// Bytes that stay in RAM.
+pub(crate) fn ram_bytes(model: &Header) -> usize {
+    let embeddings = model.tensor(EMBEDDINGS).filter(|_| model.tensor(OUTPUT).is_some());
+    embeddings.map_or(0, |t| t.n_bytes as usize)
+}
+
+impl Trunk {
+    pub fn embeddings(&self) -> &Matrix {
+        self.embeddings.as_ref().unwrap_or(&self.output)
+    }
+}
+
+/// Reads the tensors of a file.
+pub struct Loader<'a> {
+    pub gpu: &'a Gpu,
+    pub model: &'a Gguf,
+    /// Memory for what is read.
+    read: RefCell<[Vec<u8>; 2]>,
+}
+
+impl<'a> Loader<'a> {
+    pub fn new(gpu: &'a Gpu, model: &'a Gguf) -> Self {
+        Self { gpu, model, read: RefCell::default() }
+    }
+
+    /// The embeddings, the output and the norm before it.
+    pub fn trunk(&self, vocab: usize, width: usize, eps: f32) -> Result<Trunk> {
+        let tied = self.model.tensor(OUTPUT).is_none();
+        let embeddings = if tied { None } else { Some(self.pinned(EMBEDDINGS)?) };
+        if let Some(m) = &embeddings {
+            check(m, vocab, width, EMBEDDINGS)?;
+        }
+        let output = self.quantized(if tied { EMBEDDINGS } else { OUTPUT }, vocab, width)?;
+        Ok(Trunk { embeddings, norm: self.vector("output_norm.weight", width)?, output, eps })
+    }
+
+    /// `n` rows of `k` values.
+    pub fn matrix(&self, name: &str, n: usize, k: usize) -> Result<Matrix> {
+        let t = self.model.require(name)?;
+        let data = &mut self.read.borrow_mut()[0];
+        let matrix = Matrix::upload(self.gpu, t.ty.id(), t.row_len(), self.model.read(t, data)?)?;
+        check(&matrix, n, k, name)?;
+        Ok(matrix)
+    }
+
+    /// A matrix whose kernels only exist for quantized formats here.
+    pub fn quantized(&self, name: &str, n: usize, k: usize) -> Result<Matrix> {
+        let t = self.model.require(name)?;
+        ensure!(!codecs::is_float(t.ty.id()), "{name} is not quantized ({}): use a quantized model", t.ty);
+        self.matrix(name, n, k)
+    }
+
+    pub fn pinned(&self, name: &str) -> Result<Matrix> {
+        let t = self.model.require(name)?;
+        let matrix = Matrix::pin(self.gpu, t.ty.id(), t.row_len(), self.model.data(t))?;
+        self.model.release(t);
+        Ok(matrix)
+    }
+
+    /// Two tensors with `k` values to a row as one matrix, or None if their formats differ.
+    pub fn stacked(&self, names: [&str; 2], rows: [usize; 2], k: usize) -> Result<Option<Matrix>> {
+        let [a, b] = [self.model.require(names[0])?, self.model.require(names[1])?];
+        if a.ty != b.ty {
+            return Ok(None);
+        }
+        for ((t, n), name) in [a, b].into_iter().zip(rows).zip(names) {
+            ensure!(t.n_rows() == n && t.row_len() == k, "{name} has {:?} values, not {k} by {n}", t.dims);
+        }
+        let [first, second] = &mut *self.read.borrow_mut();
+        let pieces = [self.model.read(a, first)?, self.model.read(b, second)?];
+        Matrix::stack(self.gpu, a.ty.id(), k, &pieces).map(Some)
+    }
+
+    /// `n` values as f32: norm weights, biases and conv kernels.
+    pub fn vector(&self, name: &str, n: usize) -> Result<DevBuf> {
+        let t = self.model.require(name)?;
+        ensure!(codecs::is_float(t.ty.id()), "{name}: {} where a float format is expected", t.ty);
+        ensure!(t.n_elements() as usize == n, "{name}: {} values where {n} are expected", t.n_elements());
+        self.gpu.upload(&codecs::dequant_row(t.ty.id(), self.model.data(t), n))
+    }
+
+    /// The feed-forward block of layer `l`, whose tensors have their usual names.
+    pub fn feed_forward(&self, l: usize, width: usize, inner: usize) -> Result<FeedForward> {
+        let [gate, up, down] = ["gate", "up", "down"].map(|s| format!("blk.{l}.ffn_{s}.weight"));
+        let gate_up = match self.stacked([&gate, &up], [inner; 2], width)? {
+            Some(both) => vec![both],
+            None => vec![self.matrix(&gate, inner, width)?, self.matrix(&up, inner, width)?],
+        };
+        Ok(FeedForward { gate_up, down: self.matrix(&down, width, inner)? })
+    }
+}
+
+/// Whether a matrix has the size it should have.
+pub fn check(m: &Matrix, n: usize, k: usize, name: &str) -> Result<()> {
+    ensure!(m.n == n && m.k == k, "{name}: {} rows of {} values where {n} of {k} are expected", m.n, m.k);
+    Ok(())
+}

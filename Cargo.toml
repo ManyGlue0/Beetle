@@ -12,6 +12,7 @@ publish = false
 [workspace.dependencies]
 monopoly-core = { path = "crates/monopoly-core" }
 monopoly-cpu = { path = "crates/monopoly-cpu" }
+monopoly-engine = { path = "crates/monopoly-engine" }
 monopoly-cuda = { path = "crates/monopoly-cuda" }
 monopoly-nvcc = { path = "crates/monopoly-nvcc" }
 monopoly-hub = { path = "crates/monopoly-hub" }

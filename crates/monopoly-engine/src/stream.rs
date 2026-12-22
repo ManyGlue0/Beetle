@@ -5,12 +5,16 @@
 //! far, or from that copy. In a chat the last answer often comes back without its reasoning, or a little different from
 //! how it was written, so the copy is of the state before the reasoning starts, at the end of the prompt.
 
+use std::sync::Arc;
+
 use anyhow::{Context, Result, ensure};
 use monopoly_core::sampling::sample_allowed;
-use monopoly_cuda::DevBuf;
-use monopoly_runtime::{Begun, Drafted, Input, Model, Pace, Rarity, Row, Span};
+use monopoly_core::{Gguf, Tokenizer};
+use monopoly_cuda::{DevBuf, Gpu};
+use monopoly_runtime::{Begun, ChatFormat, Drafted, Input, Model, Pace, Rarity, Row, Span};
 
 use crate::engine::{Engine, Work};
+use crate::network::{Network, Vision};
 use crate::pass::Tokens;
 
 /// How far from the end of a prompt the reasoning can start: what an answer without any begins with is longer.
@@ -34,7 +38,7 @@ pub struct Stream {
     pub pace: Pace,
 }
 
-impl Engine {
+impl<N: Network> Engine<N> {
     /// Start a new sequence.
     pub fn reset(&mut self, stream: usize) -> Result<()> {
         self.settle(stream)?;
@@ -42,17 +46,17 @@ impl Engine {
         state.tokens.clear();
         (state.next, state.copied) = (None, 0);
         if !std::mem::take(&mut state.images).is_empty() {
-            self.state.place_images(&self.gpu, &self.cfg, stream, &[])?;
+            N::Vision::place(&self.gpu, &self.state, stream, &[])?;
         }
         self.leave_step();
         // positions not written yet are never read, so only the recurrent state is cleared
         self.changing(stream).into_iter().try_for_each(|(piece, bytes)| self.gpu.clear_at(piece, bytes))
     }
 
-    /// What every token changes: the recurrent state, and what the drafting head reads with the next token.
+    /// What every token changes, in the model and in the drafter.
     fn changing(&self, stream: usize) -> Vec<(u64, usize)> {
-        let mut pieces = self.state.recurrent(stream);
-        pieces.extend(self.drafting.as_ref().map(|_| self.before(stream)));
+        let mut pieces = self.state.changing(stream);
+        pieces.extend(self.state.changing_of_drafter(stream));
         pieces
     }
 
@@ -143,7 +147,7 @@ impl Engine {
         let reused = self.rewind(s, prompt)?;
         let images: Vec<Span> = prompt.spans().collect();
         if self.streams[s].images != images {
-            self.state.place_images(&self.gpu, &self.cfg, s, &images)?;
+            N::Vision::place(&self.gpu, &self.state, s, &images)?;
             self.streams[s].images = images;
         }
         if reused < prompt.len() {
@@ -165,7 +169,7 @@ impl Engine {
         let token = self.choose(s, row.sampling, row.allowed)?;
         let stream = &mut self.streams[s];
         stream.next = Some(token);
-        stream.rarity = Rarity::of(&stream.tokens, self.cfg.n_vocab);
+        stream.rarity = Rarity::of(&stream.tokens, self.shape.vocab);
         stream.rarity.add(token);
         Ok(Some(Begun { reused, token }))
     }
@@ -182,7 +186,7 @@ impl Engine {
             stream.tokens.push(next);
             tokens.push(next);
         }
-        let (short, gpu, n) = (&self.short, &self.gpu, self.cfg.n_vocab);
+        let (short, gpu, n) = (&self.short, &self.gpu, self.shape.vocab);
         let logits = |i: usize| short.logits.at(i * n * 4);
         gpu.write(short.rows.ptr, &table)?;
         gpu.write(short.scratch.tokens.ptr, &tokens)?;
@@ -194,9 +198,8 @@ impl Engine {
         })?;
 
         for (i, row) in rows.iter().enumerate() {
-            if self.drafting.is_some() {
-                let (before, size) = self.before(row.stream);
-                gpu.copy(before, short.scratch.x.at(i * size), size)?;
+            if let Some(d) = &self.drafting {
+                d.drafter.after(self, row.stream, &short.scratch, i, 1)?;
             }
             let history = &self.streams[row.stream].tokens;
             if row.allowed.is_none() && !row.sampling.is_greedy() {
@@ -220,7 +223,7 @@ impl Engine {
     }
 }
 
-impl Model for Engine {
+impl<N: Network> Model for Engine<N> {
     fn warm(&mut self) -> Result<bool> {
         Ok(false)
     }
@@ -257,7 +260,7 @@ impl Model for Engine {
         ensure!(!prompt.is_empty(), "an empty prompt");
         let context = self.state.positions;
         ensure!(prompt.len() <= context, "the prompt has {} tokens and the context {context}", prompt.len());
-        prompt.check_images(self.images().map(|reader| reader as _))?;
+        prompt.check_images(self.images())?;
         self.settle(s)?;
         self.streams[s].next = None;
         self.try_begin(row, prompt, keep, reading)
@@ -302,5 +305,53 @@ impl Model for Engine {
 
     fn drafted(&mut self, stream: usize) -> Drafted {
         std::mem::take(&mut self.streams[stream].drafted)
+    }
+}
+
+impl<N: Network> monopoly_runtime::Engine for Engine<N> {
+    fn file(&self) -> &Gguf {
+        self.model()
+    }
+
+    fn tokenizer(&self) -> &Arc<Tokenizer> {
+        self.tokenizer()
+    }
+
+    fn chat(&self) -> Result<Arc<dyn ChatFormat>> {
+        self.chat()
+    }
+
+    fn gpu(&self) -> &Gpu {
+        self.gpu()
+    }
+
+    fn drafts(&self) -> usize {
+        self.drafts()
+    }
+
+    fn summary(&self) -> String {
+        let images = if self.images().is_some() { ", takes images" } else { "" };
+        format!("{} KV cache{images}", self.state.kv)
+    }
+
+    fn reset(&mut self, stream: usize) -> Result<()> {
+        self.reset(stream)
+    }
+
+    fn all_logits(&mut self, tokens: &[u32], steps: bool) -> Result<Vec<f32>> {
+        self.reset(0)?;
+        if !steps {
+            return self.prefill_logits(tokens);
+        }
+        let mut all = Vec::new();
+        for &token in tokens {
+            self.step(0, token)?;
+            all.extend(self.logits()?);
+        }
+        Ok(all)
+    }
+
+    fn last_logits(&self) -> Result<Vec<f32>> {
+        self.logits()
     }
 }

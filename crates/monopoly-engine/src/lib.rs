@@ -1,0 +1,33 @@
+//! The engine of models that fit on the GPU, whatever their layers are: it loads and plans, reads prompts in chunks,
+//! writes for several streams at once, records what repeats, and checks drafts. A family describes its sizes (`Config`)
+//! and takes tokens through a layer (`Network`); a model that guesses tokens ahead is a `Drafter`.
+
+mod chain;
+mod draft;
+mod engine;
+mod load;
+mod network;
+mod pass;
+mod plan;
+mod state;
+mod stream;
+
+pub use chain::{Chain, Head};
+pub use draft::Drafter;
+pub use engine::{Engine, Short, Work};
+pub use load::{FeedForward, Loader, Trunk, check, room};
+pub use network::{Config, DrafterShape, Memory, Network, NoVision, Rope, Shape, Vision};
+pub use pass::{After, Pass, Tokens};
+pub use plan::{Options, plan};
+pub use state::{Kept, Scratch, Slots, State};
+
+/// Most streams, and the tokens a short pass has room for at least.
+pub const SHORT: usize = 8;
+
+/// The kernels a family opens its `Gpu` with, besides its own.
+pub fn kernels() -> &'static [&'static [&'static [u8]]] {
+    KERNELS
+}
+
+// KERNELS
+include!(concat!(env!("OUT_DIR"), "/kernels.rs"));
