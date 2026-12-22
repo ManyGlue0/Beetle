@@ -61,6 +61,8 @@ pub struct Answer {
     /// Text that may be the start of a stop string.
     pub held: String,
     pub called: bool,
+    /// It may consist of something else than text: a tool call, or what a constraint asks for.
+    pub free: bool,
     pub finish: Option<&'static str>,
 }
 
@@ -244,6 +246,7 @@ mod tests {
             stop: stop.iter().map(|s| s.to_string()).collect(),
             held: String::new(),
             called: false,
+            free: false,
             finish: None,
         };
         (answer, client)

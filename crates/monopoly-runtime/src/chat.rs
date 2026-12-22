@@ -24,6 +24,15 @@ pub struct Markers {
     pub ends: Vec<u32>,
 }
 
+impl Markers {
+    /// What ends the reasoning early. Without `tools` to call there is nothing but the answer to go on with, so that is
+    /// opened too: a model held back from reasoning might write its thoughts where no part is open.
+    pub fn closing(&self, tools: bool) -> Vec<u32> {
+        let text = self.text.filter(|_| !tools).map(|text| text.open);
+        self.close.iter().copied().chain(text).collect()
+    }
+}
+
 /// The tokens that open and close a part of an answer.
 #[derive(Clone, Copy, Debug)]
 pub struct Block {

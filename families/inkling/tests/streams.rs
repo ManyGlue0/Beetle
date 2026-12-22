@@ -2,7 +2,8 @@
 //!
 //! `INKLING_MODEL=model.gguf cargo test --release -p monopoly-inkling --test streams -- --ignored --nocapture`
 //!
-//! `DRAFTER=path` adds a model that guesses tokens, `CPU_LAYERS=n` leaves the experts of n layers to the CPU.
+//! `DRAFTER=path` adds a model that guesses tokens, `LORA=file` an adapter, and `CPU_LAYERS=n` leaves the experts of n
+//! layers to the CPU.
 
 use std::path::Path;
 
@@ -28,7 +29,9 @@ fn streams_do_not_disturb_each_other() {
     let cpu_layers = std::env::var("CPU_LAYERS").ok().map(|n| n.parse().unwrap());
     let drafter = std::env::var("DRAFTER").ok().map(Into::into);
     let draft = Some(if drafter.is_some() { 3 } else { 0 });
-    let options = Options { context: Some(16384), streams: 3, cpu_layers, drafter, draft, ..Options::default() };
+    let lora = std::env::var("LORA").ok().map(Into::into);
+    let (context, streams) = (Some(16384), 3);
+    let options = Options { context, streams, cpu_layers, drafter, draft, lora, ..Options::default() };
     let mut engine = Engine::load(model, &options, &mut |_, _| {}).unwrap();
     let greedy = Sampling::GREEDY;
 

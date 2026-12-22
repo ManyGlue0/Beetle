@@ -186,12 +186,12 @@ impl Worker<'_> {
             Ok(Next::More) => Some(active),
             Ok(Next::Done) => self.done(stream, active),
             Ok(Next::Close) => {
-                let close = &self.markers.close;
-                active.job.prompt.tokens = [self.model.tokens(stream), &[token], close].concat();
+                let close = self.markers.closing(active.job.answer.free);
+                active.job.prompt.tokens = [self.model.tokens(stream), &[token], &close].concat();
                 active.job.answer.closed = true;
                 // it would open it again right away
                 active.job.sampling.ban = Some(self.markers.think);
-                for &token in close {
+                for token in close {
                     match active.job.answer.push(self.tokenizer, token) {
                         Ok(Next::Done) => return self.done(stream, active),
                         Err(e) => return self.fail(active, &format!("{e:#}")),

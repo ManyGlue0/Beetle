@@ -116,22 +116,39 @@ impl Chat<'_> {
         let mut parser = self.format.parser(&[], self.effort);
         let mut printer = Printer::new();
         let mut ended = false;
-        let mut answer = Vec::new();
-        let done = generate(self.model, &self.read, &self.sampling, usize::MAX, &mut |token| {
-            if STOP.load(Ordering::SeqCst) {
-                return Ok(false);
+        let mut sampling = self.sampling.clone();
+        let done = loop {
+            let (mut answer, mut opened) = (Vec::new(), false);
+            let done = generate(self.model, &self.read, &sampling, usize::MAX, &mut |token| {
+                if STOP.load(Ordering::SeqCst) {
+                    return Ok(false);
+                }
+                for event in parser.push(token) {
+                    ended |= event == Event::End;
+                    printer.print(event)?;
+                }
+                // the next turn starts with the end of this one
+                if !ended {
+                    answer.push(token);
+                }
+                opened = self.effort == Effort::Off && parser.thinking();
+                Ok(!ended && !opened)
+            })?;
+            self.read.extend(answer.into());
+            let markers = self.format.markers();
+            let close = markers.closing(false);
+            if !opened || self.read.len() + close.len() >= self.model.context() {
+                break done;
             }
-            for event in parser.push(token) {
-                ended |= event == Event::End;
-                printer.print(event)?;
+            // models that open their reasoning themselves may do so in spite of the prompt: close it at once, for good
+            for &token in &close {
+                for event in parser.push(token) {
+                    printer.print(event)?;
+                }
             }
-            // the next turn starts with the end of this one
-            if !ended {
-                answer.push(token);
-            }
-            Ok(!ended)
-        })?;
-        self.read.extend(answer.into());
+            self.read.extend(close.into());
+            sampling.ban = Some(markers.think);
+        };
         self.open = parser.open();
         for event in parser.finish() {
             printer.print(event)?;

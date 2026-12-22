@@ -91,7 +91,16 @@ fn effort(body: &Value) -> Result<Option<Effort>> {
     let template = &body["chat_template_kwargs"];
     let named = field(body, "reasoning_effort").or(field(&body["reasoning"], "effort"));
     if let Some(name) = named.or(field(template, "reasoning_effort")) {
-        return Ok(Some(name.as_str().context("reasoning_effort is not text")?.parse().context("reasoning_effort")?));
+        // some clients of Inkling write its efforts as the numbers they stand for
+        return Ok(Some(match name.as_f64() {
+            Some(n) if n == 0.0 => Effort::Off,
+            Some(n) if n > 0.0 && n <= 0.2 => Effort::Low,
+            Some(n) if n > 0.2 && n <= 0.7 => Effort::Medium,
+            Some(n) if n > 0.7 && n <= 0.9 => Effort::High,
+            Some(n) if n > 0.9 && n <= 1.0 => Effort::Xhigh,
+            Some(n) => bail!("reasoning_effort {n} is not between 0 and 1"),
+            None => name.as_str().context("reasoning_effort is not text")?.parse().context("reasoning_effort")?,
+        }));
     }
     Ok(if flag(template, "enable_thinking")? == Some(false) { Some(Effort::Off) } else { None })
 }
@@ -169,7 +178,7 @@ pub fn read(
 
     let (options, format) = (&service.options, &service.format);
     let (markers, n_vocab) = (format.markers(), service.tokenizer.n_vocab());
-    let (mut constraint, mut budget, mut guard) = (None, None, None);
+    let (mut constraint, mut budget, mut guard, mut free) = (None, None, None, false);
     let (prompt, reader) = if chat {
         let messages = list(body, "messages")?.iter().map(Message::from_json).collect::<Result<Vec<_>>>()?;
         ensure!(!messages.is_empty(), "no messages");
@@ -177,6 +186,7 @@ pub fn read(
         let effort = effort(body)?.map_or(format.default_effort(), |e| format.closest_effort(e));
         let thinking = effort != Effort::Off;
         let schema = schema(body)?;
+        free = schema.is_some() || !tools.is_empty();
         ensure!(schema.is_none() || !must_call, "response_format and tool_choice exclude each other here");
         if let Some(schema) = schema {
             let grammars = service.grammars.get_or_init(|| Grammars::new(&service.tokenizer, markers));
@@ -186,7 +196,8 @@ pub fn read(
             constraint = Some(Constraint::call(thinking, markers, n_vocab));
         }
         let limit = count(body, "thinking_token_budget")?.or(count(body, "reasoning_budget")?);
-        budget = limit.or(options.reasoning_budget);
+        // told not to reason, a model that opens its reasoning itself may still do so
+        budget = limit.or(if thinking { options.reasoning_budget } else { Some(0) });
         if options.loop_guard && thinking {
             let given = messages.iter().filter(|m| m.role != Role::Assistant).map(|m| m.text.clone());
             guard = Some(LoopGuard::new(given.chain(tools.iter().map(python_json)).collect::<Vec<_>>().join("\n")));
@@ -221,6 +232,7 @@ pub fn read(
         stop: stop(body)?,
         held: String::new(),
         called: false,
+        free,
         finish: None,
     };
     let form = Form {
@@ -241,9 +253,12 @@ mod tests {
         assert_eq!(get(json!({})), None);
         assert_eq!(get(json!({"reasoning_effort": "none"})), Some(Effort::Off));
         assert_eq!(get(json!({"reasoning": {"effort": "medium"}})), Some(Effort::Medium));
+        assert_eq!(get(json!({"reasoning_effort": 0})), Some(Effort::Off));
+        assert_eq!(get(json!({"reasoning_effort": 0.5})), Some(Effort::Medium));
         assert_eq!(get(json!({"chat_template_kwargs": {"enable_thinking": false}})), Some(Effort::Off));
         assert_eq!(get(json!({"chat_template_kwargs": {"enable_thinking": true}})), None);
         assert!(effort(&json!({"reasoning_effort": "a lot"})).is_err());
+        assert!(effort(&json!({"reasoning_effort": -1})).is_err());
     }
 
     #[test]

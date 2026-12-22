@@ -112,6 +112,13 @@ With a drafter, 3 guesses in each pass:
 - **Formats:** all 13 quantizations tried, from IQ1_S to Q5_K, write the same 128 tokens in both engines.
 - **Images:** the encoder's output for a test image is the same to the last digit printed. A picture of 2560 x 2560
   pixels takes 655 ms, 729 ms in InklingEngine.
+  Through the server, six requests with one or two pictures, a follow-up question and `reasoning_effort: none` get the
+  same answers from both engines when neither drafts. Monopoly also drafts in conversations with pictures, which
+  InklingEngine does not: 130 to 180 tok/s instead of 125.
+- **Several requests** at once write what each writes alone, also with a drafter, an adapter and 4 layers on the CPU
+  together. The one exception found was a choice between two tokens 0.07 apart.
+- **Without reasoning** (`none`, or a closed budget) and without tools to call, Monopoly opens the answer for the model.
+  InklingEngine leaves that to the model, which may then write its thoughts, unseen, where a tool's name would stand.
 
 Training, 8 examples in each step, rank 16:
 
