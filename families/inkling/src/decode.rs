@@ -9,6 +9,7 @@ use monopoly_cuda::{DevBuf, Gpu, args};
 use crate::args::*;
 use crate::config::{CHOSEN, Config, EXPERT, HEADS, HEADS_KV, QUERIES, RELATIVE, TAPS, Visit, WIDTH};
 use crate::format::Format;
+use crate::lora::Target;
 use crate::state::{Scratch, State};
 use crate::weights::{Experts, Layer, Loop, Scale, Table, Weights};
 
@@ -112,7 +113,10 @@ impl Step<'_> {
         let (before_loop, last_pass) = (b.before_loop.ptr, b.last_pass.ptr);
         let kept = Kept { x: b.x.ptr, before_loop, last_pass, blocks: &b.blocks, bytes: ROW };
         let start = blocks.enter(self.cfg, visit, &kept, |from, to| self.copy(from, to))?;
-        let looped = if visit.pass > 0 { Some(w.looped.as_ref().context("no weights for a second pass")?) } else { None };
+        let looped = match visit.pass {
+            0 => None,
+            _ => Some(w.looped.as_ref().context("no weights for a second pass")?),
+        };
         if let Some(l) = looped {
             self.mix(&blocks.last_pass, last_pass, l.query.ptr, 4, b.messages.ptr, None)?;
         }
@@ -131,7 +135,10 @@ impl Step<'_> {
         let sliding = c.sliding[visit.layer];
         let row = |j: usize| (j * ROW) as u64;
         let ptr = |norm: &Option<DevBuf>| norm.as_ref().map(|n| n.ptr).context("a norm is missing");
-        let norms = if sliding { [ptr(&w.norms.all)?; 3] } else { [ptr(&w.norms.q)?, ptr(&w.norms.k)?, ptr(&w.norms.v)?] };
+        let norms = match sliding {
+            true => [ptr(&w.norms.all)?; 3],
+            false => [ptr(&w.norms.q)?, ptr(&w.norms.k)?, ptr(&w.norms.v)?],
+        };
         // the inputs of queries, keys and values, which differ only without a window or in the loop
         let inputs = if sliding { 1 } else { 3 };
         let normed = |j: usize| b.normed.at(j * ROW);
@@ -139,7 +146,8 @@ impl Step<'_> {
         let query = w.attention_query.as_ref().map(|q| q.ptr);
         match (looped, query) {
             (None, Some(query)) => {
-                self.mix(blocks, b.x.ptr, query, inputs, b.mixed.ptr, Some((&norms[..inputs], normed(0), quantized(0))))?;
+                let normed = Some((&norms[..inputs], normed(0), quantized(0)));
+                self.mix(blocks, b.x.ptr, query, inputs, b.mixed.ptr, normed)?;
             }
             (None, None) => {
                 let all: Vec<_> = (0..inputs).map(|j| (b.x.ptr, norms[j], normed(j), quantized(j))).collect();
@@ -165,6 +173,14 @@ impl Step<'_> {
         products.push((&w.k, quantized(k), b.k.ptr));
         products.push((&w.v, quantized(v), b.v.ptr));
         self.products(&products, WIDTH)?;
+        if let Some(adapter) = &self.weights.adapter {
+            let all = [
+                (Target::Queries, quantized(q), b.queries.ptr, 0),
+                (Target::Keys, quantized(k), b.k.ptr, 0),
+                (Target::Values, quantized(v), b.v.ptr, 0),
+            ];
+            adapter.add(self.gpu, visit.layer, 1, &all, WIDTH)?;
+        }
         let taps_at = |i: usize| b.sink.at((HEADS + i * HEADS_KV * TAPS) * 4);
         let mut small = vec![(w.sink.ptr, normed(q), b.sink.ptr, HEADS)];
         let mut taps = [0; 2];
@@ -204,7 +220,11 @@ impl Step<'_> {
                 b.parts_done.ptr, stride, 0i32, kv, 0u64, 0u64, 0u64,
             ],
         )?;
-        self.products(&[(&w.out, attended, b.projected.ptr)], QUERIES)
+        self.products(&[(&w.out, attended, b.projected.ptr)], QUERIES)?;
+        match &self.weights.adapter {
+            Some(a) => a.add(self.gpu, visit.layer, 1, &[(Target::Output, attended, b.projected.ptr, 0)], QUERIES),
+            None => Ok(()),
+        }
     }
 
     /// From the stream to the stream, with the experts' output added.

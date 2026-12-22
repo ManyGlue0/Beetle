@@ -57,7 +57,8 @@ crates/
   monopoly-runtime   planner, generation loop, prompt cache, parallel streams, speculative decoding,
                      the traits a family implements.
   monopoly-server    the OpenAI-compatible API, structured output, access rules.
-  monopoly-hub       model catalogue, downloads, local model lookup.
+  monopoly-hub       model catalogue, downloads of models and datasets, local model lookup.
+  monopoly-train     from data in many forms to examples, and the training loop. The passes are the family's.
   monopoly-families  the list of the families.
   monopoly-cli       the `monopoly` program.
 families/
@@ -99,7 +100,8 @@ uses only these:
 - **`Engine`**: a `Model` with what the programs need besides, such as its tokenizer, a summary of what was loaded where,
   and measurements.
 - **`ChatFormat`**: prompts, reasoning markers and tool calls.
-
+- **`Trainer`**: the passes of a training, for a family that can learn an adapter: `learn` goes through a sequence and
+  back and adds to the gradients, `update` takes a step. Data, order, learning rate and files are `monopoly-train`'s.
 - **`Family::plan`** tells what would go where with so much free memory, before anything is loaded. A family describes
   itself with a `Footprint`, and the planner in `monopoly-runtime` decides.
 
@@ -160,7 +162,7 @@ monopoly list | plan <model> | pack <model>
 - `<model>` is a catalogue name, a folder or a `.gguf` file. The family always comes from the file's metadata, so an
   uncatalogued fine-tune works by path.
 - The same flag means the same thing for every family: `--ctx`, `--kv`, `--vram`, `--ram`, `--draft`, `--parallel`,
-  `--images`, `--lora`, `--host`, `--port`, `--api-key`.
+  `--drafter`, `--images`, `--lora`, `--host`, `--port`, `--api-key`.
 - A flag a family cannot honour is an error naming the family, never silently ignored.
 - Developer tools (`inspect`, `tokenize`, `codecs`, `validate`, kernel benchmarks) sit under `monopoly dev`.
 
@@ -191,7 +193,7 @@ GLM-SSD's benchmark suite, which locks budgets and requires identical tokens bet
    only PCs with too little RAM for it would need; it comes after DeepSeek, the next user of the expert store. And
    Linux was checked in WSL: all tests pass, Qwen4 and GLM run, but the models were on a Windows disk, so the speed of
    the reads is not known.
-6. **Inkling 2.** With the DFlash2 and DSpark drafters, LoRA and training. InklingEngine can be archived.
+6. **Inkling 2.** With the DFlash2 and DSpark drafters, images, LoRA and training. Done; InklingEngine can be archived.
 7. **DeepSeek V4 Flash.** Host side rewritten in Rust. DeepSeek-SSD can be archived.
 8. **A small dense model**, written from the "adding a family" guide alone, to test that the guide and the core hold up.
 

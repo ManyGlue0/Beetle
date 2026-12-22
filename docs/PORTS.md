@@ -95,3 +95,31 @@ With the experts of some layers in RAM, computed by a Ryzen 9 5950X with DDR4-32
 - **Tokens:** the same text as InklingEngine in each case. After the long prompt both write another text with 14 layers
   in RAM than with none, and it is the same other text.
 - **Planner:** `--vram 16`, `12` and `10` keep 3, 10 and 14 layers in RAM and write 72, 45 and 33 tok/s.
+
+With a drafter, 3 guesses in each pass:
+
+| | InklingEngine | Monopoly |
+|---|---|---|
+| DFlash2: 128 tokens of code | 156 tok/s | 156 tok/s |
+| DSpark: 128 tokens of code | 182 tok/s | 177 tok/s |
+| DFlash2: 200 tokens after a prompt of 5344 | 133 tok/s | 133 tok/s |
+| DSpark: 200 tokens after a prompt of 5344 | 157 tok/s | 158 tok/s |
+| LoRA adapter, no drafter: 80 tokens | 114 tok/s | 114 tok/s |
+| LoRA adapter and DFlash2: 80 tokens | 106 tok/s | 105 tok/s |
+
+- **Tokens:** the same text as InklingEngine in each case. With a drafter it can leave the text without one where two
+  tokens are as good as equal, and then both engines leave it at the same place for the same other text.
+- **Formats:** all 13 quantizations tried, from IQ1_S to Q5_K, write the same 128 tokens in both engines.
+- **Images:** the encoder's output for a test image is the same to the last digit printed. A picture of 2560 x 2560
+  pixels takes 655 ms, 729 ms in InklingEngine.
+
+Training, 8 examples in each step, rank 16:
+
+| | InklingEngine | Monopoly |
+|---|---|---|
+| Conversations of about 600 tokens | 536 tok/s, 20.0 GiB | 534 tok/s, 18.9 GiB |
+| Tweets of about 90 tokens | 175 tok/s, 19.2 GiB | 175 tok/s, 18.1 GiB |
+
+- **Adapter:** after 6 steps on conversations it was the same to the last bit. The tweets came out as close to
+  InklingEngine's as two runs of InklingEngine are to each other. Monopoly's runs are now all the same: InklingEngine
+  adds up the size of the gradient in an order that changes from run to run.

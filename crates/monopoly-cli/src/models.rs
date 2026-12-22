@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use monopoly_core::{Header, gib};
 use monopoly_cuda::{Gpu, Limits};
-use monopoly_hub::{Entry, Hub, Name, Quant, RemoteFile};
+use monopoly_hub::{Entry, Hub, Name, Quant, RemoteFile, Repo};
 use monopoly_runtime::{Free, Options, Place};
 
 /// Whether a family runs this architecture.
@@ -73,13 +73,13 @@ pub fn pull(text: &str, folders: &[PathBuf], images: bool, then: Then) -> Result
     let mut folder = folders.first().context("no folder for models")?.clone();
     folder.extend(entry.repo.split('/'));
     let hub = Hub::default();
-    let all = hub.files(&entry.repo)?;
+    let all = hub.files(Repo::model(&entry.repo))?;
     let quants: Vec<Quant> = monopoly_hub::quants(&entry, &all);
     ensure!(!quants.is_empty(), "{} has no GGUF files named {}*", entry.repo, entry.prefix);
     let quant = match name.quant {
         Some(_) => {
             let quant = &quants[name.choose(&quants.iter().map(|q| q.name.as_str()).collect::<Vec<_>>())?];
-            monopoly_families::of(&hub.header(&entry.repo, quant)?)?;
+            monopoly_families::of(&hub.header(Repo::model(&entry.repo), quant)?)?;
             quant
         }
         None => suitable(&hub, &entry, &quants)?,
@@ -102,7 +102,7 @@ pub fn pull(text: &str, folders: &[PathBuf], images: bool, then: Then) -> Result
         std::io::stdin().read_line(&mut answer)?;
         ensure!(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"), "not downloaded");
     }
-    download(&hub, &entry.repo, &files, &folder)?;
+    download(&hub, Repo::model(&entry.repo), &files, &folder)?;
     Ok(Some(folder.join(files[0].path.split('/').collect::<PathBuf>())))
 }
 
@@ -121,7 +121,8 @@ fn suitable<'a>(hub: &Hub, entry: &Entry, quants: &'a [Quant]) -> Result<&'a Qua
     eprintln!("looking for the version that suits this machine, with {:.1} GiB of VRAM free", gib(free.vram));
     // None if it does not run here, else whether the experts are all in VRAM, and whether there are drafts
     let fits = |quant: &Quant| -> Result<Option<(bool, bool)>> {
-        let model: Header = hub.header(&entry.repo, quant).with_context(|| format!("looking at {}", quant.name))?;
+        let model: Header = 
+            hub.header(Repo::model(&entry.repo), quant).with_context(|| format!("looking at {}", quant.name))?;
         let family = monopoly_families::of(&model)?;
         let plan = family.plan(&model, &Options { streams: 1, ..Options::default() }, free);
         Ok(plan.ok().map(|plan| (plan.count(Place::Cpu) + plan.count(Place::Disk) == 0, plan.head)))
@@ -153,7 +154,7 @@ fn encoder(entry: &Entry, files: &[RemoteFile]) -> Result<RemoteFile> {
     named.or_else(any).cloned().with_context(|| format!("{} has no image encoder", entry.repo))
 }
 
-fn download(hub: &Hub, repo: &str, files: &[RemoteFile], folder: &Path) -> Result<()> {
+pub fn download(hub: &Hub, repo: Repo, files: &[RemoteFile], folder: &Path) -> Result<()> {
     let there = |f: &&RemoteFile| std::fs::metadata(folder.join(&f.path)).is_ok_and(|m| m.len() == f.size);
     let missing: u64 = files.iter().filter(|f| !there(f)).map(|f| f.size).sum();
     if missing == 0 {

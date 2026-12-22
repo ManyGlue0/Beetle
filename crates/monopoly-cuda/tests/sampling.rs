@@ -109,7 +109,7 @@ fn checked_drafts_follow_the_cpu_distribution() {
     let (mut first, mut second) = (Vec::new(), Vec::new());
     for seed in 0..6000 {
         gpu.copy(x.ptr, original.ptr, 2 * N * 4).unwrap();
-        let (taken, token) = sampler.check(&gpu, x.ptr, N, &Sampling { seed, ..s }, &history, 2).unwrap();
+        let (taken, token) = sampler.check(&gpu, x.ptr, (N, N), &Sampling { seed, ..s }, &history, 2).unwrap();
         if taken == 1 {
             first.push(order[0] as i32);
             second.push(token as i32);

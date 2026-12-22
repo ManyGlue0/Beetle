@@ -11,11 +11,10 @@ use monopoly_core::{Gguf, Sampling, Tokenizer};
 use monopoly_runtime::{Engine, Input, Model, Options, Row};
 use serde_json::Value;
 
-/// Load a model with its progress on the terminal.
-pub fn load(model: &Path, options: &Options) -> Result<Box<dyn Engine>> {
-    let start = Instant::now();
+/// Load something with its progress on the terminal.
+pub fn with_progress<T>(load: impl FnOnce(&mut dyn FnMut(&str, usize, usize)) -> Result<T>) -> Result<T> {
     let (mut width, shown) = (0, std::io::stderr().is_terminal());
-    let engine = monopoly_families::load(Gguf::open(model)?, options, &mut |what, done, all| {
+    let loaded = load(&mut |what, done, all| {
         let line = format!("loading: {what} {done} of {all}");
         if shown {
             eprint!("\r{line:width$}");
@@ -25,6 +24,13 @@ pub fn load(model: &Path, options: &Options) -> Result<Box<dyn Engine>> {
     if shown {
         eprint!("\r{:width$}\r", "");
     }
+    Ok(loaded)
+}
+
+pub fn load(model: &Path, options: &Options) -> Result<Box<dyn Engine>> {
+    let start = Instant::now();
+    let model = Gguf::open(model)?;
+    let engine = with_progress(|progress| monopoly_families::load(model, options, progress))?;
     let drafts = match engine.drafts() {
         0 => String::new(),
         1 => ", 1 draft per pass".to_owned(),

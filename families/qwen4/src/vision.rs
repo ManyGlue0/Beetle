@@ -11,7 +11,7 @@ use monopoly_core::codecs::{self, F32};
 use monopoly_core::{Gguf, Value};
 use monopoly_cuda::ops::{self, Matrix, Rows};
 use monopoly_cuda::{DevBuf, Gpu, args, as_bytes};
-use monopoly_runtime::{Image, ImageReader, Prepared};
+use monopoly_runtime::{Image, ImageReader, Prepared, Span};
 
 use crate::config::Config;
 
@@ -321,22 +321,6 @@ impl Vision {
         product(second, row(&inner, joined), row(&out, size), tokens)?;
         bias(second, size, tokens, row(&out, size), Activation::None, 0, out.ptr)?;
         gpu.read(out.ptr, tokens * size)
-    }
-}
-
-/// An image in the context of a stream.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Span {
-    /// Its first position; it takes one for each token.
-    pub first: usize,
-    pub columns: usize,
-    pub rows: usize,
-    pub hash: u64,
-}
-
-impl Span {
-    pub fn end(&self) -> usize {
-        self.first + self.columns * self.rows
     }
 }
 

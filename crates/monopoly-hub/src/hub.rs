@@ -24,6 +24,27 @@ pub struct RemoteFile {
     pub sha256: Option<String>,
 }
 
+/// A repository, as it is at some time.
+#[derive(Clone, Copy, Debug)]
+pub struct Repo<'a> {
+    pub dataset: bool,
+    /// `owner/name`.
+    pub name: &'a str,
+    pub revision: &'a str,
+}
+
+impl<'a> Repo<'a> {
+    pub fn model(name: &'a str) -> Self {
+        Self { dataset: false, name, revision: "main" }
+    }
+}
+
+impl std::fmt::Display for Repo<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(self.name)
+    }
+}
+
 /// Hugging Face. The user's token is sent only if the hub refuses a request without one, and never to the servers it
 /// redirects to for the files' content.
 pub struct Hub {
@@ -75,11 +96,20 @@ impl Hub {
     }
 
     /// All files of a repository, in all its folders.
-    pub fn files(&self, repo: &str) -> Result<Vec<RemoteFile>> {
+    pub fn files(&self, repo: Repo) -> Result<Vec<RemoteFile>> {
+        self.files_if_any(repo)?
+            .with_context(|| format!("{repo} does not exist, or needs the token of an account (HF_TOKEN)"))
+    }
+
+    /// None without the repository or the revision, or without access to it.
+    pub(crate) fn files_if_any(&self, repo: Repo) -> Result<Option<Vec<RemoteFile>>> {
         let mut files = Vec::new();
-        let mut url = Some(format!("{}/api/models/{repo}/tree/main?recursive=true&expand=false", self.host));
+        let kind = if repo.dataset { "datasets" } else { "models" };
+        let revision = escape(repo.revision).replace('/', "%2F");
+        let start = format!("{}/api/{kind}/{repo}/tree/{revision}?recursive=true&expand=false", self.host);
+        let mut url = Some(start);
         while let Some(page) = url {
-            let (next, list) = retry(|| {
+            let page = retry(|| {
                 let answer = self.get(&page, None)?;
                 match answer.status().as_u16() {
                     200 => {}
@@ -90,8 +120,8 @@ impl Hub {
                 let text = answer.into_body().with_config().limit(64 << 20).read_to_string()?;
                 Ok(Some((next, serde_json::from_str::<Value>(&text)?)))
             })
-            .with_context(|| format!("listing the files of {repo}"))?
-            .with_context(|| format!("{repo} does not exist, or needs the token of an account (HF_TOKEN)"))?;
+            .with_context(|| format!("listing the files of {repo}"))?;
+            let Some((next, list)) = page else { return Ok(None) };
             for entry in list.as_array().context("the list of files is not a list")? {
                 let path = entry["path"].as_str().unwrap_or_default();
                 if entry["type"] != "file" || !is_safe(path) {
@@ -107,12 +137,27 @@ impl Hub {
             // the next page has to be on the same server
             url = next.filter(|next| next.strip_prefix(&self.host).is_some_and(|rest| rest.starts_with('/')));
         }
-        Ok(files)
+        Ok(Some(files))
+    }
+
+    /// What the hub knows about a dataset; None if it does not exist, or not for this account.
+    pub(crate) fn dataset(&self, id: &str) -> Result<Option<Value>> {
+        let answer = self.get(&format!("{}/api/datasets/{id}", self.host), None)?;
+        match answer.status().as_u16() {
+            200 => {
+                let text = answer.into_body().with_config().limit(64 << 20).read_to_string()?;
+                Ok(Some(serde_json::from_str(&text)?))
+            }
+            401 | 403 | 404 => Ok(None),
+            status => bail!("looking up {id}: HTTP status {status}"),
+        }
     }
 
     /// Where a file's content is: the hub redirects to a server that expects no token.
-    pub(crate) fn locate(&self, repo: &str, path: &str) -> Result<String> {
-        let mut url = format!("{}/{repo}/resolve/main/{}", self.host, escape(path));
+    pub(crate) fn locate(&self, repo: Repo, path: &str) -> Result<String> {
+        let kind = if repo.dataset { "datasets/" } else { "" };
+        let revision = escape(repo.revision).replace('/', "%2F");
+        let mut url = format!("{}/{kind}{repo}/resolve/{revision}/{}", self.host, escape(path));
         for _ in 0..8 {
             let answer = retry(|| {
                 let answer = self.get(&url, Some("bytes=0-0"))?;
@@ -136,7 +181,7 @@ impl Hub {
     }
 
     /// The metadata of a model, and what tensors it has, without downloading it.
-    pub fn header(&self, repo: &str, quant: &Quant) -> Result<Header> {
+    pub fn header(&self, repo: Repo, quant: &Quant) -> Result<Header> {
         let paths = quant.files.iter().map(|f| PathBuf::from(&f.path)).collect();
         let open = |i: usize| {
             let file = &quant.files[i];

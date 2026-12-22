@@ -3,10 +3,11 @@
 use anyhow::{Result, ensure};
 use monopoly_cuda::ops::{GroupBuf, Q8Buf};
 use monopoly_cuda::{DevBuf, Gpu, PerStream};
+use monopoly_runtime::Span;
 
 use crate::config::Config;
 use crate::kv::KvFormats;
-use crate::vision::{Span, rope_places};
+use crate::vision::rope_places;
 
 const F32: usize = size_of::<f32>();
 

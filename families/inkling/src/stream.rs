@@ -8,19 +8,24 @@
 use anyhow::{Context, Result, ensure};
 use monopoly_core::sampling::sample_allowed;
 use monopoly_cuda::DevBuf;
-use monopoly_runtime::{Begun, Drafted, Input, Model, Row};
+use monopoly_runtime::{Begun, Drafted, Input, Model, Row, Span};
 
+use crate::draft::MAX_DRAFT;
 use crate::engine::{Engine, Work};
 
 #[derive(Default)]
 pub struct Stream {
     /// The tokens read.
     pub tokens: Vec<u32>,
+    /// The images among them. When reading was stopped, some can be past the last token.
+    images: Vec<Span>,
     /// The token given last, which is not read yet.
     pub next: Option<u32>,
     /// The copy to come back to, and how many of the tokens it is after; 0: none.
     copy: Option<DevBuf>,
     copied: usize,
+    /// What came of the guesses since the last time that was asked for.
+    pub drafted: Drafted,
 }
 
 impl Engine {
@@ -28,6 +33,7 @@ impl Engine {
     pub fn reset(&mut self, stream: usize) -> Result<()> {
         let state = &mut self.streams[stream];
         state.tokens.clear();
+        state.images.clear();
         (state.next, state.copied) = (None, 0);
         self.leave_step();
         // positions not written yet are never read
@@ -59,7 +65,7 @@ impl Engine {
             offset += bytes;
         }
         state.copied = state.tokens.len();
-        Ok(())
+        self.drafting.as_ref().map_or(Ok(()), |d| d.drafter.save(&self.gpu, stream))
     }
 
     /// Back to the copy.
@@ -72,6 +78,9 @@ impl Engine {
             self.gpu.copy(piece, copy.at(offset), bytes)?;
             offset += bytes;
         }
+        if let Some(d) = &self.drafting {
+            d.drafter.restore(&self.gpu, stream)?;
+        }
         let n = state.copied;
         self.streams[stream].tokens.truncate(n);
         self.logits_of = Some((stream, n));
@@ -80,18 +89,25 @@ impl Engine {
 
     /// Whether a stream can go on from its last token to `prompt`.
     fn goes_on(&self, stream: usize, prompt: &Input) -> bool {
-        let tokens = &self.streams[stream].tokens;
+        let Stream { tokens, images, .. } = &self.streams[stream];
         let n = tokens.len();
         // with nothing left to read, the logits must be there
         let ready = n < prompt.len() || self.logits_of == Some((stream, n));
-        n > 0 && ready && prompt.tokens.starts_with(tokens)
+        n > 0 && ready && prompt.starts_with(tokens, images)
     }
 
     /// Whether it can go on from its copy.
     fn comes_back(&self, stream: usize, prompt: &Input) -> bool {
-        let Stream { tokens, copied, .. } = &self.streams[stream];
-        let kept = *copied > 0 && tokens.len() - copied <= self.state.stays(&self.cfg);
-        kept && prompt.tokens.starts_with(&tokens[..*copied])
+        let Stream { tokens, images, copied, .. } = &self.streams[stream];
+        let kept = *copied > 0 && tokens.len() - copied <= self.stays();
+        kept && prompt.starts_with(&tokens[..*copied], images)
+    }
+
+    /// How many tokens can be read after a copy before it is of no use.
+    fn stays(&self) -> usize {
+        let model = self.state.stays(&self.cfg);
+        // guesses that were taken back have overwritten something too
+        self.drafting.as_ref().map_or(model, |d| model.saturating_sub(MAX_DRAFT).min(d.drafter.stays()))
     }
 
     /// One token of several streams in one pass.
@@ -117,6 +133,11 @@ impl Engine {
             self.logits_after(&pass, b.logits.ptr)?;
             (0..t).try_for_each(|i| self.sampler.greedy(gpu, logits(i), n, b.next.at(i * 4), None))
         })?;
+        if self.drafting.is_some() {
+            for (i, &Row { stream, .. }) in rows.iter().enumerate() {
+                self.run(Work::Remember { row: i, stream }, || self.remember(stream, b.rows.at(i * 8), i, 1))?;
+            }
+        }
         for (i, row) in rows.iter().enumerate() {
             let history = &self.streams[row.stream].tokens;
             let best = row.sampling.is_greedy() && row.sampling.penalized(history).is_empty();
@@ -171,7 +192,10 @@ impl Model for Engine {
         let s = row.stream;
         ensure!(s < self.streams.len(), "there is no stream {s}");
         ensure!(!prompt.is_empty(), "an empty prompt");
-        ensure!(prompt.images.is_empty(), "the model was loaded without its image encoder");
+        prompt.check_images(self.images().map(|reader| reader as _))?;
+        // the last token is read in a step, which takes no embeddings
+        let end = prompt.spans().last().map_or(0, |image| image.end());
+        ensure!(end < prompt.len(), "there is nothing after the last image");
         let context = self.state.positions;
         ensure!(prompt.len() <= context, "the prompt has {} tokens and the context {context}", prompt.len());
         self.streams[s].next = None;
@@ -182,8 +206,12 @@ impl Model for Engine {
             self.restore(s)?;
         }
         let rest = &prompt.tokens[reused..];
-        if !rest.is_empty() && !self.prefill(s, rest, &mut |n| reading(reused + n))? {
-            return Ok(None);
+        self.streams[s].images = prompt.spans().collect();
+        if !rest.is_empty() {
+            let images = self.encode_images(&prompt.images, reused)?;
+            if !self.prefill_with(s, rest, &images, &mut |n| reading(reused + n))? {
+                return Ok(None);
+            }
         }
         if keep && self.streams[s].copied != prompt.len() {
             self.save(s)?;
@@ -204,6 +232,10 @@ impl Model for Engine {
             self.check(s, &[next])?;
         }
         let [row] = rows else { return self.step_together(rows, each) };
+        let k = self.drafts_for(row);
+        if k > 0 {
+            return self.step_drafted(row, k, &mut |token| each(0, token));
+        }
         let next = self.streams[row.stream].next.take().expect("checked above");
         self.step(row.stream, next)?;
         let token = self.choose(row.stream, row.sampling, row.allowed)?;
@@ -212,7 +244,7 @@ impl Model for Engine {
         Ok(())
     }
 
-    fn drafted(&mut self, _: usize) -> Drafted {
-        Drafted::default()
+    fn drafted(&mut self, stream: usize) -> Drafted {
+        std::mem::take(&mut self.streams[stream].drafted)
     }
 }

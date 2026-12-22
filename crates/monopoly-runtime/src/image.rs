@@ -135,6 +135,39 @@ pub struct Placed {
     pub image: Arc<Prepared>,
 }
 
+/// An image in the context of a stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Span {
+    /// Its first position; it takes one for each token.
+    pub first: usize,
+    pub columns: usize,
+    pub rows: usize,
+    pub hash: u64,
+}
+
+impl Span {
+    pub fn end(&self) -> usize {
+        self.first + self.columns * self.rows
+    }
+}
+
+/// The embeddings of an image's tokens.
+pub struct ImageRows {
+    /// The position of the first.
+    pub first: usize,
+    pub values: Vec<f32>,
+}
+
+impl ImageRows {
+    /// The embeddings, of `width` values each, that belong to the `n` positions from `start` on, and how many
+    /// positions after `start` they begin.
+    pub fn within(&self, start: usize, n: usize, width: usize) -> Option<(usize, &[f32])> {
+        let from = start.max(self.first);
+        let to = (start + n).min(self.first + self.values.len() / width);
+        (from < to).then(|| (from - start, &self.values[(from - self.first) * width..(to - self.first) * width]))
+    }
+}
+
 /// What a model reads: tokens and the images among them, in order.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Input {
@@ -190,6 +223,40 @@ impl Input {
         let n = self.tokens.len();
         self.tokens.extend(more.tokens);
         self.images.extend(more.images.into_iter().map(|p| Placed { first: n + p.first, ..p }));
+    }
+
+    /// Where its images are.
+    pub fn spans(&self) -> impl Iterator<Item = Span> {
+        self.images.iter().map(|&Placed { first, ref image }| Span {
+            first,
+            columns: image.columns,
+            rows: image.rows,
+            hash: image.hash,
+        })
+    }
+
+    /// Whether it starts with these tokens. `images` are those among them; some can be past the last token.
+    pub fn starts_with(&self, tokens: &[u32], images: &[Span]) -> bool {
+        // the tokens of all images are the same
+        let known = images.iter().copied().filter(|image| image.first < tokens.len());
+        self.tokens.starts_with(tokens) && known.eq(self.spans().filter(|image| image.first < tokens.len()))
+    }
+
+    /// Whether the images are where it says. `reader`: how the model takes them, if it does.
+    pub fn check_images(&self, reader: Option<&dyn ImageReader>) -> Result<()> {
+        if self.images.is_empty() {
+            return Ok(());
+        }
+        let placeholder = reader.context("the model was loaded without its image encoder")?.placeholder();
+        let mut end = 0;
+        for image in self.spans() {
+            let tokens = self.tokens.get(image.first..image.end());
+            let placeholders = |tokens: &[u32]| tokens.iter().all(|&t| t == placeholder);
+            let ok = image.first >= end && image.end() > image.first && tokens.is_some_and(placeholders);
+            ensure!(ok, "there are no places for the image at token {}", image.first);
+            end = image.end();
+        }
+        Ok(())
     }
 
     pub fn len(&self) -> usize {
@@ -249,5 +316,17 @@ mod tests {
         input.extend(Input::place(&[4, 9], 9, vec![image(1, 1)]).unwrap());
         assert_eq!(input.images.iter().map(|p| (p.first, p.image.hash)).collect::<Vec<_>>(), [(1, 2), (6, 3), (10, 1)]);
         assert!(Input::place(&[1, 9], 9, Vec::new()).is_err());
+
+        let spans: Vec<Span> = input.spans().collect();
+        assert!(input.starts_with(&input.tokens[..8], &spans[..2]) && input.starts_with(&input.tokens[..1], &spans));
+        assert!(!input.starts_with(&input.tokens[..8], &spans[..1]) && !input.starts_with(&[1, 9, 3], &spans));
+        let other = [Span { hash: 7, ..spans[0] }];
+        assert!(!input.starts_with(&input.tokens[..3], &other) && input.starts_with(&input.tokens[..1], &other));
+
+        let rows = ImageRows { first: 10, values: (0..12).map(|i| i as f32).collect() };
+        assert_eq!(rows.within(0, 10, 3), None);
+        assert_eq!(rows.within(8, 4, 3), Some((2, &rows.values[..6])));
+        assert_eq!(rows.within(12, 9, 3), Some((0, &rows.values[6..])));
+        assert_eq!(rows.within(14, 9, 3), None);
     }
 }

@@ -11,6 +11,7 @@ use anyhow::Result;
 use monopoly_core::codecs::{self, Q8_0R};
 use monopoly_cuda::ops::{self, Matrix, Q8, Routed, Rows, SharedExpert, Weights as Rowset};
 use monopoly_cuda::{DevBuf, Gpu, PerStream, args};
+use monopoly_runtime::ImageRows;
 
 use crate::config::Config;
 use crate::offload::{CPU_TOKENS, Offload};
@@ -43,13 +44,6 @@ pub struct Pass<'a> {
     pub rows: Tokens<'a>,
     /// Embeddings that take the place of the tokens', in a pass over a chunk of a prompt.
     pub images: &'a [ImageRows],
-}
-
-/// The embeddings of an image's tokens.
-pub struct ImageRows {
-    /// The position of the first.
-    pub first: usize,
-    pub values: Vec<f32>,
 }
 
 /// Which tokens a pass is over.
@@ -124,11 +118,8 @@ impl Pass<'_> {
         ops::gather_rows(self.gpu, &self.weights.embeddings, self.b.tokens.ptr, self.t, self.b.x.ptr)?;
         let Tokens::Next { first: Some(start), .. } = self.rows else { return Ok(()) };
         for image in self.images {
-            let from = start.max(image.first);
-            let to = (start + self.t).min(image.first + image.values.len() / d);
-            if from < to {
-                let values = &image.values[(from - image.first) * d..(to - image.first) * d];
-                self.gpu.write(at(&self.b.x, (from - start) * d), values)?;
+            if let Some((row, values)) = image.within(start, self.t, d) {
+                self.gpu.write(at(&self.b.x, row * d), values)?;
             }
         }
         Ok(())

@@ -196,6 +196,9 @@ pub struct Prompt {
     pub literal: Vec<Range<usize>>,
     /// The files of the images. The text has a placeholder for each.
     pub images: Vec<Arc<[u8]>>,
+    /// What the model writes itself in every answer, which is what training teaches it. Families without training
+    /// leave it empty.
+    pub answers: Vec<Range<usize>>,
 }
 
 impl Prompt {

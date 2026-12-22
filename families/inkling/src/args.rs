@@ -132,6 +132,24 @@ kernel_args! {
         out: [u64; 4],
         n: i32,
     }
+    /// What a LoRA adapter adds to a product.
+    struct LoraProduct {
+        a: u64,
+        b: u64,
+        values: u64,
+        scales: u64,
+        out: u64,
+        rows: i32,
+        stride: i32,
+    }
+    struct Lora {
+        products: [LoraProduct; 4],
+        room: u64,
+        n: i32,
+        width: i32,
+        rank: i32,
+        scale: f32,
+    }
     /// One matrix of all experts of a layer.
     struct ExpertWeights {
         values: u64,
@@ -146,5 +164,22 @@ kernel_args! {
 impl Mix {
     pub fn quantized(&mut self, q: Q8) {
         (self.values, self.scales) = (q.values, q.scales);
+    }
+}
+
+/// Addresses of the rows that training mixes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct States([u64; 8]);
+
+// SAFETY: laid out as the kernels' `TrPtrs8`
+unsafe impl Param for States {}
+
+impl States {
+    pub fn new(rows: &[u64]) -> anyhow::Result<Self> {
+        let mut all = [0; 8];
+        anyhow::ensure!(rows.len() <= all.len(), "attention over {} blocks, of at most {}", rows.len(), all.len());
+        all[..rows.len()].copy_from_slice(rows);
+        Ok(Self(all))
     }
 }

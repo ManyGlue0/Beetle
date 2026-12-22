@@ -1,18 +1,23 @@
-//! The Inkling family (`inkling2`, `inkling2_loop`): a stack of layers whose middle runs several times per token, joined by
-//! attention over the outputs of earlier blocks.
+//! The Inkling family (`inkling2`, `inkling2_loop`): a stack of layers whose middle runs several times per token,
+//! joined by attention over the outputs of earlier blocks.
 
 mod args;
 pub mod chat;
 pub mod chunk;
 pub mod config;
 pub mod decode;
+mod draft;
+mod drafting;
 mod engine;
 mod family;
 mod format;
 pub mod kv;
+mod lora;
 mod offload;
 pub mod state;
 mod stream;
+mod train;
+pub mod vision;
 pub mod weights;
 
 pub use config::{ARCHITECTURES, Config};

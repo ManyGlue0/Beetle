@@ -1,6 +1,8 @@
 //! Several streams at once, and coming back to an earlier prompt:
 //!
 //! `INKLING_MODEL=model.gguf cargo test --release -p monopoly-inkling --test streams -- --ignored --nocapture`
+//!
+//! `DRAFTER=path` adds a model that guesses tokens, `CPU_LAYERS=n` leaves the experts of n layers to the CPU.
 
 use std::path::Path;
 
@@ -24,7 +26,9 @@ fn streams_do_not_disturb_each_other() {
     let path = std::env::var("INKLING_MODEL").expect("INKLING_MODEL names a GGUF file");
     let model = Gguf::open(Path::new(&path)).unwrap();
     let cpu_layers = std::env::var("CPU_LAYERS").ok().map(|n| n.parse().unwrap());
-    let options = Options { context: Some(16384), streams: 3, cpu_layers, ..Options::default() };
+    let drafter = std::env::var("DRAFTER").ok().map(Into::into);
+    let draft = Some(if drafter.is_some() { 3 } else { 0 });
+    let options = Options { context: Some(16384), streams: 3, cpu_layers, drafter, draft, ..Options::default() };
     let mut engine = Engine::load(model, &options, &mut |_, _| {}).unwrap();
     let greedy = Sampling::GREEDY;
 
@@ -37,9 +41,11 @@ fn streams_do_not_disturb_each_other() {
     let mut write = |stream: usize, prompt: &Input, keep: bool| {
         let begun = engine.begin(row(&greedy, stream), prompt, keep, &mut |_| true).unwrap().unwrap();
         let mut out = vec![begun.token];
-        for _ in 1..N {
-            engine.decode(&[row(&greedy, stream)], &mut |_, t| { out.push(t); true }).unwrap();
+        while out.len() < N {
+            engine.decode(&[row(&greedy, stream)], &mut |_, t| { out.push(t); out.len() < N }).unwrap();
         }
+        let drafted = engine.drafted(stream);
+        println!("stream {stream}: {} reused, {} of {} guesses right", begun.reused, drafted.accepted, drafted.drafts);
         (begun.reused, out)
     };
     let alone = [0, 1, 2].map(|i| write(i, &prompts[i], true).1);

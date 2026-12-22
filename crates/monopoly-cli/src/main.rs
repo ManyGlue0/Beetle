@@ -2,6 +2,7 @@ mod chat;
 mod generate;
 mod models;
 mod npy;
+mod train;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -107,6 +108,9 @@ enum Command {
     },
     /// Show the models on this machine
     List,
+    /// Teach a model a style or a subject from examples. It writes a LoRA adapter, to load with --lora; the model stays
+    /// as it is
+    Train(train::TrainArgs),
     /// Copy the experts of a model that is read from the disk while it runs into one file beside it, from which they
     /// load faster
     Pack {
@@ -189,7 +193,8 @@ struct Load {
     /// Tokens of context; as many as fit if not given
     #[arg(long)]
     ctx: Option<usize>,
-    /// Tokens to guess ahead per pass; Qwen4: 0 to 7, 2 if there is room for the head that guesses; GLM: 0 or 1
+    /// Tokens to guess ahead per pass; Qwen4: 0 to 7, 2 if there is room for the head that guesses; GLM: 0 or 1;
+    /// Inkling: 0 to 7, 3 if there is a model that guesses and room for it
     #[arg(long)]
     draft: Option<usize>,
     /// Tokens of a prompt to process at once: fewer take less memory, more are faster
@@ -216,9 +221,17 @@ struct Special {
     /// Qwen4, Inkling: layers whose experts stay in RAM, for the CPU to compute; as few as needed if not given
     #[arg(long)]
     cpu_layers: Option<usize>,
-    /// Qwen4: take images too, with the encoder in this file (mmproj-*.gguf); the one beside the model if none is named
+    /// Qwen4, Inkling: take images too, with the encoder in this file (mmproj-*.gguf); the one beside the model if none
+    /// is named
     #[arg(long, value_name = "FILE", num_args = 0..=1, require_equals = true)]
     images: Option<Option<PathBuf>>,
+    /// Inkling: the model that guesses tokens, a DSpark file (dspark-*.gguf) or the folder of a DFlash2; the one beside
+    /// the model if none is named
+    #[arg(long, value_name = "PATH")]
+    drafter: Option<PathBuf>,
+    /// Inkling: a LoRA adapter in llama.cpp's GGUF format, which changes how the model writes
+    #[arg(long, value_name = "FILE")]
+    lora: Option<PathBuf>,
     /// GLM: RAM for experts, in GiB; most of what is free if not given
     #[arg(long)]
     ram: Option<f64>,
@@ -254,6 +267,7 @@ impl Load {
             streams: 1,
             vram: self.vram.map(bytes),
             draft: self.draft,
+            drafter: special.drafter.clone(),
             chunk: self.chunk.map(|n| n as usize),
             kv: special.kv.clone(),
             draft_window: special.draft_window,
@@ -262,6 +276,7 @@ impl Load {
             ram: special.ram.map(bytes),
             margin: special.margin,
             images,
+            lora: special.lora.clone(),
             forget: special.forget,
             no_record: special.no_record,
             repeatable: special.repeatable,
@@ -356,6 +371,7 @@ impl Command {
             | Self::Plan { load, .. }
             | Self::Dev(Dev::Logits { load, .. } | Dev::Replay { load, .. }) => Some(&mut load.model),
             Self::Pack { model, .. }
+            | Self::Train(train::TrainArgs { model, .. })
             | Self::Dev(
                 Dev::Render { model, .. }
                 | Dev::Image { model, .. }
@@ -424,6 +440,7 @@ fn main() -> Result<()> {
             models::list(&folders);
             Ok(())
         }
+        Command::Train(args) => train::train(args),
         Command::Pack { model, output } => pack(&model, output),
         Command::Dev(command) => dev(command),
     }
@@ -460,7 +477,8 @@ fn plan(load: &Load, parallel: usize) -> Result<()> {
 
     let size: u64 = model.tensors.iter().map(|t| t.n_bytes).sum();
     let ram = free.ram.map_or(String::new(), |ram| format!(" and {:.1} GiB of RAM", gib(ram)));
-    println!("{} model of {:.1} GiB, with {:.1} GiB of VRAM{ram} free", family.name(), gib(size as usize), gib(free.vram));
+    let (name, size, vram) = (family.name(), gib(size as usize), gib(free.vram));
+    println!("{name} model of {size:.1} GiB, with {vram:.1} GiB of VRAM{ram} free");
     let each = if parallel > 1 { " for each request" } else { "" };
     let drafts = if plan.head { "with the head that guesses tokens" } else { "none" };
     println!("context   {} tokens{each}", plan.context);

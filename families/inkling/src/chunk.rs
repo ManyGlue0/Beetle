@@ -10,6 +10,7 @@ use crate::args::*;
 use crate::config::{CHOSEN, Config, EXPERT, HEAD, HEADS, HEADS_KV, KV, QUERIES, RELATIVE, TAPS, Visit, WIDTH};
 use crate::decode::{Blocks, Kept, ROW, expert_weights};
 use crate::format::Format;
+use crate::lora::Target;
 use crate::offload::CPU_TOKENS;
 use crate::state::{CHUNK, Cache, Scratch, State};
 use crate::weights::{Experts, Layer, Loop, Table, Weights};
@@ -293,7 +294,10 @@ impl Chunk<'_> {
         let (before_loop, last_pass) = (b.before_loop.ptr, b.last_pass.ptr);
         let kept = Kept { x: b.x.ptr, before_loop, last_pass, blocks: &b.blocks, bytes: CHUNK * ROW };
         let start = blocks.enter(self.cfg, visit, &kept, |from, to| self.copy(from, to))?;
-        let looped = if visit.pass > 0 { Some(w.looped.as_ref().context("no weights for a second pass")?) } else { None };
+        let looped = match visit.pass {
+            0 => None,
+            _ => Some(w.looped.as_ref().context("no weights for a second pass")?),
+        };
         if let Some(l) = looped {
             self.mix(&blocks.last_pass, last_pass, l.query.ptr, 4, b.messages.ptr, None)?;
         }
@@ -323,7 +327,10 @@ impl Chunk<'_> {
         let sliding = c.sliding[visit.layer];
         let row = |j: usize| (j * self.bytes()) as u64;
         let ptr = |norm: &Option<DevBuf>| norm.as_ref().map(|n| n.ptr).context("a norm is missing");
-        let norms = if sliding { [ptr(&w.norms.all)?; 3] } else { [ptr(&w.norms.q)?, ptr(&w.norms.k)?, ptr(&w.norms.v)?] };
+        let norms = match sliding {
+            true => [ptr(&w.norms.all)?; 3],
+            false => [ptr(&w.norms.q)?, ptr(&w.norms.k)?, ptr(&w.norms.v)?],
+        };
         // the inputs of queries, keys and values, which differ only without a window or in the loop
         let inputs = if sliding { 1 } else { 3 };
         let normed = |j: usize| b.normed.ptr + row(j);
@@ -331,7 +338,8 @@ impl Chunk<'_> {
         let query = w.attention_query.as_ref().map(|q| q.ptr);
         match (looped, query) {
             (None, Some(query)) => {
-                self.mix(blocks, b.x.ptr, query, inputs, b.mixed.ptr, Some((&norms[..inputs], normed(0), quantized(0))))?;
+                let normed = Some((&norms[..inputs], normed(0), quantized(0)));
+                self.mix(blocks, b.x.ptr, query, inputs, b.mixed.ptr, normed)?;
             }
             (None, None) => {
                 let all: Vec<_> = (0..inputs).map(|j| (b.x.ptr, norms[j], normed(j), quantized(j))).collect();
@@ -359,6 +367,14 @@ impl Chunk<'_> {
         products.push((&w.k, quantized(k), keys, KV));
         products.push((&w.v, quantized(v), values, KV));
         self.products(&products, WIDTH)?;
+        if let Some(adapter) = &self.weights.adapter {
+            let all = [
+                (Target::Queries, quantized(q), b.queries.ptr, QUERY_ROW),
+                (Target::Keys, quantized(k), keys, KV),
+                (Target::Values, quantized(v), values, KV),
+            ];
+            adapter.add(self.gpu, visit.layer, n, &all, WIDTH)?;
+        }
         let taps_at = |i: usize| b.sink.at((HEADS + i * HEADS_KV * TAPS) * F32);
         let mut small = vec![(w.sink.ptr, normed(q), b.sink.ptr, HEADS)];
         if let (false, Some(kt), Some(vt)) = (sliding, &w.k_taps, &w.v_taps) {
@@ -420,7 +436,11 @@ impl Chunk<'_> {
                 ],
             )?;
         }
-        self.products(&[(&w.out, attended, projected, WIDTH)], QUERIES)
+        self.products(&[(&w.out, attended, projected, WIDTH)], QUERIES)?;
+        match &self.weights.adapter {
+            Some(a) => a.add(self.gpu, visit.layer, n, &[(Target::Output, attended, projected, WIDTH)], QUERIES),
+            None => Ok(()),
+        }
     }
 
     /// From the streams to the streams, with the experts' output added.
@@ -592,7 +612,8 @@ impl Chunk<'_> {
         let (at, add) = (self.b.sum_parts.ptr, i32::from(add));
         let (n_i, values_i, over) = (n as i32, values as i32, over as i32);
         let args = args![
-            x.at, x.stride as i32, weights.at, weights.stride as i32, i32::from(weights.f16), out, values_i, scales, add,
+            x.at, x.stride as i32, weights.at, weights.stride as i32, i32::from(weights.f16), out, values_i, scales,
+            add,
             n_i, values_i, over, at,
         ];
         gpu.launch("ink_sgemm", (values.div_ceil(64), n.div_ceil(64), parts), 256, args)?;

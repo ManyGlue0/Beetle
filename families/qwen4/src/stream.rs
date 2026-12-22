@@ -7,12 +7,11 @@
 use anyhow::{Context, Result, ensure};
 use monopoly_core::sampling::sample_allowed;
 use monopoly_cuda::DevBuf;
-use monopoly_runtime::{Begun, Drafted, ImageReader, Input, Model, Placed, Row};
+use monopoly_runtime::{Begun, Drafted, Input, Model, Row, Span};
 
 use crate::draft::Rarity;
 use crate::engine::{Engine, Work};
 use crate::pass::Tokens;
-use crate::vision::Span;
 
 #[derive(Default)]
 pub struct Stream {
@@ -29,15 +28,6 @@ pub struct Stream {
     copied: usize,
     pub drafted: Drafted,
     pub rarity: Rarity,
-}
-
-fn spans(prompt: &Input) -> impl Iterator<Item = Span> {
-    prompt.images.iter().map(|Placed { first, image }| Span {
-        first: *first,
-        columns: image.columns,
-        rows: image.rows,
-        hash: image.hash,
-    })
 }
 
 impl Engine {
@@ -102,9 +92,7 @@ impl Engine {
     /// Whether the first `n` tokens of a stream, of which there are some, are the first ones of `prompt`.
     fn agrees(&self, stream: usize, n: usize, prompt: &Input) -> bool {
         let Stream { tokens, images, .. } = &self.streams[stream];
-        // the tokens of all images are the same
-        let known = images.iter().copied().filter(|image| image.first < n);
-        n > 0 && prompt.tokens.starts_with(&tokens[..n]) && known.eq(spans(prompt).filter(|image| image.first < n))
+        n > 0 && prompt.starts_with(&tokens[..n], images)
     }
 
     /// Whether a stream can go on from its last token to `prompt`.
@@ -126,23 +114,6 @@ impl Engine {
         }
         self.reset(stream)?;
         Ok(0)
-    }
-
-    /// Whether the images of a prompt are where it says.
-    fn check_images(&self, prompt: &Input) -> Result<()> {
-        if prompt.images.is_empty() {
-            return Ok(());
-        }
-        let reader = self.images().context("the model was loaded without its image encoder")?;
-        let mut end = 0;
-        for image in spans(prompt) {
-            let tokens = prompt.tokens.get(image.first..image.end());
-            let placeholders = |tokens: &[u32]| tokens.iter().all(|&t| t == reader.placeholder());
-            let ok = image.first >= end && image.end() > image.first && tokens.is_some_and(placeholders);
-            ensure!(ok, "there are no places for the image at token {}", image.first);
-            end = image.end();
-        }
-        Ok(())
     }
 
     /// One token of several streams in one pass.
@@ -235,11 +206,11 @@ impl Model for Engine {
         ensure!(!prompt.is_empty(), "an empty prompt");
         let context = self.state.positions;
         ensure!(prompt.len() <= context, "the prompt has {} tokens and the context {context}", prompt.len());
-        self.check_images(prompt)?;
+        prompt.check_images(self.images().map(|reader| reader as _))?;
         self.settle(s)?;
         self.streams[s].next = None;
         let reused = self.rewind(s, prompt)?;
-        let images: Vec<Span> = spans(prompt).collect();
+        let images: Vec<Span> = prompt.spans().collect();
         if self.streams[s].images != images {
             self.state.place_images(&self.gpu, &self.cfg, s, &images)?;
             self.streams[s].images = images;

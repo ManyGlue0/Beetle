@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
@@ -10,15 +11,20 @@ use monopoly_core::sampling::{Sampling, sample_allowed};
 use monopoly_core::{Gguf, Header, Tokenizer};
 use monopoly_cuda::sampler::Sampler;
 use monopoly_cuda::{DevBuf, Gpu, Graph, Limits};
-use monopoly_runtime::{Footprint, Free, Place, Plan, Wishes};
+use monopoly_runtime::{Footprint, Free, ImageRows, Place, Placed, Plan, Wishes};
 
+use crate::chat::image_token;
 use crate::chunk::{Chunk, FEW, Room};
-use crate::config::Config;
-use crate::decode::{Step, soft_cap};
+use crate::config::{Config, WIDTH};
+use crate::decode::{ROW, Step, soft_cap};
+use crate::draft::{MAX_DRAFT, Size};
+use crate::drafting::{DRAFTS, Drafting, history_bytes};
 use crate::kv::KvFormats;
+use crate::lora::{self, Adapter};
 use crate::offload::{Offload, group_bytes};
 use crate::state::{CHUNK, Scratch, State};
 use crate::stream::Stream;
+use crate::vision::{self, Reader, Vision};
 use crate::weights::{Weights, expert_bytes};
 
 const MIB: usize = 1 << 20;
@@ -37,6 +43,14 @@ pub struct Options {
     pub vram: Option<usize>,
     /// Layers whose experts stay in RAM; as few as possible if not given.
     pub cpu_layers: Option<usize>,
+    /// The file or folder of a model that guesses tokens.
+    pub drafter: Option<PathBuf>,
+    /// Tokens to guess per pass, up to 7. If not given, 3 if the drafter fits besides the model.
+    pub draft: Option<usize>,
+    /// The file with the image encoder; without it there are no images.
+    pub images: Option<PathBuf>,
+    /// A LoRA adapter's file.
+    pub lora: Option<PathBuf>,
     /// Record the passes that are repeated and replay them. Without, every kernel is launched on its own.
     pub record: bool,
 }
@@ -44,7 +58,19 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         let kv = KvFormats::default();
-        Self { context: None, kv, streams: 1, chunk: None, vram: None, cpu_layers: None, record: true }
+        Self {
+            context: None,
+            kv,
+            streams: 1,
+            chunk: None,
+            vram: None,
+            cpu_layers: None,
+            drafter: None,
+            images: None,
+            lora: None,
+            draft: None,
+            record: true,
+        }
     }
 }
 
@@ -53,8 +79,16 @@ impl Default for Options {
 pub(crate) enum Work {
     /// A step of a stream.
     Step(usize),
+    /// The same with a drafter.
+    Noted(usize),
     /// One token of so many streams each.
     Together(usize),
+    /// The drafter takes in one of these tokens, of a stream.
+    Remember { row: usize, stream: usize },
+    /// `k` guesses for a stream, and a pass over them and the token before.
+    Drafted { stream: usize, k: usize },
+    /// Only the first `n` tokens of that pass stay.
+    Keep { stream: usize, n: usize },
 }
 
 /// For passes over one token of several streams.
@@ -80,7 +114,9 @@ pub struct Engine {
     /// The stream and the number of tokens they belong to.
     pub(crate) logits_of: Option<(usize, usize)>,
     pub(crate) state: State,
-    weights: Weights,
+    pub(crate) drafting: Option<Drafting>,
+    vision: Option<Vision>,
+    pub(crate) weights: Weights,
     pub(crate) gpu: Gpu,
     pub(crate) cfg: Config,
     model: Gguf,
@@ -98,7 +134,9 @@ pub struct Engine {
 impl Options {
     fn wishes(&self) -> Wishes {
         let &Self { context, chunk, cpu_layers, .. } = self;
-        Wishes { context, chunk, head: Some(false), cpu_layers, ram: None }
+        // without a drafter or a wish for one, the plan is made without
+        let head = if self.drafter.is_none() { Some(false) } else { self.draft.map(|n| n > 0) };
+        Wishes { context, chunk, head, cpu_layers, ram: None }
     }
 }
 
@@ -107,6 +145,12 @@ fn footprint<'a>(model: &'a Header, cfg: &'a Config, options: &Options) -> Resul
     let &Options { kv, streams, .. } = options;
     ensure!(options.chunk.is_none_or(|n| (1..=CHUNK).contains(&n)), "chunks have 1 to {CHUNK} tokens");
     ensure!((1..=FEW).contains(&streams), "{streams} streams (1 to {FEW} are supported)");
+    ensure!(options.draft.is_none_or(|n| n <= MAX_DRAFT), "at most {MAX_DRAFT} tokens are guessed at once");
+    ensure!(
+        options.draft.is_none_or(|n| n == 0) || options.drafter.is_some(),
+        "there is no model that guesses tokens beside this one; name it with --drafter"
+    );
+    let drafter = options.drafter.as_deref().map(Size::of).transpose()?;
     let context = options.context.unwrap_or(1);
     ensure!((1..=cfg.context_length).contains(&context), "the model's context has {} tokens", cfg.context_length);
     let experts: Vec<usize> = (0..cfg.n_layer).map(|l| expert_bytes(model, l)).collect();
@@ -117,7 +161,11 @@ fn footprint<'a>(model: &'a Header, cfg: &'a Config, options: &Options) -> Resul
     order.sort_by_key(|&l| (cfg.looped.contains(&l), Reverse(experts[l]), Reverse(l)));
     Ok(Footprint {
         experts,
-        rest: Box::new(move |context, _, _| others + reserve() + streams * State::bytes_per_stream(cfg, kv, context)),
+        rest: Box::new(move |context, _, head| {
+            let drafter = drafter.as_ref().filter(|_| head);
+            let drafter = drafter.map_or(0, |d| d.bytes(context, streams) + history_bytes(cfg));
+            others + reserve() + drafter + streams * State::bytes_per_stream(cfg, kv, context)
+        }),
         ram: 0,
         chunks: [CHUNK; 2],
         longest: cfg.context_length,
@@ -129,7 +177,10 @@ fn footprint<'a>(model: &'a Header, cfg: &'a Config, options: &Options) -> Resul
 
 /// How a model is loaded with so much free memory.
 pub(crate) fn plan(model: &Header, cfg: &Config, options: &Options, free: Free) -> Result<Plan> {
-    let vram = free.vram.min(options.vram.unwrap_or(usize::MAX));
+    let images = options.images.as_deref().map(vision::bytes).transpose()?.unwrap_or(0);
+    let adapter = options.lora.as_deref().map(|path| lora::File::open(path, model)).transpose()?;
+    let beside = images + adapter.map_or(0, |a| a.bytes());
+    let vram = free.vram.min(options.vram.unwrap_or(usize::MAX)).saturating_sub(beside);
     footprint(model, cfg, options)?.plan(&options.wishes(), Free { vram, ..free })
 }
 
@@ -143,9 +194,16 @@ impl Engine {
         // On Windows an allocation past the VRAM does not fail but moves memory to RAM, and everything gets slow.
         let vram = gpu.free_vram()?.min(gpu.vram().remaining());
         let free = Free { vram, ram: monopoly_cpu::free_ram() };
-        let Plan { context, chunk, places, .. } = footprint(&model, &cfg, options)?.plan(&options.wishes(), free)?;
-        let weights = Weights::load(&gpu, &model, &cfg, &places, &mut |done| progress(done, cfg.n_layer))?;
+        let Plan { context, chunk, places, head, .. } = plan(&model, &cfg, options, free)?;
+        let mut weights = Weights::load(&gpu, &model, &cfg, &places, &mut |done| progress(done, cfg.n_layer))?;
+        let adapter = options.lora.as_deref().map(|path| lora::File::open(path, &model)).transpose()?;
+        weights.adapter = adapter.map(|file| Adapter::load(&gpu, &cfg, file)).transpose()?;
         gpu.sync()?;
+        let drafter = options.drafter.as_deref().filter(|_| head);
+        let count = options.draft.unwrap_or(DRAFTS);
+        let drafting = drafter.map(|path| Drafting::load(&gpu, path, &cfg, count, context, streams)).transpose()?;
+        let encoder = options.images.as_deref();
+        let vision = encoder.map(|path| Vision::load(&gpu, path, image_token(&tokenizer)?)).transpose()?;
         let single = Scratch::new(&gpu, &cfg)?;
         Ok(Self {
             graphs: RefCell::default(),
@@ -161,6 +219,8 @@ impl Engine {
             next: gpu.alloc(4)?,
             logits_of: None,
             state: State::new(&gpu, &cfg, kv, context, streams)?,
+            drafting,
+            vision,
             weights,
             gpu,
             cfg,
@@ -191,6 +251,16 @@ impl Engine {
         &self.tokenizer
     }
 
+    /// The name of the LoRA adapter, if there is one.
+    pub fn adapter(&self) -> Option<&str> {
+        self.weights.adapter.as_ref().map(|a| a.name.as_str())
+    }
+
+    /// How images are prepared, if the encoder is loaded.
+    pub fn images(&self) -> Option<&Reader> {
+        self.vision.as_ref().map(|v| &v.reader)
+    }
+
     /// Process `tokens` as the next ones of a stream: all but the last in chunks, and that as a step, after which the
     /// next one can be chosen. `reading` is called with the number of tokens done; when it returns false, the rest is
     /// left out, and so is this function's result.
@@ -200,11 +270,22 @@ impl Engine {
         tokens: &[u32],
         reading: &mut dyn FnMut(usize) -> bool,
     ) -> Result<bool> {
+        self.prefill_with(stream, tokens, &[], reading)
+    }
+
+    /// `prefill` with the embeddings of the images among the tokens.
+    pub(crate) fn prefill_with(
+        &mut self,
+        stream: usize,
+        tokens: &[u32],
+        images: &[ImageRows],
+        reading: &mut dyn FnMut(usize) -> bool,
+    ) -> Result<bool> {
         self.check(stream, tokens)?;
         let (&last, before) = tokens.split_last().expect("checked above");
         let mut done = 0;
         for chunk in before.chunks(self.chunk) {
-            self.read_chunk(stream, chunk)?;
+            self.read_chunk(stream, chunk, images)?;
             done += chunk.len();
             if !reading(done) {
                 return Ok(false);
@@ -215,11 +296,28 @@ impl Engine {
     }
 
     /// Run the next tokens of a stream through the layers as a chunk.
-    fn read_chunk(&mut self, stream: usize, tokens: &[u32]) -> Result<()> {
+    fn read_chunk(&mut self, stream: usize, tokens: &[u32], images: &[ImageRows]) -> Result<()> {
         self.leave_step();
-        self.room.set(&self.gpu, tokens, self.streams[stream].tokens.len())?;
+        let start = self.streams[stream].tokens.len();
+        self.room.set(&self.gpu, tokens, start)?;
         self.streams[stream].tokens.extend_from_slice(tokens);
-        self.pass(stream, tokens.len(), None).run()
+        let pass = self.pass(stream, tokens.len(), None);
+        pass.embed()?;
+        for (row, values) in images.iter().filter_map(|image| image.within(start, tokens.len(), WIDTH)) {
+            self.gpu.write(self.room.x.at(row * ROW), values)?;
+        }
+        pass.layers()?;
+        self.remember(stream, self.room.first.ptr, 0, tokens.len())
+    }
+
+    /// The embeddings of the images of a prompt that are not wholly within its first `known` tokens.
+    pub(crate) fn encode_images(&self, images: &[Placed], known: usize) -> Result<Vec<ImageRows>> {
+        let new = images.iter().filter(|p| p.first + p.image.tokens() > known);
+        let encode = |p: &Placed| {
+            let vision = self.vision.as_ref().context("the model was loaded without its image encoder")?;
+            Ok(ImageRows { first: p.first, values: vision.encode(&self.gpu, &p.image)? })
+        };
+        new.map(encode).collect()
     }
 
     /// The logits after every one of the next tokens of the first stream, one row after the other.
@@ -229,7 +327,7 @@ impl Engine {
         let logits = self.gpu.alloc(size.min(tokens.len()) * self.cfg.n_vocab * 4)?;
         let mut all = Vec::with_capacity(tokens.len() * self.cfg.n_tokens);
         for chunk in tokens.chunks(size) {
-            self.read_chunk(0, chunk)?;
+            self.read_chunk(0, chunk, &[])?;
             self.logits_after(&self.pass(0, chunk.len(), None), logits.ptr)?;
             for i in 0..chunk.len() {
                 all.extend(self.gpu.read::<f32>(logits.at(i * self.cfg.n_vocab * 4), self.cfg.n_tokens)?);
@@ -242,6 +340,9 @@ impl Engine {
     /// Process one token as the next one of a stream.
     pub fn step(&mut self, stream: usize, token: u32) -> Result<()> {
         self.check(stream, &[token])?;
+        if self.drafting.is_some() {
+            return self.step_noted(stream, token);
+        }
         let position = self.streams[stream].tokens.len();
         self.streams[stream].tokens.push(token);
         let staged = self.stepped == Some(stream) && self.staged == Some(token);
@@ -331,7 +432,8 @@ impl Engine {
     /// The tokens in `room`: the next `n` of a stream, or one each of those in the table `streams`.
     pub(crate) fn pass(&self, stream: usize, n: usize, streams: Option<u64>) -> Chunk<'_> {
         let Self { gpu, cfg, weights, state, room: b, .. } = self;
-        Chunk { gpu, cfg, weights, state, b, n, stream, streams, history: None, taps: None }
+        let taps = self.drafting.as_ref().map(|d| d.drafter.taps());
+        Chunk { gpu, cfg, weights, state, b, n, stream, streams, history: None, taps }
     }
 
     /// The logits after every token of a pass.

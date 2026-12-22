@@ -20,4 +20,6 @@
 #include "prefill_ops.part.cuh"
 #include "quant_gen.part.cuh"
 #include "sample.part.cuh"
+#include "train_gemm.part.cuh"
+#include "train_ops.part.cuh"
 #include "vision.part.cuh"

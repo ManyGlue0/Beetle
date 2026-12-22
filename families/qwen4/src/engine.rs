@@ -11,14 +11,14 @@ use monopoly_core::sampling::{Sampling, sample_allowed};
 use monopoly_core::{Gguf, Header, Tokenizer};
 use monopoly_cuda::sampler::Sampler;
 use monopoly_cuda::{DevBuf, Gpu, Graph, Limits};
-use monopoly_runtime::{Footprint, Free, Place, Placed, Plan, Wishes};
+use monopoly_runtime::{Footprint, Free, ImageRows, Place, Placed, Plan, Wishes};
 
 use crate::chat::Chat;
 use crate::config::Config;
 use crate::draft::Drafting;
 use crate::kv::KvFormats;
 use crate::offload::{self, CPU_TOKENS, Offload};
-use crate::pass::{ImageRows, Pass, Tokens};
+use crate::pass::{Pass, Tokens};
 use crate::state::{Scratch, Shape, State};
 use crate::stream::Stream;
 use crate::vision::{Reader, Vision};
@@ -260,7 +260,8 @@ impl Engine {
             }
             None => None,
         };
-        let state = State::new(&gpu, &cfg, Shape { kv, positions, streams, head, window: options.draft_window.unwrap_or(0) })?;
+        let window = options.draft_window.unwrap_or(0);
+        let state = State::new(&gpu, &cfg, Shape { kv, positions, streams, head, window })?;
         let batches = weights.batches();
         ensure!(batches || vision.is_none(), "images need formats with batched kernels, which not all weights have");
         Ok(Self {

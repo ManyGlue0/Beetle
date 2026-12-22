@@ -14,7 +14,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use sha2::{Digest, Sha256};
 
 use crate::disk::{set_sparse, write_at};
-use crate::hub::{Hub, RemoteFile, fill};
+use crate::hub::{Hub, RemoteFile, Repo, fill};
 
 const CHUNK: u64 = 8 << 20;
 const CONNECTIONS: usize = 16;
@@ -68,7 +68,7 @@ fn range(chunk: usize, size: u64) -> (u64, u64) {
 impl Hub {
     /// Download files of a repository into `folder`, those that are there already excepted. `done` counts the bytes
     /// that are there, up to the sum of the sizes; what then remains is to check the last file.
-    pub fn download(&self, repo: &str, files: &[RemoteFile], folder: &Path, done: &AtomicU64) -> Result<()> {
+    pub fn download(&self, repo: Repo, files: &[RemoteFile], folder: &Path, done: &AtomicU64) -> Result<()> {
         std::thread::scope(|scope| {
             let mut checks = Vec::new();
             for file in files {
@@ -87,7 +87,7 @@ impl Hub {
         })
     }
 
-    fn fetch(&self, repo: &str, file: &RemoteFile, target: &Path, done: &AtomicU64) -> Result<()> {
+    fn fetch(&self, repo: Repo, file: &RemoteFile, target: &Path, done: &AtomicU64) -> Result<()> {
         std::fs::create_dir_all(target.parent().context("a file without a folder")?)?;
         let chunks = Chunks::open(target, file);
         let part = OpenOptions::new().write(true).create(true).truncate(false).open(beside(target, ".part"))?;
@@ -129,7 +129,7 @@ impl Hub {
 
 struct Source<'a> {
     hub: &'a Hub,
-    repo: &'a str,
+    repo: Repo<'a>,
     file: &'a RemoteFile,
     /// Where the content is now: such addresses expire.
     url: RwLock<String>,
@@ -228,10 +228,12 @@ mod tests {
                     let mut lines = BufReader::new(stream.try_clone().unwrap()).lines().map_while(Result::ok);
                     let request = lines.next().unwrap_or_default();
                     let head: Vec<String> = lines.take_while(|l| !l.is_empty()).collect();
-                    let range = head.iter().find_map(|l| l.to_lowercase().strip_prefix("range: bytes=").map(String::from));
+                    let range = |l: &String| l.to_lowercase().strip_prefix("range: bytes=").map(String::from);
+                    let range = head.iter().find_map(range);
                     let mut stream = stream;
                     let mut answer = |status: &str, headers: &str, body: &[u8], len: usize| {
-                        let head = format!("HTTP/1.1 {status}\r\n{headers}Content-Length: {len}\r\nConnection: close\r\n\r\n");
+                        let end = format!("Content-Length: {len}\r\nConnection: close\r\n\r\n");
+                        let head = format!("HTTP/1.1 {status}\r\n{headers}{end}");
                         let _ = stream.write_all(head.as_bytes()).and_then(|()| stream.write_all(body));
                     };
                     if request.contains("/api/models/") {
@@ -264,13 +266,15 @@ mod tests {
         let content: Vec<u8> = (0..CHUNK as usize * 2 + 12345).map(|i| (i * i >> 7) as u8).collect();
         let (content, broken) = (Arc::new(content), Arc::new(AtomicBool::new(true)));
         let hub = Hub::at(&serve(content.clone(), 3 << 20, broken.clone()));
-        let files = hub.files("some/one").unwrap();
+        let files = hub.files(Repo::model("some/one")).unwrap();
         assert_eq!(files.len(), 1); // the one outside of the folder is left out
         let folder = std::env::temp_dir().join(format!("monopoly-hub-{}", std::process::id()));
         let target = folder.join("q/a.gguf");
 
         // only the first chunk arrives
-        let first = Source { hub: &hub, repo: "some/one", file: &files[0], url: RwLock::new(hub.locate("some/one", "q/a.gguf").unwrap()) };
+        let repo = Repo::model("some/one");
+        let url = RwLock::new(hub.locate(repo, "q/a.gguf").unwrap());
+        let first = Source { hub: &hub, repo, file: &files[0], url };
         std::fs::create_dir_all(target.parent().unwrap()).unwrap();
         let part = File::create(beside(&target, ".part")).unwrap();
         part.set_len(files[0].size).unwrap();
@@ -285,7 +289,7 @@ mod tests {
         // the rest does later
         broken.store(false, Relaxed);
         let done = AtomicU64::new(0);
-        hub.download("some/one", &files, &folder, &done).unwrap();
+        hub.download(repo, &files, &folder, &done).unwrap();
         assert_eq!(done.into_inner(), files[0].size);
         assert!(std::fs::read(&target).unwrap() == *content);
         assert!(!beside(&target, ".part").exists() && !beside(&target, ".chunks").exists());
@@ -293,7 +297,7 @@ mod tests {
         // a file with other content than the hub says does not get its name
         std::fs::remove_file(&target).unwrap();
         let wrong = [RemoteFile { sha256: Some("00".into()), ..files[0].clone() }];
-        assert!(hub.download("some/one", &wrong, &folder, &AtomicU64::new(0)).is_err());
+        assert!(hub.download(repo, &wrong, &folder, &AtomicU64::new(0)).is_err());
         assert!(!target.exists());
         std::fs::remove_dir_all(&folder).unwrap();
     }

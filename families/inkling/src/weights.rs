@@ -12,6 +12,7 @@ use monopoly_runtime::Place;
 
 use crate::config::{Config, EXPERT, HEADS, HEADS_KV, KV, QUERIES, RELATIVE, TAPS, WIDTH};
 use crate::format::{Format, split};
+use crate::lora::Adapter;
 use crate::offload::{Desk, Offload};
 
 /// Bytes after a matrix that is laid out as in the file: kernels read it in words, past the end of the last block.
@@ -128,6 +129,8 @@ pub struct Weights {
     pub layers: Vec<Layer>,
     /// For the layers whose experts are in RAM, if there are any.
     pub offload: Option<Offload>,
+    /// Changes what some of the projections above give.
+    pub adapter: Option<Adapter>,
 }
 
 pub const EMBEDDINGS: &str = "token_embd.weight";
@@ -162,7 +165,17 @@ impl Weights {
         }
         ensure!(layers.len() == cfg.n_layer, "places for {} of {} layers", layers.len(), cfg.n_layer);
         let offload = desk.map(|desk| Offload::new(gpu, cfg, &layers, desk)).transpose()?;
-        Ok(Self { embeddings, embeddings_format, embeddings_norm, output, output_norm, output_query, layers, offload })
+        Ok(Self {
+            embeddings,
+            embeddings_format,
+            embeddings_norm,
+            output,
+            output_norm,
+            output_query,
+            layers,
+            offload,
+            adapter: None,
+        })
     }
 }
 
@@ -294,7 +307,8 @@ impl<'a> Loader<'a> {
         for &(name, rows) in all {
             let t = self.model.require(name)?;
             check(t, rows, k)?;
-            ensure!(tensors.first().is_none_or(|f: &&TensorInfo| f.ty == t.ty), "{name}: not in the format of its pair");
+            let same = tensors.first().is_none_or(|f: &&TensorInfo| f.ty == t.ty);
+            ensure!(same, "{name}: not in the format of its pair");
             tensors.push(t);
         }
         let format = match Format::of(tensors[0].ty.id()) {
@@ -373,7 +387,8 @@ impl<'a> Loader<'a> {
         let optional = |s: &str, n: usize| self.optional(&name(s), n);
         let matrix = |s: &str, rows: usize, k: usize| self.matrix(&name(s), rows, k);
 
-        let queries = [("attn_q.weight", QUERIES), ("attn_rel.weight", HEADS * RELATIVE), ("attn_gate.weight", QUERIES)];
+        let queries =
+            [("attn_q.weight", QUERIES), ("attn_rel.weight", HEADS * RELATIVE), ("attn_gate.weight", QUERIES)];
         let tensors = queries.map(|(s, _)| self.model.require(&name(s)));
         let [q, relative, gate] = tensors;
         let tensors = [q?, relative?, gate?];
@@ -385,7 +400,8 @@ impl<'a> Loader<'a> {
         };
 
         let taps = HEADS_KV * TAPS;
-        let small = [("attn_sink_proj.weight", HEADS), ("attn_k_conv_proj.weight", taps), ("attn_v_conv_proj.weight", taps)];
+        let small =
+            [("attn_sink_proj.weight", HEADS), ("attn_k_conv_proj.weight", taps), ("attn_v_conv_proj.weight", taps)];
         let found = |s: &str| self.model.tensor(&name(s));
         let small_f32 = small.iter().any(|(s, _)| found(s).is_some_and(|t| t.ty.id() != BF16));
         let [sink, k_taps, v_taps] = small.map(|(s, rows)| -> Result<Option<DevBuf>> {
@@ -432,6 +448,20 @@ impl<'a> Loader<'a> {
         self.model.tensors.iter().filter(|t| t.name.starts_with(&prefix)).for_each(|t| self.model.release(t));
         Ok(layer)
     }
+}
+
+/// In q8: the values, and a scale (F16) for 32 of them.
+pub fn q8(values: &[f32]) -> (Vec<i8>, Vec<u16>) {
+    let (groups, rest) = values.as_chunks::<32>();
+    assert!(rest.is_empty(), "{} values are not whole blocks", values.len());
+    let (mut out, mut scales) = (Vec::with_capacity(values.len()), Vec::with_capacity(groups.len()));
+    for group in groups {
+        let scale = group.iter().fold(0f32, |most, x| most.max(x.abs())) / 127.0;
+        let inverse = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+        out.extend(group.iter().map(|x| (x * inverse).round().clamp(-127.0, 127.0) as i8));
+        scales.push(f16::from_f32(scale).to_bits());
+    }
+    (out, scales)
 }
 
 fn check(t: &TensorInfo, rows: usize, k: usize) -> Result<()> {

@@ -1,4 +1,4 @@
-//! Writes GGUF files, as far as the engines need it: small models to test them with.
+//! Writes GGUF files, as far as the engines need it: trained LoRA adapters, and small models to test them with.
 
 use std::io::{BufWriter, Write};
 use std::path::Path;

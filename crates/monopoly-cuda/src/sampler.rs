@@ -60,7 +60,7 @@ impl Sampler {
         gpu.launch("mp_sample", 1, 1024, args)
     }
 
-    /// Choose the tokens after each of `rows`, whose logits lie one row after the other and change. The tokens so far
+    /// Choose the tokens after each of `rows`, whose `n` logits are `stride` values apart and change. The tokens so far
     /// are `history`, which ends with those of the rows. Each row's token is a draft of the next one's: it is taken
     /// with the probability the rules give it, and otherwise one of the others is drawn. Returns how many drafts in a
     /// row were taken, and the token after them. The outcome is as likely as with a `draw` after each token.
@@ -68,7 +68,7 @@ impl Sampler {
         &mut self,
         gpu: &Gpu,
         logits: u64,
-        n: usize,
+        (n, stride): (usize, usize),
         s: &Sampling,
         history: &[u32],
         rows: usize,
@@ -93,7 +93,7 @@ impl Sampler {
         head.extend(penalized.iter().map(|p| (p.len() / 2) as i32));
         gpu.write(buf.ptr, &head)?;
         gpu.launch("mp_sample_rows", rows, 1024, args![
-            logits, n as i32, n as i64, s.temperature, s.top_p, s.min_p, s.top_k as i32, s.seed as i64,
+            logits, n as i32, stride as i64, s.temperature, s.top_p, s.min_p, s.top_k as i32, s.seed as i64,
             (first + 1) as i64, at(4), pairs as i32, at(1), s.repeat_penalty, s.presence_penalty,
             s.frequency_penalty, s.ban.map_or(-1, |t| t as i32), at(0), at(2), at(3),
         ])?;

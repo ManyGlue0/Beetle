@@ -20,13 +20,18 @@ use monopoly_core::chat::{Effort, Event, Message, Prompt, Role, ToolCall, Utf8St
 use monopoly_runtime::{AnswerParser, Block, ChatFormat, ImageReader, Markers};
 use serde_json::{Map, Value, json};
 
+use crate::vision::Reader;
+
 const IMAGE: &str = "<|content_image|><|unused_200054|>";
+/// Stands for an image's tokens, whose embeddings come from the image encoder.
+const IMAGE_TOKEN: &str = "<|unused_200054|>";
 const END: &str = "<|end_message|>";
 const END_TURN: &str = "<|content_model_end_sampling|>";
 
 pub struct Chat {
     tokenizer: Arc<Tokenizer>,
     markers: Markers,
+    images: Option<Reader>,
     ids: Ids,
 }
 
@@ -41,8 +46,9 @@ struct Ids {
 }
 
 impl Chat {
-    pub fn new(tokenizer: Arc<Tokenizer>) -> Result<Self> {
-        let id = |s: &str| tokenizer.id(s).with_context(|| format!("the tokenizer has no {s}"));
+    /// `images`: how the model takes images, if it does.
+    pub fn new(tokenizer: Arc<Tokenizer>, images: Option<Reader>) -> Result<Self> {
+        let id = |s: &str| id(&tokenizer, s);
         let ids = Ids {
             model: id("<|message_model|>")?,
             thinking: id("<|content_thinking|>")?,
@@ -59,7 +65,7 @@ impl Chat {
             call: ids.call,
             ends: vec![ids.end_turn],
         };
-        Ok(Self { tokenizer, markers, ids })
+        Ok(Self { tokenizer, markers, images, ids })
     }
 }
 
@@ -91,8 +97,17 @@ impl ChatFormat for Chat {
     }
 
     fn images(&self) -> Option<&dyn ImageReader> {
-        None
+        self.images.as_ref().map(|reader| reader as _)
     }
+}
+
+/// The token that stands for an image.
+pub fn image_token(tokenizer: &Tokenizer) -> Result<u32> {
+    id(tokenizer, IMAGE_TOKEN)
+}
+
+fn id(tokenizer: &Tokenizer, token: &str) -> Result<u32> {
+    tokenizer.id(token).with_context(|| format!("the tokenizer has no {token}"))
 }
 
 /// The prompt for the next answer in a conversation. `tools` are function schemas as the OpenAI API writes them.
@@ -167,6 +182,7 @@ fn sorted(v: &Value) -> Value {
 
 fn write_messages(p: &mut Prompt, messages: &[Message]) {
     for m in in_call_order(messages) {
+        let start = p.text.len();
         let role = match m.role {
             Role::System => "<|message_system|>",
             Role::User => "<|message_user|>",
@@ -203,6 +219,7 @@ fn write_messages(p: &mut Prompt, messages: &[Message]) {
         if m.role == Role::Assistant {
             m.calls.iter().for_each(|call| write_call(p, call));
             p.format(END_TURN);
+            p.answers.push(start..p.text.len());
         }
     }
 }
@@ -348,7 +365,8 @@ mod tests {
         assert_eq!(&p.text[p.literal.last().unwrap().clone()], END);
         // without a turn the effort is still told
         let p = prompt(&messages[..1], &[], Effort::Off).unwrap();
-        assert!(p.text.ends_with("Be brief.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0<|end_message|>"));
+        let end = "<|end_message|><|message_system|><|content_text|>Thinking effort level: 0<|end_message|>";
+        assert!(p.text.ends_with(&format!("Be brief.{end}")));
     }
 
     /// Going on after an answer gives the same prompt as writing the whole conversation again.

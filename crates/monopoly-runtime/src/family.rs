@@ -7,7 +7,7 @@ use anyhow::{Result, bail};
 use monopoly_core::{Gguf, Header, Tokenizer};
 use monopoly_cuda::Gpu;
 
-use crate::{ChatFormat, Free, ImageReader, Model, Plan, Prepared};
+use crate::{Adapter, ChatFormat, Free, ImageReader, Model, Plan, Prepared, Trainer};
 
 /// Models with the same structure, run by the same code.
 pub trait Family: Sync {
@@ -44,6 +44,17 @@ pub trait Family: Sync {
     fn image_encoder(&self, _model: &Header, _encoder: &Path) -> Result<Box<dyn ImageEncoder>> {
         bail!("{} models take no images", self.name())
     }
+
+    /// Load a model to train an adapter for it, on sequences of at most `longest` tokens.
+    fn trainer(
+        &self,
+        _model: Gguf,
+        _adapter: Adapter,
+        _longest: usize,
+        _progress: &mut dyn FnMut(&str, usize, usize),
+    ) -> Result<Box<dyn Trainer>> {
+        bail!("Monopoly does not train adapters for {} models yet", self.name())
+    }
 }
 
 /// How to load a model. What is `None` is up to the family.
@@ -57,6 +68,8 @@ pub struct Options {
     pub vram: Option<usize>,
     /// Tokens to guess ahead per pass.
     pub draft: Option<usize>,
+    /// The file or folder of a separate model that guesses tokens.
+    pub drafter: Option<PathBuf>,
     /// Tokens of a prompt to process at once.
     pub chunk: Option<usize>,
 
@@ -76,6 +89,8 @@ pub struct Options {
     pub margin: Option<f32>,
     /// The file with the image encoder.
     pub images: Option<PathBuf>,
+    /// The file of a LoRA adapter.
+    pub lora: Option<PathBuf>,
     /// Do not keep which experts were used for the next time.
     pub forget: bool,
     /// Launch every kernel on its own instead of replaying a recorded step.
@@ -90,11 +105,13 @@ impl Options {
         let asked = [
             ("kv", self.kv.is_some()),
             ("draft-window", self.draft_window.is_some()),
+            ("drafter", self.drafter.is_some()),
             ("sweep", self.sweep.is_some()),
             ("cpu-layers", self.cpu_layers.is_some()),
             ("ram", self.ram.is_some()),
             ("margin", self.margin.is_some()),
             ("images", self.images.is_some()),
+            ("lora", self.lora.is_some()),
             ("forget", self.forget),
             ("no-record", self.no_record),
             ("repeatable", self.repeatable),

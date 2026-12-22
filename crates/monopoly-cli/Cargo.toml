@@ -23,4 +23,5 @@ monopoly-hub.workspace = true
 monopoly-runtime.workspace = true
 monopoly-server.workspace = true
 monopoly-store.workspace = true
+monopoly-train.workspace = true
 serde_json.workspace = true

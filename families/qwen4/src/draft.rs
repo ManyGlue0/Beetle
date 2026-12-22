@@ -281,7 +281,7 @@ impl Engine {
             return Ok((right, best[right]));
         }
         let (logits, n) = (self.short.logits.ptr, self.cfg.n_vocab);
-        self.sampler.check(&self.gpu, logits, n, sampling, &self.streams[s].tokens, t)
+        self.sampler.check(&self.gpu, logits, (n, n), sampling, &self.streams[s].tokens, t)
     }
 
     /// Bring a stream's state back to after the first `n` tokens of the pass.

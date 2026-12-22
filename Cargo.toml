@@ -17,6 +17,7 @@ monopoly-nvcc = { path = "crates/monopoly-nvcc" }
 monopoly-hub = { path = "crates/monopoly-hub" }
 monopoly-runtime = { path = "crates/monopoly-runtime" }
 monopoly-store = { path = "crates/monopoly-store" }
+monopoly-train = { path = "crates/monopoly-train" }
 monopoly-server = { path = "crates/monopoly-server" }
 monopoly-families = { path = "crates/monopoly-families" }
 monopoly-glm = { path = "families/glm" }
