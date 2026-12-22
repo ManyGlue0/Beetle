@@ -9,8 +9,9 @@ the experts of some layers stay in RAM, where the CPU computes them, and Qwen4 c
 GLM-5.3-Flash, with 89 GiB of experts streamed from an SSD, is as fast as in GLM-SSD and gives the same tokens. Inkling
 2 has everything InklingEngine has: both of its drafters, images, LoRA adapters and [training them](docs/TRAINING.md),
 and experts in RAM if VRAM is short. DeepSeek V4 Flash, 81 GiB and streamed from an SSD too, gives the same tokens as
-DeepSeek-SSD, reads prompts faster and writes about as fast or a little faster. The dense models from Qwen3.5 to 3.8
-and Muse Glimmer 1.5 are new here, with images, parallel requests, drafts and LoRA adapters: they have to fit in VRAM.
+DeepSeek-SSD, reads prompts faster and writes about as fast or a little faster. The dense models from Qwen3.5 to 3.8,
+Muse Glimmer 1.5, and LFM from 2 to 3 are new here, with images, parallel requests and LoRA adapters, and the first two
+with drafts: they have to fit in VRAM. So is d1, which answers questions with probabilities instead of writing.
 The plan is in [docs/DESIGN.md](docs/DESIGN.md), and [docs/ADDING-A-FAMILY.md](docs/ADDING-A-FAMILY.md) tells how to
 add a family.
 
@@ -24,6 +25,7 @@ Monopoly brings four engines together, and adds to them:
 | DeepSeek V4 Flash | [DeepSeek-SSD](https://github.com/ManyGlue0/DeepSeek-SSD) |
 | Qwen3.5 to 3.8, the dense ones (tried: 3.5 with 0.8B and 3.8 with 27B) | written for Monopoly |
 | Muse Glimmer 1.5 | written for Monopoly |
+| LFM 2, 2.5 and 3, dense, with experts and with images; the decision models d1-2B and d1-3B | written for Monopoly |
 
 ## Building
 
@@ -71,8 +73,18 @@ Inkling and Muse write faster with a second, small model that guesses their next
 file (`dspark-*.gguf`) or the folder of a DFlash2, for Muse a DFlash2 file (`dflash-*.gguf`). One in the model's folder or the one above is used without asking; `--drafter` names another, and
 `--draft 0` does without.
 
-`--lora FILE` loads an adapter, in llama.cpp's format, that changes how Qwen3.5 to 3.8, Muse or Inkling write.
+`--lora FILE` loads an adapter, in llama.cpp's format, that changes how Qwen3.5 to 3.8, Muse, LFM or Inkling write.
 `monopoly train` makes one for Inkling from your own examples or from a dataset on Hugging Face: see [docs/TRAINING.md](docs/TRAINING.md).
+
+Liquid AI's d1 models do not write. They read a text or pictures, and tell how likely each answer to a question is:
+
+```
+monopoly decide d1-2b "I was charged twice and nobody answers!" --ask "Is the customer angry?" \
+    --ask "Which team should handle this? billing | shipping | technical"
+```
+
+`--image FILE` shows a picture. `--request FILE.json` takes a request as the server does, with more kinds of questions:
+scores, and with d1-2B also numbers, places in a picture, and several answers at once.
 
 ## The server
 
@@ -85,6 +97,7 @@ whole or streamed.
 - **Tools**, with `tool_choice` as `auto`, `none`, `required` or a function.
 - **Structured output** with `response_format`: `json_object` or `json_schema`.
 - **Prompt cache:** a request that goes on from an earlier one reads only what is new.
+- **Decisions:** with a d1 model, `/v1/systemone` answers questions about a `state`, in the format llama.cpp has for it.
 - **`--parallel N`** answers up to 8 requests at the same time, each with a context of its own. Others wait.
 - **Access:** without a key it answers this machine only. To let others in, give it `--host` and a key in
   `MONOPOLY_API_KEY`.

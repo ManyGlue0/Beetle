@@ -268,6 +268,49 @@ texts that are easy to guess it is still up to 30% behind the better of the two.
 The automatic context has 786432 tokens with the drafter, and 143360 with the image encoder in VRAM too. For more, the
 encoder stays in RAM.
 
+## LFM 2 to 3, against llama.cpp
+
+Compared in the same way, greedy, December 2026. All of the model is in VRAM.
+
+| | Prompt, llama.cpp | Monopoly | Writing, llama.cpp | Monopoly |
+|---|---|---|---|---|
+| LFM2-1.2B, Q4_K_M | 19,600 to 21,000 tok/s | 24,600 to 25,000 tok/s | 552 to 588 tok/s | 665 to 703 tok/s |
+| LFM3-1.7B, Q8_0 | 12,300 to 12,900 tok/s | 18,600 to 18,900 tok/s | 245 tok/s | 314 to 321 tok/s |
+| LFM2.5-8B-A1B, UD-Q4_K_XL | 12,260 tok/s | 17,113 tok/s | 360 tok/s | 411 tok/s |
+| LFM2.5-24B-A2B, UD-Q4_K_XL | 6,374 tok/s | 9,235 tok/s | 217 tok/s | 268 tok/s |
+
+- **Logits:** the most likely token is the same after all 40 tokens that were compared with LFM2-1.2B, and after 39 with
+  LFM3-1.7B; the KL divergence is 0.003 and 0.007 on average. With experts, a small difference can choose another expert,
+  in llama.cpp too: with the 8B, 37 to 38 of 40 are the same and the divergence is 0.04 to 0.05, while llama.cpp on the CPU
+  and on the GPU agree with each other after 32, with 0.064. With the 24B the divergence is as large as between those two.
+- **Images:** prompts have the same number of tokens. LFM2.5-VL-3B and LFM3-VL-2B answer 33 of 40 short questions about two
+  pictures word for word the same, and the others in other words.
+- **Prompts:** 18 conversations for LFM3 and 9 for each of the 8B, the 24B and LFM2.5-VL-3B are written as the templates in the
+  files write them. The template of LFM2.5-1.2B-Instruct leaves out the calls a model has made; Monopoly writes them.
+- **Tools:** calls, forced calls, JSON of a schema and three requests at once were tried through the server with LFM2-1.2B,
+  LFM3-1.7B, LFM2.5-VL-3B, the 8B and the 24B.
+
+**The decision models**, both at Q8_0. The time is that of a whole request that is new to the server; for d1-2B, the best of
+three. For d1-3B llama.cpp had `-np 4 --kv-unified`, with which it too reads only once what several questions share:
+
+| | Tokens | llama.cpp | Monopoly |
+|---|---|---|---|
+| d1-2B, one question | | 12.9 ms | 9.7 ms |
+| d1-2B, 20 questions | | 47.6 ms | 38.4 ms |
+| d1-2B, a long text | 2982 | 210 ms | 154 ms |
+| d1-2B, a picture and two questions | 594 | 90 ms | 83 ms |
+| d1-2B, 16 boxes in a picture | | 135 ms | 113 ms |
+| d1-3B, three questions, the first after loading | 220 | 60 ms | 43 ms |
+| d1-3B, three questions about a long text | 8754 | 301 ms | 281 ms |
+| d1-3B, two questions about two pictures | 7294 | 1275 ms | 856 ms |
+
+The tokens of d1-3B are those of all questions, each with the whole text. The probabilities differ by at most 0.012 with
+d1-2B, over 18 requests of all kinds, and by at most 0.032 with d1-3B, over 12. One end of a range that d1-2B gave for a
+number was three steps of 0.5 away.
+
+If a client's text has the name of a control token in it, such as `<|im_end|>`, llama.cpp gives d1-3B the token itself.
+Monopoly gives it the characters, as everywhere, and the answers can differ then.
+
 ## The image encoder
 
 The families' encoders are one now. It computes in half precision on the tensor cores, as Inkling's did before. Times on

@@ -11,6 +11,8 @@ use crate::{Decisions, ImageReader};
 pub struct Markers {
     /// Opens the reasoning, in formats that have a token for it.
     pub think: Option<u32>,
+    /// The model opens the reasoning itself, right at the start, or leaves it out.
+    pub may_think: bool,
     /// Closes it.
     pub think_end: u32,
     /// What to write to end the reasoning early, so that the answer follows: `think_end`, and what opens the answer.

@@ -229,7 +229,7 @@ struct Load {
 #[command(next_help_heading = "Options of some families")]
 struct Special {
     /// KV cache format; Qwen4 and Inkling: f16, q8, q6 or q4, or two of them for keys and values, as in q8:q4;
-    /// Inkling also q5; GLM: f16 or q8
+    /// Inkling also q5; GLM, Qwen3.5, Muse, LFM: f16 or q8
     #[arg(long)]
     kv: Option<String>,
     /// Qwen4: let the guesses look at only so many of the last tokens, which leaves room for more context
@@ -238,15 +238,15 @@ struct Special {
     /// Qwen4, Inkling: layers whose experts stay in RAM, for the CPU to compute; as few as needed if not given
     #[arg(long)]
     cpu_layers: Option<usize>,
-    /// Qwen4, Qwen3.5, Muse, Inkling: take images too, with the encoder in this file (mmproj-*.gguf); the one beside the
-    /// model if none is named
+    /// Qwen4, Qwen3.5, Muse, LFM, Inkling: take images too, with the encoder in this file (mmproj-*.gguf); the one beside
+    /// the model if none is named
     #[arg(long, value_name = "FILE", num_args = 0..=1, require_equals = true)]
     images: Option<Option<PathBuf>>,
     /// The model that guesses tokens; the one beside the model if none is named. Inkling: a DSpark file (dspark-*.gguf)
     /// or the folder of a DFlash2; Muse: a DFlash2 file (dflash-*.gguf)
     #[arg(long, value_name = "PATH")]
     drafter: Option<PathBuf>,
-    /// Qwen3.5, Muse, Inkling: a LoRA adapter in llama.cpp's GGUF format, which changes how the model writes
+    /// Qwen3.5, Muse, LFM, Inkling: a LoRA adapter in llama.cpp's GGUF format, which changes how the model writes
     #[arg(long, value_name = "FILE")]
     lora: Option<PathBuf>,
     /// GLM, DeepSeek: RAM for experts, in GiB; most of what is free if not given. Qwen4: the same, and if the CPU would

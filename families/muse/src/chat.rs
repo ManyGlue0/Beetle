@@ -62,6 +62,7 @@ impl Chat {
         let tells = tokenizer.encode_text(" to=self")?.iter().zip(&user).take_while(|(a, b)| a == b).count();
         let markers = Markers {
             think: None,
+            may_think: false,
             think_end: ids.end,
             close: [vec![ids.end, ids.start], tokenizer.encode_text("assistant")?].concat(),
             text: Some(Block { open: user, tells, close: ids.end_turn }),

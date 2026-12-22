@@ -59,6 +59,7 @@ impl Chat {
         };
         let markers = Markers {
             think: Some(ids.thinking),
+            may_think: false,
             think_end: ids.end,
             close: vec![ids.end, ids.model],
             text: Some(Block { open: vec![ids.text], tells: 0, close: ids.end }),

@@ -44,6 +44,8 @@ fn text_end(markers: &Markers) -> u32 {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Part {
+    /// Nothing is written, and the model may open its reasoning or leave it out.
+    Start,
     /// The reasoning, or between two parts.
     Free,
     Answer,
@@ -86,12 +88,25 @@ impl Constraint {
     }
 
     fn new(answer: Answer, thinking: bool, markers: &Markers, n_vocab: usize) -> Self {
-        let part = if thinking || markers.text.is_some() { Part::Free } else { Part::Answer };
+        let part = match thinking || markers.text.is_some() {
+            true if markers.may_think => Part::Start,
+            true => Part::Free,
+            false => Part::Answer,
+        };
         Self { answer, part, markers: markers.clone(), written: Vec::new(), words: n_vocab.div_ceil(32) }
     }
 
     /// The tokens allowed next, a bit each, or nothing if they all are.
     pub fn mask(&mut self) -> Result<Option<Vec<u32>>> {
+        let mut mask = self.allowed()?;
+        if let (Part::Start, Some(mask), Some(think)) = (self.part, &mut mask, self.markers.think) {
+            mask[think as usize / 32] |= 1 << (think % 32);
+        }
+        Ok(mask)
+    }
+
+    /// The same without the token that opens the reasoning where the model may leave it out.
+    fn allowed(&mut self) -> Result<Option<Vec<u32>>> {
         let bit = |t: u32| (t as usize / 32, 1 << (t % 32));
         let only = |tokens: &[u32]| {
             let mut mask = vec![0; self.words];
@@ -130,6 +145,9 @@ impl Constraint {
     }
 
     pub fn push(&mut self, token: u32) -> Result<()> {
+        if self.part == Part::Start {
+            self.part = if Some(token) == self.markers.think { Part::Free } else { Part::Answer };
+        }
         self.written.push(token);
         let opens = match (&mut self.answer, &self.markers.text) {
             (Answer::Json(_), Some(text)) => self.written.ends_with(&text.open),
@@ -178,13 +196,36 @@ mod tests {
         let ends = vec![END];
         let (close, before_call) = (vec![CLOSE], Vec::new());
         let (think, call) = (Some(THINK), Some(CALL));
-        let mut markers = Markers { think, think_end: CLOSE, close, text: None, call, before_call, ends };
+        let mut markers = Markers {
+            think,
+            may_think: false,
+            think_end: CLOSE,
+            close,
+            text: None,
+            call,
+            before_call,
+            ends,
+        };
         let mut c = Constraint::call(vec![vec![CALL]], true, &markers, 32);
         assert_eq!(allowed(&mut c), [THINK, CLOSE, TEXT, CALL, OPEN]);
         c.push(CLOSE).unwrap();
         assert_eq!(allowed(&mut c), [CALL]);
         c.push(CALL).unwrap();
         assert_eq!(allowed(&mut c).len(), 6);
+
+        // where the model may leave out the reasoning
+        markers.may_think = true;
+        let mut c = Constraint::call(vec![vec![CALL]], true, &markers, 32);
+        assert_eq!(allowed(&mut c), [THINK, CALL]);
+        c.push(THINK).unwrap();
+        assert_eq!(allowed(&mut c), [THINK, CLOSE, TEXT, CALL, OPEN]);
+        c.push(CLOSE).unwrap();
+        assert_eq!(allowed(&mut c), [CALL]);
+        let mut c = Constraint::call(vec![vec![TEXT, CALL]], true, &markers, 32);
+        assert_eq!(allowed(&mut c), [THINK, TEXT]);
+        c.push(TEXT).unwrap();
+        assert_eq!(allowed(&mut c), [CALL]);
+        markers.may_think = false;
 
         // where the call's token does not come first
         let mut c = Constraint::call(vec![vec![TEXT, OPEN, CALL]], false, &markers, 32);

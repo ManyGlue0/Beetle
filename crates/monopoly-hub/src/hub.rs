@@ -62,12 +62,18 @@ impl Default for Hub {
 impl Hub {
     /// Another server with the same interface.
     pub fn at(host: &str) -> Self {
+        Self::patient(host, Duration::from_secs(30))
+    }
+
+    /// `silence`: how long a connection may bring nothing before it is given up.
+    pub(crate) fn patient(host: &str, silence: Duration) -> Self {
         let config = Agent::config_builder()
             .max_redirects(0)
             .max_redirects_will_error(false)
             .http_status_as_error(false)
             .timeout_connect(Some(Duration::from_secs(20)))
             .timeout_recv_response(Some(Duration::from_secs(60)))
+            .timeout_per_read(Some(silence))
             .build();
         Self { agent: config.into(), host: host.trim_end_matches('/').into(), token: OnceLock::new() }
     }
@@ -182,7 +188,7 @@ impl Hub {
 
     /// The metadata of a model, and what tensors it has, without downloading it.
     pub fn header(&self, repo: Repo, quant: &Quant) -> Result<Header> {
-        let paths = quant.files.iter().map(|f| PathBuf::from(&f.path)).collect();
+        let paths: Vec<_> = quant.files.iter().map(|f| PathBuf::from(&f.path)).collect();
         let open = |i: usize| {
             let file = &quant.files[i];
             let answer = self.get(&self.locate(repo, &file.path)?, None)?;
@@ -190,7 +196,12 @@ impl Hub {
             let reader = answer.into_body().into_with_config().limit(1 << 30).reader();
             Ok((reader, file.size))
         };
-        Header::read_from(paths, open)
+        // only what the connection did can be better the next time
+        let broke = |e: &anyhow::Error| e.chain().any(|e| e.is::<std::io::Error>() || e.is::<ureq::Error>());
+        retry(|| match Header::read_from(paths.clone(), open) {
+            Err(e) if broke(&e) => Err(e),
+            result => Ok(result),
+        })?
     }
 }
 

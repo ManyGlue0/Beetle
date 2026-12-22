@@ -262,6 +262,27 @@ mod tests {
     }
 
     #[test]
+    fn silence_is_given_up() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut silent = Vec::new();
+            for mut stream in listener.incoming().flatten() {
+                BufReader::new(&stream).lines().map_while(Result::ok).take_while(|l| !l.is_empty()).for_each(drop);
+                // the first connection stays open without the rest
+                let len = if silent.is_empty() { 100 } else { 2 };
+                let answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n[]");
+                stream.write_all(answer.as_bytes()).unwrap();
+                if silent.is_empty() {
+                    silent.push(stream);
+                }
+            }
+        });
+        let hub = Hub::patient(&host, Duration::from_millis(200));
+        assert!(hub.files(Repo::model("some/one")).unwrap().is_empty());
+    }
+
+    #[test]
     fn breaks_off_and_goes_on() {
         let content: Vec<u8> = (0..CHUNK as usize * 2 + 12345).map(|i| (i * i >> 7) as u8).collect();
         let (content, broken) = (Arc::new(content), Arc::new(AtomicBool::new(true)));

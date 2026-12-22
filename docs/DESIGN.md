@@ -67,7 +67,7 @@ crates/
   monopoly-testing   small models with random weights, and what the families' tests share.
   monopoly-cli       the `monopoly` program.
 families/
-  qwen4  glm  inkling  deepseek  qwen35  muse      one crate each: config, weights, forward pass, kernels, chat format.
+  qwen4  glm  inkling  deepseek  qwen35  muse  lfm   one crate each: config, weights, forward pass, kernels, chat format.
 ```
 
 A family depends on `core`, `cuda` and `runtime`, never on another family. Code two families need moves down into the
@@ -93,6 +93,11 @@ rounded away. Inkling, whose kernels fuse more, has its own code for them.
 **Images.** One encoder runs all vision transformers so far. They have the same skeleton, and `kinds.rs` describes the
 rest: how a picture is resized, how places are learned and rotated, which layers see only a window, how patches become
 tokens. It stays in VRAM, or in RAM if the context or the drafter needs the room; a picture then takes a moment longer.
+
+**Decisions.** Some models answer with scores of a few tokens at certain places of the prompt. The family turns a request
+into `Reading`s, prompts with the places and tokens to score, and the scores into answers; the server and `decide` know
+nothing else about it. Several questions share what they are about. A model that reads from left to right keeps that part
+and reads each question after it; one that sees its whole prompt reads all at once, with a mask between the questions.
 
 **Weight formats.** `codecs.rs` and `codecs.cuh` decode the same formats, 32 values at a time, and `cargo test` compares
 them on random data; `monopoly dev codecs <model>` does it on a real model. They cover every format of the four engines
@@ -222,7 +227,8 @@ Before the first release, each family with text, images, drafts and LoRA adapter
 
 9. **Muse Glimmer 1.5** and 1.0. Dense, with a sliding window in most layers, and a DFlash2 drafter like Inkling's. 1.5 is
    done.
-10. **LFM 2 to 3**, and Liquid AI's d1: short convolutions and attention, dense or with experts.
+10. **LFM 2 to 3**, and Liquid AI's d1: short convolutions and attention, dense or with experts. Done, except for those
+    that hear or speak: they come with milestones 14 and 16.
 11. **Dense layers on the CPU**, for all dense families, when a model does not fit in VRAM.
 12. **Gemma 4**, all sizes: dense or with experts, embeddings per layer in the small ones, and drafters in files of their
     own.

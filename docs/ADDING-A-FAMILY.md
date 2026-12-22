@@ -48,7 +48,9 @@ because two families use them:
 | `monopoly_cuda::kv` | formats of a KV cache |
 | `monopoly_engine` | everything around the layers of a model that fits in VRAM: [see below](#a-model-that-fits-in-vram) |
 | `monopoly_cuda::attention` | attention with fewer KV heads than queries, windows, norms and a gate, for prompts, single tokens and streams |
-| `monopoly_vision` | image encoders: a new one is usually a new `Kind` in `kinds.rs`, and a small random one in `tiny.rs` for its test |
+| `monopoly_cuda::shortconv` | short convolutions over the last few tokens |
+| `monopoly_engine::experts` | feed-forward blocks with routed experts, all in VRAM |
+| `monopoly_vision` | image encoders: a new one is usually a new `Kind` in `kinds.rs`, and a small random one in `tiny.rs` for its test; `tiles.rs` cuts large pictures up |
 | `monopoly_runtime::TagParser`, `function_tags` | answers with `<think>`, and calls as `<function=...>` |
 | `monopoly_runtime::Rarity`, `Pace` | which part of the vocabulary to draft from, and how many drafts pay |
 
@@ -83,6 +85,9 @@ Then:
 - **Drafts:** `drafter_shape` and `drafter`. A head that guesses one token after the other is a `Chain`; a DFlash2 file,
   which guesses a block at once, is a `DFlash`, and `dflash::beside` finds it next to the model. Anything else
   implements `Drafter`.
+- **Experts:** `Loader::experts` and `Pass::experts` in place of the feed-forward block (`families/lfm`).
+- **Decisions**, if the model scores answers instead of writing: `ChatFormat::decisions` returns what turns a request into
+  prompts and scores into answers. `Config::both_ways` tells that tokens see those after them too.
 - **Adapters:** nothing, as long as matrices are loaded by the `Loader` and multiplied by `Step::product` or `products`.
 - **Tests:** `monopoly-testing` writes small models with `Build` and has what all families check, such as `adapters`.
 
@@ -218,7 +223,8 @@ same architecture and different templates; `families/qwen35` tells them apart by
 - Build a prompt with `Prompt::format` for the template's text and `Prompt::words` for what people wrote. Only the first
   can contain special tokens, so nobody can write one into a message.
 - `Markers` are the tokens around reasoning, answers and tool calls, several in a row where the format has no single one.
-  The server uses them to limit reasoning and for grammars. `calls` tells how a call can start, if there is more than one
+  The server uses them to limit reasoning and for grammars. `may_think` is for models that open the reasoning themselves
+  or leave it out: a grammar has to begin at once if they do. `calls` tells how a call can start, if there is more than one
   way.
 - `next_turn` is what follows an answer the model has just written. Together with the tokens it wrote it must read like
   what the template gives, or the prompt cache has nothing to reuse.

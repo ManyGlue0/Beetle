@@ -112,6 +112,7 @@ impl Chat {
         let think_end = id("</think>")?;
         let markers = Markers {
             think: Some(id("<think>")?),
+            may_think: false,
             think_end,
             close: [line("\n")?, vec![think_end], line("\n\n")?].concat(),
             text: None,

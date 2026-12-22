@@ -60,6 +60,7 @@ impl Chat {
         let id = |s: &str| tokenizer.id(s).with_context(|| format!("the tokenizer has no {s}"));
         let markers = Markers {
             think: Some(id("<think>")?),
+            may_think: false,
             think_end: id("</think>")?,
             close: vec![id("</think>")?],
             text: None,

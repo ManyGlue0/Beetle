@@ -54,6 +54,21 @@ pub const CATALOGUE: &[Line] = &[
         ..line("muse-glimmer-1.5", "unsloth/Muse-Glimmer-1.5-30B-GGUF", "Muse-Glimmer-1.5-30B-", "UD-Q4_K_XL")
     },
     line("muse-glimmer", "unsloth/Muse-Glimmer-30B-GGUF", "Muse-Glimmer-30B-", "UD-Q4_K_XL"),
+    line("lfm3-1.7b", "LiquidAI/LFM3-1.7B-GGUF", "LFM3-1.7B-", "Q8_0"),
+    Line {
+        encoder: "mmproj-LFM3-VL-2B-F16.gguf",
+        ..line("lfm3-vl-2b", "LiquidAI/LFM3-VL-2B-GGUF", "LFM3-VL-2B-", "Q8_0")
+    },
+    line("lfm2.5-1.2b", "unsloth/LFM2.5-1.2B-Instruct-GGUF", "LFM2.5-1.2B-Instruct-", "Q8_0"),
+    line("lfm2.5-8b", "unsloth/LFM2.5-8B-A1B-GGUF", "LFM2.5-8B-A1B-", "UD-Q4_K_XL"),
+    line("lfm2.5-24b", "unsloth/LFM2.5-24B-A2B-GGUF", "LFM2.5-24B-A2B-", "UD-Q4_K_XL"),
+    Line {
+        encoder: "mmproj-LFM2.5-VL-3B-F16.gguf",
+        ..line("lfm2.5-vl-3b", "LiquidAI/LFM2.5-VL-3B-GGUF", "LFM2.5-VL-3B-", "Q8_0")
+    },
+    line("lfm2-1.2b", "LiquidAI/LFM2-1.2B-GGUF", "LFM2-1.2B-", "Q8_0"),
+    Line { encoder: "mmproj-d1-2B-F16.gguf", ..line("d1-2b", "LiquidAI/d1-2B-GGUF", "d1-2B-", "Q8_0") },
+    Line { encoder: "mmproj-d1-3B-F16.gguf", ..line("d1-3b", "LiquidAI/d1-3B-GGUF", "d1-3B-", "Q8_0") },
     line("glm-5.3-flash", "unsloth/GLM-5.3-Flash-GGUF", "GLM-5.3-Flash-", "UD-IQ2_XXS"),
     Line {
         encoder: "mmproj-F32.gguf",

@@ -152,6 +152,7 @@ impl Chat {
         let think_end = tokenizer.id(THINK_END).unwrap_or(end);
         let markers = Markers {
             think: tokenizer.id(THINK),
+            may_think: style.reasoning == Reasoning::Own,
             think_end,
             close: vec![think_end],
             text: None,
