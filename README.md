@@ -5,8 +5,9 @@ on the CPU or stream them from an SSD.
 
 **Status: early development.** Qwen4 is complete and [as fast as in FlashQwen](docs/PORTS.md): in the terminal and as a
 server, with images, parallel requests and speculative decoding by its drafting head. If a model does not fit in VRAM,
-the experts of some layers stay in RAM, where the CPU computes them. For the other families the base is there: GGUF
-files, tokenizers, and weight formats on CPU and GPU. The plan is in [docs/DESIGN.md](docs/DESIGN.md).
+the experts of some layers stay in RAM, where the CPU computes them. GLM-5.3-Flash, with 89 GiB of experts streamed from
+an SSD, is as fast as in GLM-SSD and gives the same tokens. For the other families the base is there: GGUF files,
+tokenizers, and weight formats on CPU and GPU. The plan is in [docs/DESIGN.md](docs/DESIGN.md).
 
 Monopoly will bring these engines together:
 
@@ -37,6 +38,9 @@ monopoly serve model.gguf --parallel 4 --images
 What does not fit is worked out when the model is loaded: smaller chunks of the prompt come first, then no drafting, then
 experts in RAM. `--ctx`, `--kv`, `--draft`, `--cpu-layers` and `--vram` decide it instead. `monopoly run --help`
 lists the options, with those that only some families have apart.
+
+GLM's experts are kept where they are used most: in VRAM, in RAM (`--ram` GiB) or on the SSD. Which ones those are is
+noted in `hot-experts.txt` beside the model, so that the next run starts with them; `--forget` leaves the file alone.
 
 `--images` loads the image encoder, an `mmproj-*.gguf` in the model's folder or the one above, or the file named with
 `--images=FILE`. In `chat`, `/image FILE` then shows the model a picture.

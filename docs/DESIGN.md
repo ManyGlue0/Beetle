@@ -181,8 +181,8 @@ GLM-SSD's benchmark suite, which locks budgets and requires identical tokens bet
 2. **Qwen4 on the GPU.** Prefill, decode, sampling, `run`, `bench`, `chat`. Done.
 3. **Qwen4 complete.** Server, CPU experts, prompt cache, MTP, parallel requests, images. Done; FlashQwen can
    be archived.
-4. **GLM-5.3-Flash.** Expert store on Windows, then the port with MTP. The family interface settles here. GLM-SSD can
-   be archived.
+4. **GLM-5.3-Flash.** Expert store on Windows, then the port with MTP. The family interface settles here. Done;
+   GLM-SSD can be archived.
 5. **One planner.** Linux SSD reads, all three modes for both families, `pull` and the catalogue.
 6. **Inkling 2.** With the DFlash2 and DSpark drafters, LoRA and training. InklingEngine can be archived.
 7. **DeepSeek V4 Flash.** Host side rewritten in Rust. DeepSeek-SSD can be archived.

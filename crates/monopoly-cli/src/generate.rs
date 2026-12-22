@@ -153,7 +153,8 @@ fn read(engine: &mut dyn Engine, prompt: &Input) -> Result<()> {
 /// Measure prompts of the given lengths, each `runs` times and followed by `n` greedy steps, and `n` tokens written
 /// with drafts.
 pub fn bench(engine: &mut dyn Engine, prompts: &[usize], n: usize, runs: usize) -> Result<()> {
-    engine.wait_ready();
+    engine.wait_ready()?;
+    engine.report();
     let titles = ["prompt tok/s", "median tok/s", "best tok/s"].map(|t| format!("{t:>14}")).join(" ");
     println!("{:>8} {titles} {:>12} {:>12} {:>9}", "prompt", "ms per step", "with drafts", "accepted");
     let mut reports = Vec::new();
@@ -230,6 +231,8 @@ impl Recording {
 /// Follow a recording and tell where this engine would have gone on with another token.
 pub fn replay(engine: &mut dyn Engine, recording: &Recording) -> Result<()> {
     let Recording { prompt, output, logits } = recording;
+    engine.wait_ready()?;
+    engine.report();
     let mut tokens = prompt.clone();
     let start = Instant::now();
     let mut next = engine.begin(ONE, &tokens.clone().into(), false, &mut |_| true)?.context("not read")?.token;
@@ -276,7 +279,8 @@ pub fn replay(engine: &mut dyn Engine, recording: &Recording) -> Result<()> {
 /// Time every kernel of `steps` decode steps after a prompt of `length` tokens, and of that prompt.
 pub fn profile(engine: &mut dyn Engine, length: usize, steps: usize) -> Result<()> {
     let prompt = Input::from(long_prompt(engine.tokenizer(), length)?);
-    engine.wait_ready();
+    engine.wait_ready()?;
+    engine.report();
     read(engine, &prompt)?;
     engine.gpu().profile_start();
     read(engine, &prompt)?;

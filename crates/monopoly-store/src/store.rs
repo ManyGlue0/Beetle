@@ -121,6 +121,14 @@ struct Reading {
     error: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+struct Expected {
+    at: usize,
+    expert: u16,
+    /// It is to go on to VRAM.
+    vram: bool,
+}
+
 pub struct Store {
     // The readers write into the slots and the copies read them, so these two go first.
     readers: Readers,
@@ -137,6 +145,9 @@ pub struct Store {
     per_layer: usize,
     held: Vec<Key>,
     reading: HashMap<u64, Reading>,
+    /// What earlier runs used most: still to be read, and on its way.
+    expected: VecDeque<Expected>,
+    arriving: VecDeque<Expected>,
     /// `DECAY` to the power of the index.
     fade: Vec<f32>,
     /// Tokens so far, those of the profile included.
@@ -230,6 +241,8 @@ impl Store {
             layers,
             held: Vec::new(),
             reading: HashMap::new(),
+            expected: VecDeque::new(),
+            arriving: VecDeque::new(),
             fade: (0..8192).map(|n| DECAY.powi(n) as f32).collect(),
             now: config.profile.tokens,
             stats: Stats::default(),
@@ -450,6 +463,13 @@ impl Store {
 
     /// Copy an expert from RAM to VRAM. The launches from now on wait for that.
     fn copy(&mut self, gpu: &Gpu, at: usize, expert: u16) -> Result<[u64; 3]> {
+        let slot = self.upload(at, expert)?;
+        gpu.wait_for(&self.classes[self.class[at]].vram[slot].filled)?;
+        Ok(self.matrices(at, expert, slot))
+    }
+
+    /// Start to copy an expert from RAM to VRAM, and return its slot there.
+    fn upload(&mut self, at: usize, expert: u16) -> Result<usize> {
         let (class, key) = (self.class[at], self.key(at, expert));
         let from = self.expert(key).ram.context("an expert left the RAM too early")? as usize;
         let to = self.make_room_in_vram(class)?;
@@ -458,10 +478,9 @@ impl Store {
         self.copies.copy(c.vram_at(to), &c.chunks[from / CHUNK], from % CHUNK * c.bytes, c.bytes)?;
         self.copies.mark(&c.vram[to].filled)?;
         self.copies.mark(&c.ram[from].copied)?;
-        gpu.wait_for(&c.vram[to].filled)?;
         c.vram[to].key = Some(key);
         self.expert_mut(key).vram = Some(to as u32);
-        Ok(self.matrices(at, expert, to))
+        Ok(to)
     }
 
     /// Where the gate, up and down matrices of an expert in a VRAM slot are.
@@ -480,6 +499,7 @@ impl Store {
         let at = self.place(layer)?;
         while self.finish_read(false)?.is_some() {}
         self.let_go();
+        self.fill(false)?;
         let [vram, ram, disk] = [(); 3].map(|()| VecDeque::new());
         let mut f = Fetch { at, vram, ram, reading: Vec::new(), disk };
         for &expert in experts {
@@ -603,48 +623,91 @@ impl Store {
         Ok(())
     }
 
-    /// Fill the slots with the experts that earlier runs used most, calling `progress` with how many are in and how
-    /// many there will be.
-    pub fn preload(&mut self, gpu: &Gpu, mut progress: impl FnMut(usize, usize)) -> Result<()> {
+    /// Have `fill`, and every fetch, fill the slots with the experts that earlier runs used most.
+    pub fn expect(&mut self) -> Result<()> {
         let mut best: Vec<(u64, Key)> = self.profile().uses.into_iter().map(|(k, n)| (n, k)).collect();
         best.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
         // some slots stay free for the first tokens
         let room = |n: usize| n - MIN_SLOTS.min(n) / 2;
         let mut free: Vec<_> = self.classes.iter().map(|c| [room(c.vram.len()), room(c.ram.len())]).collect();
-        let mut wanted: [Vec<(usize, u16)>; 2] = Default::default();
+        let mut wanted: [Vec<Expected>; 2] = Default::default();
         for (_, (layer, expert)) in best {
             let at = self.place(usize::from(layer))?;
             let free = &mut free[self.class[at]];
             if let Some(tier) = free.iter().position(|&n| n > 0) {
                 free[tier] -= 1;
-                wanted[tier].push((at, expert));
+                wanted[tier].push(Expected { at, expert, vram: tier == 0 });
             }
         }
-        let total = wanted.iter().map(Vec::len).sum();
-        let mut n = 0;
-        for (tier, wanted) in wanted.iter().enumerate() {
-            for some in wanted.chunks(URGENT) {
-                for &(at, expert) in some {
-                    let key = self.key(at, expert);
-                    if self.expert(key).ram.is_none() {
-                        self.read(at, expert, false)?.context("no RAM slot is free")?;
-                    }
-                    self.hold(key);
+        self.expected = wanted.into_iter().flatten().collect();
+        Ok(())
+    }
+
+    /// How many of the expected experts are still to come.
+    pub fn missing(&self) -> usize {
+        self.expected.len() + self.arriving.len()
+    }
+
+    /// Go on with the expected experts, in slots that nothing else needs. With `wait`, it waits for the disk if there
+    /// is nothing else to do. Not to be called during a fetch.
+    pub fn fill(&mut self, wait: bool) -> Result<()> {
+        if self.missing() == 0 {
+            return Ok(());
+        }
+        while self.finish_read(false)?.is_some() {}
+        self.settle()?;
+        while self.arriving.len() < 2 * EARLY
+            && let Some(&next) = self.expected.front()
+        {
+            let class = self.class[next.at];
+            if !self.has(self.layers[next.at].index, next.expert) {
+                let Some(slot) = self.worst_in_ram(class, false)? else { break };
+                let slot = &self.classes[class].ram[slot];
+                if slot.state == State::Ready && self.expert(slot.key).vram.is_none() {
+                    // that one is of use: this size is full
+                    let class_of = &self.class;
+                    self.expected.retain(|e| class_of[e.at] != class);
+                    continue;
                 }
-                while !self.reading.is_empty() {
-                    self.finish_read(true)?;
-                }
-                if tier == 0 {
-                    for &(at, expert) in some {
-                        if self.expert(self.key(at, expert)).vram.is_none() {
-                            self.copy(gpu, at, expert)?;
-                        }
-                    }
-                }
-                self.let_go();
-                n += some.len();
-                progress(n, total);
+                let Some(id) = self.read(next.at, next.expert, true)? else { break };
+                // it does not count as a guess
+                self.stats.early -= 1;
+                let slot = self.reading[&id].slot;
+                self.classes[class].ram[slot].early = false;
             }
+            self.expected.pop_front();
+            self.arriving.push_back(next);
+        }
+        if wait && !self.reading.is_empty() {
+            self.finish_read(true)?;
+            self.settle()?;
+        }
+        Ok(())
+    }
+
+    /// Copy the expected experts that have arrived to VRAM, as long as there are empty slots.
+    fn settle(&mut self) -> Result<()> {
+        for e in std::mem::take(&mut self.arriving) {
+            let (class, key) = (self.class[e.at], self.key(e.at, e.expert));
+            let known = *self.expert(key);
+            let Some(slot) = known.ram.filter(|_| known.vram.is_none()) else { continue };
+            if self.classes[class].ram[slot as usize].state == State::Reading {
+                self.arriving.push_back(e);
+            } else if e.vram && self.classes[class].vram.iter().any(|s| s.key.is_none()) {
+                self.upload(e.at, e.expert)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Fill the slots with the experts that earlier runs used most, calling `progress` with how many are in and how
+    /// many there will be.
+    pub fn preload(&mut self, mut progress: impl FnMut(usize, usize)) -> Result<()> {
+        self.expect()?;
+        let total = self.missing();
+        while self.missing() > 0 {
+            self.fill(true)?;
+            progress(total - self.missing(), total);
         }
         self.copies.sync()?;
         self.stats = Stats::default();

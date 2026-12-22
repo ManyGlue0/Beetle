@@ -34,3 +34,36 @@ What is different on purpose:
   MiB were.
 - Experts on the CPU work together with parallel requests and with drafting.
 - If Windows does not let the experts in RAM be pinned, they are copied from ordinary memory. FlashQwen stops there.
+
+## GLM-5.3-Flash, against GLM-SSD (November 2026, 25 commits after 0.2.0)
+
+GLM-5.3-Flash UD-IQ2_XXS with packed experts (88.8 GiB) on an NVMe drive that reads 6.5 GB/s, greedy, f16 KV cache,
+December 2026. The first four rows are with the same peak VRAM (20.0 GiB, the desktop included), 7 to 8 GiB of RAM for
+experts, a context of 8448 tokens and the hot experts loaded before the start. The last two are what each engine does
+with its default settings.
+
+| | GLM-SSD | Monopoly |
+|---|---|---|
+| Prompt of 512 tokens | 40.9, 41.0 tok/s | 40.9 tok/s |
+| Prompt of 2048 tokens | 125.4 tok/s | 125.3 tok/s |
+| Prompt of 8192 tokens | 267.5 tok/s | 265 tok/s |
+| Decoding after 512 tokens | 4.57 tok/s | 5.09 tok/s |
+| Defaults: prompt of 2485 tokens | 126.4, 126.2 tok/s | 129.7, 129.9 tok/s |
+| Defaults: 64 tokens after it | 4.34, 4.59 tok/s | 5.3, 5.1 tok/s |
+
+- **Tokens:** with `--repeatable`, and GLM-SSD in its deterministic mode, the same 256 tokens after prompts of 512 and of
+  8192 tokens.
+- **Logits:** in those runs, and for prompts of 2 to 130 tokens, identical in every digit that GLM-SSD prints.
+- **Rounding:** normally the experts' results are added up in the order in which they arrive from the drive, in both
+  engines. Then 121 to 125 of 128 tokens are the same, and the others are near-ties.
+
+What is different on purpose:
+
+- The experts that earlier runs used most are always loaded, in the background: the first prompt can start after 6 to 7
+  seconds, and in a chat or a server the loading goes on while nobody asks anything. GLM-SSD loads them only with
+  `--preload`, and before anything else.
+- `--vram` does not count the 0.3 GiB that CUDA itself takes. GLM-SSD's budget does.
+- Drafting is off unless asked for: with 86 to 89% of the drafts right it made no real difference (5.5 against 5.4
+  tok/s), because the experts of a second token have to be read too.
+
+Not ported: conversations saved to disk, and unloading the model when the server is idle.

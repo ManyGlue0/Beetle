@@ -110,8 +110,9 @@ impl monopoly_runtime::Engine for Engine {
         self.reset(stream)
     }
 
-    fn wait_ready(&self) {
-        self.wait_ready();
+    fn wait_ready(&mut self) -> Result<()> {
+        Engine::wait_ready(self);
+        Ok(())
     }
 
     fn all_logits(&mut self, tokens: &[u32], steps: bool) -> Result<Vec<f32>> {

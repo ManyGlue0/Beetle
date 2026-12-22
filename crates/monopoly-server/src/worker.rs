@@ -49,7 +49,7 @@ impl Worker<'_> {
         loop {
             while streams.iter().any(Option::is_none) {
                 let job = if streams.iter().all(Option::is_none) {
-                    let Ok(job) = jobs.recv() else { return };
+                    let Some(job) = self.wait(jobs) else { return };
                     job
                 } else {
                     match jobs.try_recv() {
@@ -66,6 +66,19 @@ impl Worker<'_> {
                 streams[s] = self.begin(s, job);
             }
             self.pass(&mut streams);
+        }
+    }
+
+    /// The next job. The model goes on loading until there is one.
+    fn wait(&mut self, jobs: &Receiver<Job>) -> Option<Job> {
+        loop {
+            match jobs.try_recv() {
+                Ok(job) => return Some(job),
+                Err(TryRecvError::Disconnected) => return None,
+                // if that fails, so will the next request, which can say so
+                Err(TryRecvError::Empty) if self.model.warm().unwrap_or(false) => {}
+                Err(TryRecvError::Empty) => return jobs.recv().ok(),
+            }
         }
     }
 

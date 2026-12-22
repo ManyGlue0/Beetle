@@ -43,7 +43,7 @@ impl Chat<'_> {
             }
         })?;
         self.help();
-        while let Some(text) = read_message()? {
+        while let Some(text) = self.next_message()? {
             match text.trim() {
                 "" => {}
                 "/exit" | "/quit" => break,
@@ -54,6 +54,13 @@ impl Chat<'_> {
             }
         }
         Ok(())
+    }
+
+    /// The next message, or nothing at the end of the input. The model goes on loading while the user types.
+    fn next_message(&mut self) -> Result<Option<String>> {
+        let reader = std::thread::spawn(read_message);
+        while !reader.is_finished() && self.model.warm()? {}
+        reader.join().expect("reading a line does not panic")
     }
 
     fn help(&self) {

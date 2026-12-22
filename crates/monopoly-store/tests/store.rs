@@ -166,7 +166,7 @@ fn a_store_starts_with_the_experts_used_most() {
     profile.uses.extend([((9, 0), 1 << 40), ((2, 60), 1 << 40), ((0, 1), 1 << 40)]);
     let mut store = model.store(&gpu, None, 30, profile);
     let mut progress = Vec::new();
-    store.preload(&gpu, |n, total| progress.push((n, total))).unwrap();
+    store.preload(|n, total| progress.push((n, total))).unwrap();
     let &(n, total) = progress.last().unwrap();
     assert_eq!(n, total);
     // 18 slots per size and tier at least: the best 9 experts of each layer in VRAM, the next 9 in RAM

@@ -155,7 +155,7 @@ impl Engine {
         gpu.sync()?;
         let config = monopoly_store::Config { vram: free()?, ram, readers, profile };
         let mut store = Store::new(&gpu, &model, layers, packed, config)?;
-        store.preload(&gpu, |done, all| progress("experts", done, all))?;
+        store.expect()?;
         Ok(Self {
             store,
             b,
@@ -195,6 +195,12 @@ impl Engine {
     /// Where the experts are, and which ones were used.
     pub fn store(&self) -> &Store {
         &self.store
+    }
+
+    /// Go on with loading the experts that earlier runs used most. Returns whether some are left.
+    pub fn warm(&mut self) -> Result<bool> {
+        self.store.fill(true)?;
+        Ok(self.store.missing() > 0)
     }
 
     pub fn chat(&self) -> Result<Chat> {

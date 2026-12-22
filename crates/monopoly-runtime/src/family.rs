@@ -122,7 +122,10 @@ pub trait Engine: Model {
     fn reset(&mut self, stream: usize) -> Result<()>;
 
     /// Wait until nothing is loaded in the background any more, for measurements.
-    fn wait_ready(&self) {}
+    fn wait_ready(&mut self) -> Result<()> {
+        while self.warm()? {}
+        Ok(())
+    }
 
     /// Keep for the next time what this one has taught about the model.
     fn remember(&self) -> Result<()> {

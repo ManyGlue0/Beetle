@@ -21,6 +21,8 @@ use memmap2::Mmap;
 
 use crate::types::GgmlType;
 
+/// Threads that read a large tensor.
+const READERS: usize = 4;
 /// Most tensors or metadata keys a header may declare.
 const MAX_COUNT: u64 = 1 << 20;
 /// Longest metadata string, in bytes.
@@ -218,12 +220,29 @@ impl Header {
 
 type Warmer = (Arc<AtomicBool>, JoinHandle<()>);
 
+fn read_at(file: &File, offset: u64, out: &mut [u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    return std::os::unix::fs::FileExt::read_exact_at(file, out, offset);
+    #[cfg(windows)]
+    {
+        let mut done = 0;
+        while done < out.len() {
+            match std::os::windows::fs::FileExt::seek_read(file, &mut out[done..], offset + done as u64)? {
+                0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                n => done += n,
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A model whose tensor data is mapped into memory.
 pub struct Gguf {
     header: Header,
     /// Background reads started by `warm`: stop flag and thread. Stopped and joined before the maps go.
     warmers: Mutex<Vec<Warmer>>,
     maps: Vec<Mmap>,
+    files: Vec<File>,
 }
 
 impl Deref for Gguf {
@@ -247,16 +266,17 @@ impl Gguf {
     /// Open a model from any of its files. Every tensor must lie inside its file.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let header = Header::read_files(shard_paths(path.as_ref())?, true)?;
-        let maps = header
-            .paths
+        let files = header.paths.iter().map(|p| open(p)).collect::<Result<Vec<_>>>()?;
+        let maps = files
             .iter()
+            .zip(&header.paths)
             // SAFETY: a read-only map of a model file, which nothing here modifies.
-            .map(|p| unsafe { Mmap::map(&open(p)?) }.with_context(|| format!("mapping {}", p.display())))
+            .map(|(file, p)| unsafe { Mmap::map(file) }.with_context(|| format!("mapping {}", p.display())))
             .collect::<Result<Vec<_>>>()?;
         for t in &header.tensors {
             ensure!(t.offset + t.n_bytes <= maps[t.shard].len() as u64, "{}: the file changed while opening", t.name);
         }
-        Ok(Self { header, maps, warmers: Default::default() })
+        Ok(Self { header, maps, files, warmers: Default::default() })
     }
 
     /// The raw bytes of one of this model's tensors.
@@ -280,6 +300,23 @@ impl Gguf {
             let _ =
                 unsafe { self.maps[t.shard].unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, off, len) };
         }
+    }
+
+    /// Read a tensor into `out`, with several threads. For large tensors that are copied elsewhere only once this is
+    /// much faster than going through the map, which takes a page fault every 4 KiB.
+    pub fn read(&self, t: &TensorInfo, out: &mut Vec<u8>) -> Result<()> {
+        const PART: usize = 1 << 20;
+        out.resize(t.n_bytes as usize, 0);
+        let part = out.len().div_ceil(READERS).next_multiple_of(PART);
+        let read = |(i, out): (usize, &mut [u8])| read_at(&self.files[t.shard], t.offset + (i * part) as u64, out);
+        let done = match out.len() <= part {
+            true => read((0, out)),
+            false => std::thread::scope(|s| {
+                let threads: Vec<_> = out.chunks_mut(part).enumerate().map(|p| s.spawn(move || read(p))).collect();
+                threads.into_iter().try_for_each(|t| t.join().expect("reading does not panic"))
+            }),
+        };
+        done.with_context(|| format!("reading {}", t.name))
     }
 
     /// Ask the OS to read byte ranges (offset into `t`, length) all at once: random rows then load with concurrent

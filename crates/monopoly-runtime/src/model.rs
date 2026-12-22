@@ -68,4 +68,10 @@ pub trait Model {
 
     /// How drafting went on a stream since this was last asked.
     fn drafted(&mut self, stream: usize) -> Drafted;
+
+    /// While there is nothing else to do: go on for a moment with loading what a model can start without. Returns
+    /// whether some of that is left.
+    fn warm(&mut self) -> Result<bool> {
+        Ok(false)
+    }
 }

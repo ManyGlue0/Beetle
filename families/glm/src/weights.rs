@@ -1,7 +1,7 @@
 //! The model's tensors on the GPU: all of them except the routed experts, which the store brings in, and the token
 //! embeddings, of which a pass reads a few rows.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use anyhow::{Context, Result, ensure};
 use monopoly_core::{Gguf, TensorInfo, codecs};
@@ -145,7 +145,7 @@ impl Weights {
     /// `head`: the layer that drafts too. `progress` is called with the number of layers done.
     pub fn load(gpu: &Gpu, model: &Gguf, cfg: &Config, head: bool, progress: &mut dyn FnMut(usize)) -> Result<Self> {
         let memory = gpu.alloc(vram_bytes(&model.tensors, cfg, head))?;
-        let loader = Loader { gpu, model, cfg, memory: &memory, used: Cell::new(0) };
+        let loader = Loader { gpu, model, cfg, memory: &memory, used: Cell::new(0), read: RefCell::default() };
         let embeddings = model.require(EMBEDDINGS)?;
         let fits = embeddings.dims == [cfg.n_embd as u64, cfg.n_vocab as u64];
         ensure!(fits && codecs::supported(embeddings.ty.id()), "{EMBEDDINGS} is {embeddings:?}");
@@ -173,14 +173,16 @@ struct Loader<'a> {
     cfg: &'a Config,
     memory: &'a DevBuf,
     used: Cell<usize>,
+    /// The last tensor, for its allocation.
+    read: RefCell<Vec<u8>>,
 }
 
 impl Loader<'_> {
     /// A tensor's bytes as they are in the file.
     fn upload(&self, t: &TensorInfo) -> Result<u64> {
-        let at = self.place(self.model.data(t))?;
-        self.model.release(t);
-        Ok(at)
+        let mut data = self.read.borrow_mut();
+        self.model.read(t, &mut data)?;
+        self.place(&data)
     }
 
     fn place(&self, data: &[u8]) -> Result<u64> {
@@ -188,6 +190,8 @@ impl Loader<'_> {
         ensure!(start + room(data.len()) <= self.memory.bytes, "the weights are larger than expected");
         self.used.set(start + room(data.len()));
         self.gpu.write(self.memory.at(start), data)?;
+        // the data may be gone after this
+        self.gpu.sync()?;
         Ok(self.memory.at(start))
     }
 
