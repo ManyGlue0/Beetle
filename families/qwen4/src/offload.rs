@@ -128,7 +128,7 @@ impl Offload {
         let layers: Vec<_> = homes.map(of).collect();
         let resident = layers.iter().rposition(Option::is_some).context("no layer has its experts in RAM")?;
         let experts = Arc::new(Experts {
-            pool: Pool::new(monopoly_cpu::threads()),
+            pool: Arc::new(Pool::new(monopoly_cpu::threads())),
             d: cfg.n_embd,
             hidden: ff,
             n_expert: cfg.n_expert,
@@ -205,9 +205,11 @@ impl Offload {
     /// go to `out`.
     pub fn compute(&self, gpu: &Gpu, layer: usize, t: usize, x: Q8, ids: u64, out: u64) -> Result<()> {
         let (e, at, dev) = (&self.experts, self.at, self.block.dev);
-        gpu.copy(dev + at.values as u64, x.values, t * e.d)?;
-        gpu.copy(dev + at.scales as u64, x.scales, t * e.d / 32 * 4)?;
-        gpu.copy(dev + at.ids as u64, ids, t * e.used * 4)?;
+        gpu.copies(&[
+            (dev + at.values as u64, x.values, t * e.d),
+            (dev + at.scales as u64, x.scales, t * e.d / 32 * 4),
+            (dev + at.ids as u64, ids, t * e.used * 4),
+        ])?;
         let mut calls = self.calls.borrow_mut();
         let call = calls.entry((layer, t)).or_insert_with(|| {
             let (packed, weights) = self.layers[layer].clone().expect("the layer's experts are in VRAM");
@@ -218,10 +220,8 @@ impl Offload {
                 unsafe { experts.run(&weights, block.ptr, &at, t) }
             })
         });
-        // SAFETY: the calls are kept until the buffers of this engine are dropped, which waits for the GPU, and the
-        // recorded passes are gone before
-        unsafe { gpu.launch_host(call) }?;
-        gpu.copy(out, dev + at.out as u64, t * e.used * e.d * 4)
+        gpu.launch_host(call)?;
+        gpu.copies(&[(out, dev + at.out as u64, t * e.used * e.d * 4)])
     }
 
     /// An error if the CPU's part of a pass failed since the last check.

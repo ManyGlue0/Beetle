@@ -1,4 +1,4 @@
-//! Products of quantized rows with q8 activations.
+//! Products of rows, quantized or not, with q8 activations.
 //!
 //! The arithmetic is the GPU's: int8 products summed in groups, then scaled. The groups are added up in another order,
 //! so the results differ in the last bits.
@@ -41,10 +41,23 @@ pub struct Activations {
     scales: Vec<f32>,
     /// Empty if they are arranged for split NVFP4.
     sums: Vec<i32>,
+    /// Scales and sums in the order in which products of four groups of 32 values are added up: for every 128 values
+    /// first those of the lower halves of the groups, and then of the upper ones. Only for whole blocks of 256 values.
+    fours: Vec<([f32; 8], [i32; 8])>,
+    /// What the values were before they were rounded, for rows of floats; empty if that is not known.
+    floats: Vec<f32>,
 }
 
-/// The bits of an NVFP4 scale moved to the place they have in an f32 make 2^-119 times what the scale stands for, if the
-/// values are read as twice what they are. The activations' scales make up for it.
+impl Activations {
+    /// The same with the values before they were rounded, which products with rows of floats then take, as on the GPU.
+    pub fn with(self, floats: &[f32]) -> Self {
+        assert_eq!(floats.len(), self.values.len());
+        Self { floats: floats.to_vec(), ..self }
+    }
+}
+
+/// The bits of an NVFP4 scale moved to the place they have in an f32 make 2^-119 times what the scale stands for, if
+/// the values are read as twice what they are. The activations' scales make up for it.
 const NVFP4_FACTOR: f32 = f32::from_bits((119 + 127) << 23);
 
 /// Twice the values of the 4-bit floats.
@@ -54,7 +67,7 @@ impl Rows {
     /// # Safety
     /// `ptr` must point to `n` rows, which nobody changes while this or a copy of it is used.
     pub unsafe fn new(ptr: *const u8, fmt: u32, k: usize, n: usize) -> Self {
-        assert!(codecs::supported(fmt) && !codecs::is_float(fmt) && k % 32 == 0, "rows of {k} in format {fmt}");
+        assert!(codecs::supported(fmt) && k % 32 == 0, "rows of {k} in format {fmt}");
         let row_bytes = [codecs::row_bytes(fmt, k), 0];
         Self { values: ptr, scales: ptr, layout: Layout::Stored(fmt), k, row_bytes, n }
     }
@@ -78,7 +91,8 @@ impl Rows {
         self.k == other.k && (self.layout == Layout::SplitNvfp4) == (other.layout == Layout::SplitNvfp4)
     }
 
-    /// Activations for products with these rows. `scales`: one for every 32 values, or for every 16. The values are never
+    /// Activations for products with these rows. `scales`: one for every 32 values, or for every 16. The values are
+    /// never
     /// -128.
     pub fn activations(&self, values: &[i8], scales: &[f32]) -> Activations {
         assert_eq!(values.len(), self.k);
@@ -86,8 +100,15 @@ impl Rows {
         let scale = |i: usize| scales[i * scales.len() / (self.k / 16)];
         let sixteens = 0..self.k / 16;
         if self.layout != Layout::SplitNvfp4 {
-            let sums = values.chunks_exact(16).map(|v| v.iter().map(|&v| i32::from(v)).sum()).collect();
-            return Activations { values: values.to_vec(), scales: sixteens.map(scale).collect(), sums };
+            let sums: Vec<i32> = values.chunks_exact(16).map(|v| v.iter().map(|&v| i32::from(v)).sum()).collect();
+            let scales: Vec<f32> = sixteens.map(scale).collect();
+            let place = |i: usize| i / 4 + i % 4 * 2;
+            let four = |f: usize| {
+                let of = |i: usize| 8 * f + place(i);
+                (std::array::from_fn(|i| scales[of(i)]), std::array::from_fn(|i| sums[of(i)]))
+            };
+            let fours = if self.k % 256 == 0 { (0..self.k / 128).map(four).collect() } else { Vec::new() };
+            return Activations { values: values.to_vec(), scales, sums, fours, floats: Vec::new() };
         }
         // a byte has the values i and i + 8 of 16: first the ones in the low halves of 32 bytes, then the others
         let mut arranged = Vec::with_capacity(self.k);
@@ -96,11 +117,22 @@ impl Rows {
                 (0..4).for_each(|s| arranged.extend_from_slice(&block[16 * s + half..][..8]));
             }
         }
-        Activations { values: arranged, scales: sixteens.map(|i| scale(i) * NVFP4_FACTOR).collect(), sums: Vec::new() }
+        let scales = sixteens.map(|i| scale(i) * NVFP4_FACTOR).collect();
+        Activations { values: arranged, scales, sums: Vec::new(), fours: Vec::new(), floats: Vec::new() }
     }
 
     pub fn n(&self) -> usize {
         self.n
+    }
+
+    /// Whether the rows are floats.
+    pub fn is_float(&self) -> bool {
+        matches!(self.layout, Layout::Stored(fmt) if codecs::is_float(fmt))
+    }
+
+    /// Values of a row.
+    pub fn k(&self) -> usize {
+        self.k
     }
 
     /// The values of a row, and its scales.
@@ -128,6 +160,25 @@ impl Rows {
             return unsafe { avx2::dot(self.layout, row, self.k, x) };
         }
         plain(self.layout, row, self.k, x)
+    }
+}
+
+impl Rows {
+    /// The products of row `i` with all of `xs`, which is faster than one after the other.
+    #[inline]
+    pub fn dots(&self, i: usize, xs: &[Activations], out: &mut [f32]) {
+        assert_eq!(xs.len(), out.len());
+        #[cfg(target_arch = "x86_64")]
+        if let (Layout::Stored(fmt), true) = (self.layout, has_avx2()) {
+            assert!(xs.iter().all(|x| x.values.len() == self.k && !x.sums.is_empty()));
+            let [row, _] = self.row(i);
+            let mut parts = xs.chunks(avx2::TOGETHER).zip(out.chunks_mut(avx2::TOGETHER));
+            // SAFETY: the CPU has the instructions, and the row and the activations have k values
+            if parts.all(|(xs, out)| unsafe { avx2::dots(fmt, row, self.k, xs, out) }) {
+                return;
+            }
+        }
+        xs.iter().zip(out).for_each(|(x, out)| *out = self.dot(i, x));
     }
 }
 
@@ -163,6 +214,11 @@ fn plain(layout: Layout, [row, scales]: [&[u8]; 2], k: usize, x: &Activations) -
             return sum;
         }
     };
+    if codecs::is_float(fmt) {
+        let rounded = |i: usize| f32::from(x.values[i]) * x.scales[i / 16];
+        let x = |i: usize| x.floats.get(i).copied().unwrap_or_else(|| rounded(i));
+        return codecs::dequant_row(fmt, row, k).iter().enumerate().map(|(i, w)| w * x(i)).sum();
+    }
     for g in 0..k / 32 {
         let w = codecs::g32(fmt, row, g);
         for (half, scale, min) in [(0, w.s0, w.m0), (1, w.s1, w.m1)] {
@@ -189,18 +245,41 @@ mod tests {
 
     #[test]
     fn products_of_every_format() {
-        for &fmt in codecs::QUANTIZED {
+        for &fmt in codecs::QUANTIZED.iter().chain(&[codecs::F32, codecs::F16, codecs::BF16]) {
             // whole blocks of 256 values have functions of their own in some formats
             for k in [512, 32 * 5] {
                 let blocks = [codecs::Q4_0, codecs::Q8_0, codecs::IQ4_NL, codecs::MXFP4, codecs::Q5_0, codecs::Q5_1];
-                if k % 256 != 0 && !blocks.contains(&fmt) {
+                if k % 256 != 0 && !blocks.contains(&fmt) && !codecs::is_float(fmt) {
                     continue;
                 }
                 let (n, (values, scales)) = (4, activations(k));
                 let data = codecs::random_rows(fmt, k, n, 7);
                 let rows = unsafe { Rows::new(data.as_ptr(), fmt, k, n) };
                 let x = rows.activations(&values, &scales);
+                // together with more others than are computed at once
+                let others: Vec<Activations> = (0..11)
+                    .map(|i| {
+                        let mut other = scales.clone();
+                        other.iter_mut().for_each(|s| *s *= i as f32);
+                        rows.activations(&values, &other)
+                    })
+                    .collect();
+                let exact: Vec<f32> = (0..k).map(|i| (i as f32).sin()).collect();
+                let unrounded = rows.activations(&values, &scales).with(&exact);
                 for i in 0..n {
+                    if codecs::is_float(fmt) {
+                        let weights = codecs::dequant_row(fmt, rows.row(i)[0], k);
+                        let want: f32 = weights.iter().zip(&exact).map(|(w, x)| w * x).sum();
+                        for got in [rows.dot(i, &unrounded), plain(rows.layout, rows.row(i), k, &unrounded)] {
+                            assert!((got - want).abs() < 1e-3 * want.abs().max(0.1), "format {fmt}: {got}, not {want}");
+                        }
+                    }
+                    let mut all = [0.0; 11];
+                    rows.dots(i, &others, &mut all);
+                    let one = rows.dot(i, &x);
+                    let size = 1e-3 * all[10].abs().max(1.0);
+                    let right = |(i, v): (usize, &f32)| (v - i as f32 * one).abs() < size;
+                    assert!(all.iter().enumerate().all(right), "format {fmt}: {all:?}, and {one} alone");
                     let weights = codecs::dequant_row(fmt, rows.row(i)[0], k);
                     let product = |i: usize| f64::from(weights[i] * x.scales[i / 16] * f32::from(x.values[i]));
                     let want: f64 = (0..k).map(product).sum();

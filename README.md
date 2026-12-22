@@ -1,7 +1,7 @@
 # Monopoly
 
-One inference engine for many model families, on a single NVIDIA GPU. Models that don't fit in VRAM run their experts
-on the CPU or stream them from an SSD.
+One inference engine for many model families, on a single NVIDIA GPU. Models that don't fit in VRAM run some
+layers or their experts on the CPU, or stream the experts from an SSD.
 
 **Status: early development.** Qwen4 is complete and [as fast as in FlashQwen](docs/PORTS.md): in the terminal and as a
 server, with images, parallel requests and speculative decoding by its drafting head. If a model does not fit in VRAM,
@@ -45,17 +45,17 @@ monopoly bench qwen4-35b
 monopoly serve qwen4-35b --parallel 4 --images
 ```
 
-`pull` downloads the largest version whose experts fit in VRAM, or the one after a colon, as in
+`pull` downloads the largest version that fits in VRAM, or the one after a colon, as in
 `qwen4-35b:UD-Q4_K_XL`; `--dry-run` only tells which, `--images` adds the image encoder. A download that was interrupted
 goes on with the same command. Models go to `~/.monopoly/models`, or to the first of the folders in `MONOPOLY_MODELS`;
 `monopoly list` shows those that are there, in LM Studio's folder too if it is named in `MONOPOLY_MODELS`. Any model can
 also be given by its `.gguf` file or folder, and one from another repository on Hugging Face as
 `owner/name:quantization`.
 
-What does not fit is worked out when the model is loaded: smaller chunks of the prompt come first, then no drafting, then
-experts in RAM. `--ctx`, `--kv`, `--draft`, `--cpu-layers` and `--vram` decide it instead. `monopoly run --help`
-lists the options, with those that only some families have apart. `monopoly plan qwen4-35b` tells what goes where
-without loading anything.
+What does not fit is worked out when the model is loaded: smaller chunks of the prompt come first, then no drafting,
+then experts in RAM. Dense models keep parts of some layers in RAM too, and draft all the same, which pays there most.
+`--ctx`, `--kv`, `--draft`, `--cpu-layers` and `--vram` decide it instead. `monopoly run --help` lists the options, with
+those that only some families have apart. `monopoly plan qwen4-35b` tells what goes where without loading anything.
 
 GLM's experts are kept where they are used most: in VRAM, in RAM (`--ram` GiB) or on the SSD. Which ones those are is
 noted in `hot-experts.txt` beside the model, so that the next run starts with them; `--forget` leaves the file alone.

@@ -29,7 +29,8 @@ pub struct Turns {
 pub struct State {
     pub layers: Vec<Vec<Kept>>,
     pub drafter: Vec<Kept>,
-    /// The rope tables (`rope_table`), the drafter's last, followed by room for a (t, h, w) position per cell where images need that.
+    /// The rope tables (`rope_table`), the drafter's last, followed by room for a (t, h, w) position per cell where
+    /// images need that.
     pub ropes: Vec<Turns>,
     pub kv: KvFormats,
     pub rooms: Rooms,
@@ -59,8 +60,8 @@ impl Rooms {
         if window == 0 || ring >= self.positions { (self.positions, false) } else { (ring, true) }
     }
 
-    /// The cells for something that is kept by position, whether they are a ring, and how many of the last positions are
-    /// needed; nothing if it changes with every token.
+    /// The cells for something that is kept by position, whether they are a ring, and how many of the last positions
+    /// are needed; nothing if it changes with every token.
     pub fn of(self, memory: Memory) -> Option<(usize, bool, usize)> {
         match memory {
             Memory::Changing(_) => None,

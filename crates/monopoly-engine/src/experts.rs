@@ -2,11 +2,13 @@
 
 use anyhow::{Result, bail, ensure};
 use monopoly_core::Header;
+use monopoly_cpu::{Gating, Projection};
 use monopoly_cuda::ops::{self, GroupRoom, Matrix, Routed, Rows};
 use monopoly_cuda::{DevBuf, args};
 
 use crate::load::{Loader, check};
 use crate::network::Network;
+use crate::offload::{Block, Input, Route};
 use crate::pass::Pass;
 
 /// Most experts, and most that a token goes to.
@@ -34,6 +36,8 @@ pub enum Score {
 }
 
 pub struct Experts {
+    /// The layer, if the experts stay in RAM.
+    home: Option<usize>,
     of: Mixture,
     router: Matrix,
     /// What is added to the scores to pick by, but not to the weights.
@@ -86,20 +90,49 @@ impl Loader<'_> {
             ["gate_inp", "gate_exps", "up_exps", "down_exps"].map(|s| format!("blk.{l}.ffn_{s}.weight"));
         let bias = format!("blk.{l}.exp_probs_b.bias");
         let rows = of.count * of.inner;
-        let gate_up = match self.interleaved([&gate, &up], of.count)? {
+        let mut home = self.home(l)?;
+        let gate_up = match self.interleaved_at(home.as_mut(), [&gate, &up], of.count)? {
             Some(both) => {
                 check(&both, 2 * rows, width, &gate)?;
                 vec![both]
             }
-            None => vec![self.quantized(&gate, rows, width)?, self.quantized(&up, rows, width)?],
+            None => {
+                let mut one = |name| self.quantized_at(home.as_mut(), name, rows, width);
+                vec![one(&gate)?, one(&up)?]
+            }
         };
-        Ok(Experts {
+        let experts = Experts {
+            home: home.is_some().then_some(l),
             of,
             router: self.matrix(&router, of.count, width)?,
             bias: self.model.tensor(&bias).map(|_| self.vector(&bias, of.count)).transpose()?,
             gate_up,
-            down: self.quantized(&down, of.count * width, of.inner)?,
-        })
+            down: self.quantized_at(home.as_mut(), &down, of.count * width, of.inner)?,
+        };
+        if let (Some(homes), Some(home)) = (&self.homes, home) {
+            let whole = |m: &Matrix, step| Projection { rows: home.rows(m, 0, m.n), first: 0, step };
+            let (gate, up) = match &experts.gate_up[..] {
+                [both] => {
+                    let gate = whole(both, 2 * of.inner);
+                    (gate, Projection { first: of.inner, ..gate })
+                }
+                [gate, up] => (whole(gate, of.inner), whole(up, of.inner)),
+                _ => unreachable!("gate and up are one or two matrices"),
+            };
+            let factors = [Vec::new(), Vec::new()];
+            let layer = monopoly_cpu::Layer { gate, up, down: whole(&experts.down, width), factors };
+            let sizes = monopoly_cpu::Experts {
+                pool: homes.pool.clone(),
+                d: width,
+                hidden: of.inner,
+                n_expert: of.count,
+                used: of.used,
+                gating: Gating::Silu,
+                add_up: true,
+            };
+            homes.left.borrow_mut().insert(l, (home, Block::Experts(sizes, layer)));
+        }
+        Ok(experts)
     }
 }
 
@@ -107,8 +140,8 @@ impl<N: Network> Pass<'_, N> {
     /// Experts over `b.x`, with their output in `b.y`. `scratch`: room for `Mixture::scratch`.
     pub fn experts(&self, w: &Experts, scratch: &[u64]) -> Result<()> {
         let (b, gpu, t, step) = (self.b, self.gpu, self.t, self.step());
-        let (Mixture { count, used, inner, score, scale }, d) = (w.of, self.net.trunk().output.k);
-        let &[router, ids, weights, gate_up, between, outputs, groups] = scratch else {
+        let Mixture { count, used, score, scale, .. } = w.of;
+        let &[router, ids, weights, ..] = scratch else {
             unreachable!("a block of experts has seven buffers")
         };
         step.products(b.x.ptr, &[(&w.router, router)])?;
@@ -116,6 +149,20 @@ impl<N: Network> Pass<'_, N> {
             router, w.bias.as_ref().map_or(0, |b| b.ptr), score as i32, scale, count as i32, used as i32, ids, weights,
         ])?;
 
+        if let (Some(l), Some(offload)) = (w.home, self.offload) {
+            let x = Input { floats: b.x.ptr, q8: b.q8.q8(), route: Some(Route { ids, weights }) };
+            return offload.run(gpu, (l, t), (x, b.y.ptr), || self.routed(w, scratch));
+        }
+        self.routed(w, scratch)
+    }
+
+    /// The experts that have been chosen, on the GPU.
+    fn routed(&self, w: &Experts, scratch: &[u64]) -> Result<()> {
+        let (b, gpu, t, step) = (self.b, self.gpu, self.t, self.step());
+        let (Mixture { count, used, inner, .. }, d) = (w.of, self.net.trunk().output.k);
+        let &[_, ids, weights, gate_up, between, outputs, groups] = scratch else {
+            unreachable!("a block of experts has seven buffers")
+        };
         let (q, slots) = (b.q8.q8(), t * used);
         let groups = if step.single {
             None

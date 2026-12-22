@@ -64,6 +64,7 @@ impl<N: Network> Engine<N> {
             Seen::Listed { list: self.gpu.upload(&list)?, count: self.gpu.upload(&count)? }
         };
         let pass = Pass { images: &images, sets: Some(&sets), ..pass };
+        self.settle_weights(n)?;
         self.gpu.write(b.tokens.ptr, &r.prompt.tokens)?;
         self.gpu.write(b.position.ptr, &[0i32])?;
         pass.layers()?;
@@ -77,6 +78,7 @@ impl<N: Network> Engine<N> {
             let logits: Vec<f32> = self.gpu.read(rows.ptr, slots.len() * vocab)?;
             scores.extend(slots.iter().zip(logits.chunks_exact(vocab)).map(|(slot, logits)| slot.scores(logits)));
         }
+        self.check_cpu()?;
         Ok(scores)
     }
 }

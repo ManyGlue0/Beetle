@@ -1,5 +1,5 @@
-//! LFM models that answer questions instead of writing (d1). d1-3B reads from left to right, a question at a time. d1-2B
-//! reads both ways, and up to 16 questions after what they are about.
+//! LFM models that answer questions instead of writing (d1). d1-3B reads from left to right, a question at a time.
+//! d1-2B reads both ways, and up to 16 questions after what they are about.
 
 mod answer;
 mod prompt;

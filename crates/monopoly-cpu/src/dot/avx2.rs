@@ -6,10 +6,15 @@ use std::arch::x86_64::*;
 
 use monopoly_core::codec_tables::*;
 use monopoly_core::codecs::{
-    self, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, MXFP4, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0R,
+    self, F16, F32, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, MXFP4, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0R,
 };
 
 use super::{Activations, Layout, NVFP4_VALUES};
+
+/// Most activations for `dots`.
+pub const TOGETHER: usize = 8;
+/// How many bytes ahead of the products rows are fetched from RAM.
+const AHEAD: usize = 1024;
 
 /// 32 values: with a scale and an offset for each half.
 struct Group {
@@ -28,14 +33,12 @@ pub unsafe fn dot(layout: Layout, [row, scales]: [&[u8]; 2], k: usize, x: &Activ
         Layout::SplitQ8 => return dot_split_q8(p, scales.as_ptr(), k, x),
         Layout::SplitNvfp4 => return dot_split_nvfp4(p, scales.as_ptr(), k, x),
     };
-    if k % 256 == 0 {
-        match fmt {
-            IQ4_XS => return dot_iq4xs(p, k, x),
-            Q4_K => return dot_q4k(p, k, x),
-            Q5_K => return dot_q5k(p, k, x),
-            Q6_K => return dot_q6k(p, k, x),
-            _ => {}
-        }
+    if codecs::is_float(fmt) {
+        return dot_float(fmt, p, k, x);
+    }
+    let mut out = [0.0];
+    if dots(fmt, row, k, std::slice::from_ref(x), &mut out) {
+        return out[0];
     }
     let ones = _mm256_set1_epi16(1);
     let mut sum = _mm256_setzero_ps();
@@ -50,6 +53,30 @@ pub unsafe fn dot(layout: Layout, [row, scales]: [&[u8]; 2], k: usize, x: &Activ
         offset += w.mins[0] * a * x.sums[2 * g] as f32 + w.mins[1] * b * x.sums[2 * g + 1] as f32;
     }
     total(sum) - offset
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot_float(fmt: u32, row: *const u8, k: usize, x: &Activations) -> f32 {
+    let mut sum = _mm256_setzero_ps();
+    for i in 0..k / 8 {
+        let w = match fmt {
+            F32 => _mm256_loadu_ps(row.add(32 * i).cast()),
+            F16 => _mm256_cvtph_ps(_mm_loadu_si128(row.add(16 * i).cast())),
+            _ => {
+                let half = _mm256_cvtepu16_epi32(_mm_loadu_si128(row.add(16 * i).cast()));
+                _mm256_castsi256_ps(_mm256_slli_epi32(half, 16))
+            }
+        };
+        let v = if x.floats.is_empty() {
+            let v = _mm256_cvtepi8_epi32(_mm_loadl_epi64(x.values.as_ptr().add(8 * i).cast()));
+            _mm256_mul_ps(_mm256_cvtepi32_ps(v), _mm256_set1_ps(x.scales[i / 2]))
+        } else {
+            _mm256_loadu_ps(x.floats.as_ptr().add(8 * i))
+        };
+        sum = _mm256_fmadd_ps(v, w, sum);
+    }
+    total(sum)
 }
 
 #[inline]
@@ -113,18 +140,6 @@ unsafe fn total(v: __m256) -> f32 {
 #[target_feature(enable = "f16c")]
 unsafe fn f16(p: *const u8) -> f32 {
     _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(p.cast::<u16>().read_unaligned()))))
-}
-
-/// The scale and minimum, 6 bits each, of group `j` of a block in Q4_K or Q5_K.
-#[inline]
-unsafe fn scale_min(b: *const u8, j: usize) -> (f32, f32) {
-    let s = |i: usize| *b.add(4 + i);
-    let (scale, min) = if j < 4 {
-        (s(j) & 63, s(j + 4) & 63)
-    } else {
-        ((s(j + 4) & 15) | ((s(j - 4) >> 6) << 4), (s(j + 4) >> 4) | ((s(j) >> 6) << 4))
-    };
-    (scale.into(), min.into())
 }
 
 /// Group `g` of a row, in the common formats without the plain decoder.
@@ -275,112 +290,167 @@ static MASKS: [u64; 256] = {
 
 // The most common formats, a block of 256 values at a time.
 
-#[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn dot_iq4xs(row: *const u8, k: usize, x: &Activations) -> f32 {
-    let ones = _mm256_set1_epi16(1);
-    let mut sums = [_mm256_setzero_ps(); 2];
-    for block in 0..k / 256 {
-        let b = row.add(block * 136);
-        let d = f16(b);
-        let (high, low) = (u32::from(b.add(2).cast::<u16>().read_unaligned()), u32_at(b.add(4)));
-        for j in 0..8 {
-            let g = 8 * block + j;
-            let scale = (low >> (4 * j) & 15 | (high >> (2 * j) & 3) << 4) as i32 - 32;
-            let q = looked_up(&KVALUES_IQ4NL, b.add(8 + 16 * j));
-            let v = _mm256_sign_epi8(values(x, g), q);
-            let product = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(q), v), ones);
-            // both halves of a group have the same scales
-            let scale = _mm256_set1_ps(d * scale as f32 * x.scales[2 * g]);
-            sums[j % 2] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(product), scale, sums[j % 2]);
-        }
-    }
-    total(_mm256_add_ps(sums[0], sums[1]))
+/// Four groups of 32 values, which are half a block of 256.
+struct Four {
+    q: [__m256i; 4],
+    /// For the lower halves of the groups, and then for the upper ones.
+    scales: __m256,
+    mins: __m256,
 }
 
-/// The values of Q4_K and Q5_K are unsigned; their minimums are applied to the sums of the activations.
-#[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn dot_q4k(row: *const u8, k: usize, x: &Activations) -> f32 {
-    let (m4, ones) = (_mm256_set1_epi8(15), _mm256_set1_epi16(1));
-    let mut sums = [_mm256_setzero_ps(); 2];
-    let mut offset = 0.0;
-    for block in 0..k / 256 {
-        let b = row.add(block * 144);
-        let (d, dmin) = (f16(b), f16(b.add(2)));
-        for pair in 0..4 {
-            let both = load(b.add(16 + 32 * pair));
-            for half in 0..2 {
-                let j = 2 * pair + half;
-                let g = 8 * block + j;
-                let (scale, min) = scale_min(b, j);
-                let q = _mm256_and_si256(if half == 0 { both } else { _mm256_srli_epi16(both, 4) }, m4);
-                let product = _mm256_madd_epi16(_mm256_maddubs_epi16(q, values(x, g)), ones);
-                let scale = _mm256_set1_ps(d * scale * x.scales[2 * g]);
-                sums[half] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(product), scale, sums[half]);
-                offset += dmin * min * x.scales[2 * g] * (x.sums[2 * g] + x.sums[2 * g + 1]) as f32;
-            }
-        }
-    }
-    total(_mm256_add_ps(sums[0], sums[1])) - offset
-}
+/// What the values of a `Four` are.
+type Kind = u8;
+/// Not negative, and so small that the sums of eight products fit in 16 bits.
+const SMALL: Kind = 0;
+/// Not negative.
+const POSITIVE: Kind = 1;
+/// Of both signs, but never -128, and without minimums.
+const SIGNED: Kind = 2;
 
-/// Q4_K with a fifth bit for each value, those of group j being the bits j of 32 bytes.
+/// Products of a row with several activations, which are added to `out`. `four` decodes half a block of `size` bytes.
+#[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn dot_q5k(row: *const u8, k: usize, x: &Activations) -> f32 {
-    let (m4, one, ones) = (_mm256_set1_epi8(15), _mm256_set1_epi8(1), _mm256_set1_epi16(1));
-    let mut sums = [_mm256_setzero_ps(); 2];
-    let mut offset = 0.0;
+unsafe fn dots_of_blocks<const KIND: Kind>(
+    (row, k, size): (*const u8, usize, usize),
+    xs: &[Activations],
+    out: &mut [f32],
+    four: impl Fn(*const u8, usize) -> Four,
+) {
+    let mut sums = [_mm256_setzero_ps(); TOGETHER];
     for block in 0..k / 256 {
-        let b = row.add(block * 176);
-        let (d, dmin) = (f16(b), f16(b.add(2)));
-        let fifth = load(b.add(16));
-        for pair in 0..4 {
-            let both = load(b.add(48 + 32 * pair));
-            for half in 0..2 {
-                let j = 2 * pair + half;
-                let g = 8 * block + j;
-                let (scale, min) = scale_min(b, j);
-                let low = _mm256_and_si256(if half == 0 { both } else { _mm256_srli_epi16(both, 4) }, m4);
-                let high = _mm256_slli_epi16(_mm256_and_si256(shift(fifth, j), one), 4);
-                let q = _mm256_or_si256(low, high);
-                let product = _mm256_madd_epi16(_mm256_maddubs_epi16(q, values(x, g)), ones);
-                let scale = _mm256_set1_ps(d * scale * x.scales[2 * g]);
-                sums[half] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(product), scale, sums[half]);
-                offset += dmin * min * x.scales[2 * g] * (x.sums[2 * g] + x.sums[2 * g + 1]) as f32;
-            }
-        }
-    }
-    total(_mm256_add_ps(sums[0], sums[1])) - offset
-}
-
-/// The values stay unsigned here too, and the 32 to subtract is applied to the sums of the activations.
-#[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn dot_q6k(row: *const u8, k: usize, x: &Activations) -> f32 {
-    let (m4, m2, ones) = (_mm256_set1_epi8(15), _mm256_set1_epi8(3), _mm256_set1_epi16(1));
-    let mut sums = [_mm256_setzero_ps(); 2];
-    let mut offset = 0.0;
-    for block in 0..k / 256 {
-        let b = row.add(block * 210);
-        let d = f16(b.add(208));
+        let b = row.add(block * size);
+        _mm_prefetch::<_MM_HINT_T0>(b.add(AHEAD).cast());
+        _mm_prefetch::<_MM_HINT_T0>(b.add(AHEAD + 64).cast());
+        _mm_prefetch::<_MM_HINT_T0>(b.add(AHEAD + 128).cast());
         for half in 0..2 {
-            let low = [load(b.add(64 * half)), load(b.add(64 * half + 32))];
-            let high = load(b.add(128 + 32 * half));
-            for j in 0..4 {
-                let g = 8 * block + 4 * half + j;
-                let both = low[j % 2];
-                let four = _mm256_and_si256(if j < 2 { both } else { _mm256_srli_epi16(both, 4) }, m4);
-                let two = _mm256_slli_epi16(_mm256_and_si256(shift(high, 2 * j), m2), 4);
-                let q = _mm256_or_si256(four, two);
-                let product = _mm256_madd_epi16(_mm256_maddubs_epi16(q, values(x, g)), ones);
-                let scale = |i: usize| {
-                    let scale = b.add(192 + 8 * half + 2 * j + i).cast::<i8>().read();
-                    d * f32::from(scale) * x.scales[2 * g + i]
-                };
-                let (s0, s1) = (scale(0), scale(1));
-                let scales = _mm256_set_m128(_mm_set1_ps(s1), _mm_set1_ps(s0));
-                sums[j % 2] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(product), scales, sums[j % 2]);
-                offset += 32.0 * (s0 * x.sums[2 * g] as f32 + s1 * x.sums[2 * g + 1] as f32);
+            let w = four(b, half);
+            let at = 2 * block + half;
+            for (x, sum) in xs.iter().zip(&mut sums) {
+                *sum = _mm256_add_ps(*sum, product::<KIND>(&w, x, at));
             }
         }
     }
-    total(_mm256_add_ps(sums[0], sums[1])) - offset
+    out.iter_mut().zip(sums).for_each(|(out, sum)| *out = total(sum));
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn product<const KIND: Kind>(w: &Four, x: &Activations, at: usize) -> __m256 {
+    let ones = _mm256_set1_epi16(1);
+    let two = |j: usize| {
+        let (q, v) = (w.q[j], values(x, 4 * at + j));
+        if KIND == SIGNED { products(q, v) } else { _mm256_maddubs_epi16(q, v) }
+    };
+    let (x_scales, x_sums) = x.fours.get_unchecked(at);
+    let x_scales = _mm256_loadu_ps(x_scales.as_ptr());
+    let all = if KIND == SMALL {
+        let sums = _mm256_hadd_epi16(_mm256_hadd_epi16(two(0), two(1)), _mm256_hadd_epi16(two(2), two(3)));
+        _mm256_madd_epi16(sums, ones)
+    } else {
+        let four = |j: usize| _mm256_madd_epi16(two(j), ones);
+        _mm256_hadd_epi32(_mm256_hadd_epi32(four(0), four(1)), _mm256_hadd_epi32(four(2), four(3)))
+    };
+    let all = _mm256_mul_ps(_mm256_cvtepi32_ps(all), w.scales);
+    if KIND == SIGNED {
+        return _mm256_mul_ps(all, x_scales);
+    }
+    let x_sums = _mm256_cvtepi32_ps(load(x_sums.as_ptr().cast()));
+    _mm256_mul_ps(_mm256_fnmadd_ps(w.mins, x_sums, all), x_scales)
+}
+
+/// Four bytes, one for each group, for both halves of the groups.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn for_both(bytes: u32) -> __m256 {
+    let four = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(bytes as i32));
+    _mm256_cvtepi32_ps(_mm256_broadcastsi128_si256(four))
+}
+
+/// The scales of half a block in Q4_K or Q5_K, and its minimums, 6 bits each.
+#[inline]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn scales_mins(b: *const u8, half: usize) -> (__m256, __m256) {
+    let [a, m, c] = [4, 8, 12].map(|i| u32_at(b.add(i)));
+    let (six, four, two) = (0x3f3f_3f3f, 0x0f0f_0f0f, 0x0303_0303);
+    let (scales, mins) = if half == 0 {
+        (a & six, m & six)
+    } else {
+        (c & four | (a >> 6 & two) << 4, c >> 4 & four | (m >> 6 & two) << 4)
+    };
+    let of = |bytes: u32, scale: *const u8| _mm256_mul_ps(_mm256_set1_ps(f16(scale)), for_both(bytes));
+    (of(scales, b), of(mins, b.add(2)))
+}
+
+/// The products of a row with up to `TOGETHER` activations, for formats and rows made of blocks of 256 values; false
+/// for others.
+///
+/// # Safety
+/// The CPU must have AVX2, FMA and F16C, and `row` and all of `xs` must have `k` values.
+#[target_feature(enable = "avx2,fma,f16c")]
+pub unsafe fn dots(fmt: u32, row: &[u8], k: usize, xs: &[Activations], out: &mut [f32]) -> bool {
+    if k % 256 != 0 {
+        return false;
+    }
+    let (m4, row) = (_mm256_set1_epi8(15), row.as_ptr());
+    let low = |both: __m256i, second: bool| {
+        _mm256_and_si256(if second { _mm256_srli_epi16(both, 4) } else { both }, m4)
+    };
+    match fmt {
+        Q4_K => dots_of_blocks::<SMALL>((row, k, 144), xs, out, |b, half| {
+            let two = [load(b.add(16 + 64 * half)), load(b.add(48 + 64 * half))];
+            let (scales, mins) = scales_mins(b, half);
+            let q = [low(two[0], false), low(two[0], true), low(two[1], false), low(two[1], true)];
+            Four { q, scales, mins }
+        }),
+        // Q4_K with a fifth bit for each value, those of group j being the bits j of 32 bytes
+        Q5_K => dots_of_blocks::<SMALL>((row, k, 176), xs, out, |b, half| {
+            let two = [load(b.add(48 + 64 * half)), load(b.add(80 + 64 * half))];
+            let bits = load(b.add(16));
+            let bits = if half == 0 { bits } else { _mm256_srli_epi16(bits, 4) };
+            let with = |low, high| _mm256_or_si256(low, _mm256_and_si256(high, _mm256_set1_epi8(16)));
+            let (scales, mins) = scales_mins(b, half);
+            let q = [
+                with(low(two[0], false), _mm256_slli_epi16(bits, 4)),
+                with(low(two[0], true), _mm256_slli_epi16(bits, 3)),
+                with(low(two[1], false), _mm256_slli_epi16(bits, 2)),
+                with(low(two[1], true), _mm256_slli_epi16(bits, 1)),
+            ];
+            Four { q, scales, mins }
+        }),
+        // the 32 to subtract is a minimum
+        Q6_K => dots_of_blocks::<POSITIVE>((row, k, 210), xs, out, |b, half| {
+            let two = [load(b.add(64 * half)), load(b.add(64 * half + 32))];
+            let bits = load(b.add(128 + 32 * half));
+            let with = |low, high| _mm256_or_si256(low, _mm256_and_si256(high, _mm256_set1_epi8(48)));
+            let q = [
+                with(low(two[0], false), _mm256_slli_epi16(bits, 4)),
+                with(low(two[1], false), _mm256_slli_epi16(bits, 2)),
+                with(low(two[0], true), bits),
+                with(low(two[1], true), _mm256_srli_epi16(bits, 2)),
+            ];
+            // one for each half of a group
+            let order = _mm_setr_epi8(0, 2, 4, 6, 1, 3, 5, 7, -1, -1, -1, -1, -1, -1, -1, -1);
+            let scales = _mm_shuffle_epi8(_mm_loadl_epi64(b.add(192 + 8 * half).cast()), order);
+            let d = _mm256_set1_ps(f16(b.add(208)));
+            let scales = _mm256_mul_ps(d, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(scales)));
+            Four { q, scales, mins: _mm256_mul_ps(scales, _mm256_set1_ps(32.0)) }
+        }),
+        Q8_0R => dots_of_blocks::<SIGNED>((row, k, 272), xs, out, |b, half| {
+            let scales = _mm_cvtph_ps(_mm_loadl_epi64(b.add(8 * half).cast()));
+            let q = [0, 1, 2, 3].map(|j| load(b.add(16 + 128 * half + 32 * j)));
+            Four { q, scales: _mm256_set_m128(scales, scales), mins: _mm256_setzero_ps() }
+        }),
+        IQ4_XS => dots_of_blocks::<SIGNED>((row, k, 136), xs, out, |b, half| {
+            // the low four bits of the scales, and the high two
+            let low = u32::from(b.add(4 + 2 * half).cast::<u16>().read_unaligned());
+            let high = u32::from(*b.add(2 + half));
+            let scale = |j: usize| (low >> (4 * j) & 15 | (high >> (2 * j) & 3) << 4) << (8 * j);
+            let scales = for_both(scale(0) | scale(1) | scale(2) | scale(3));
+            let scales = _mm256_mul_ps(_mm256_set1_ps(f16(b)), _mm256_sub_ps(scales, _mm256_set1_ps(32.0)));
+            let q = [0, 1, 2, 3].map(|j| looked_up(&KVALUES_IQ4NL, b.add(8 + 64 * half + 16 * j)));
+            Four { q, scales, mins: _mm256_setzero_ps() }
+        }),
+        _ => return false,
+    }
+    true
 }

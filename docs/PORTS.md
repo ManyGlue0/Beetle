@@ -42,14 +42,17 @@ loaded at the start, and at most so much VRAM:
 | VRAM | experts that do not fit in VRAM | prompt | writing |
 |---|---|---|---|
 | 24 GB | none | 2879 tok/s | 157.8 tok/s |
-| 10 GiB | 27 layers in RAM, for the CPU (11 GiB) | 1503 tok/s | 43.3 tok/s |
+| 10 GiB | 27 layers in RAM, for the CPU (11 GiB) | 1777 to 1802 tok/s | 54.9 to 60.3 tok/s |
 | 10 GiB | 10.5 GiB of RAM, packed file | 605, 648 tok/s | 50.5, 48.7 tok/s |
 | 10 GiB | 4 GiB of RAM, packed file | 530, 562 tok/s | 42.1, 42.1 tok/s |
 | 10 GiB | 4 GiB of RAM, packed file, chunks of 4096 | 827, 823 tok/s | 34.7, 35.1 tok/s |
 | 10 GiB | 4 GiB of RAM, model file | 261, 268 tok/s | 35.2, 35.2 tok/s |
-| 6 GiB | 37 layers in RAM, for the CPU (16 GiB) | 1028 tok/s | 29.9 tok/s |
+| 6 GiB | 37 layers in RAM, for the CPU (15 GiB) | 1270 tok/s | 43.9 to 44.1 tok/s |
 | 6 GiB | 12 GiB of RAM, packed file | 611, 606 tok/s | 33.8, 33.6 tok/s |
 | 6 GiB | 4 GiB of RAM, packed file | 452, 451 tok/s | 25.4, 25.1 tok/s |
+
+The rows for the CPU are from the end of December, with the faster way there and back; before, writing took place at 43 to 44
+and 32 to 34 tok/s.
 
 Reading them from the disk does not change the logits by a bit, for 200 tokens in chunks and for 60 single steps.
 
@@ -235,7 +238,21 @@ Several requests at once, all tokens together:
 How many drafts pay is learned from how many of the last ones were right, up to 5 per pass; `--draft` sets a number. With
 two requests, drafting for each in turn is faster than one pass for both; from three on, one pass is.
 
-The automatic context has 135168 tokens on this card, or 102400 with the image encoder. The model has to fit in VRAM.
+The automatic context has 135168 tokens on this card, or 102400 with the image encoder.
+
+With the feed-forward blocks of 24 of the 64 layers in RAM, a context of 8192 tokens, and llama.cpp with the same tensors
+in RAM (`-ot`):
+
+| | llama.cpp | Monopoly |
+|---|---|---|
+| Prompt of 512 tokens | 547 tok/s | 1077 to 1131 tok/s |
+| Prompt of 4096 tokens | 658 tok/s | 1215 tok/s |
+| Writing without drafts | 7.8 to 8.0 tok/s | 7.5 to 8.1 tok/s |
+| Four prompts of a sentence, with drafts (4 in llama.cpp) | 17.7 to 21.5 tok/s | 17.2 to 21.3 tok/s |
+
+Whole layers in RAM (`-ngl 50`), which take as much VRAM, are no faster in llama.cpp. Both are as fast as the RAM, which
+other programs use too. The logits differ by a KL divergence of 0.0008 from those of a chunk in VRAM, and those of single
+steps in VRAM by 0.0007.
 
 LoRA adapters: with a random one for all 186 matrices of the 0.8B, of rank 16 and large enough to change 9 of 40 tokens, the
 most likely token is the same as in llama.cpp with the same adapter after 39 of 40, and in the last case the two best are
@@ -288,6 +305,9 @@ Compared in the same way, greedy, December 2026. All of the model is in VRAM.
 | LFM3-1.7B, Q8_0 | 12,300 to 12,900 tok/s | 18,600 to 18,900 tok/s | 245 tok/s | 314 to 321 tok/s |
 | LFM2.5-8B-A1B, UD-Q4_K_XL | 12,260 tok/s | 17,113 tok/s | 360 tok/s | 411 tok/s |
 | LFM2.5-24B-A2B, UD-Q4_K_XL | 6,374 tok/s | 9,235 tok/s | 217 tok/s | 268 tok/s |
+
+With the experts of 20 of the 24B's 40 layers in RAM, llama.cpp reads 4096 tokens at 861 tok/s and writes 50 to 51 tok/s, and
+Monopoly 3270 to 3310 and 57 to 60 tok/s.
 
 - **Logits:** the most likely token is the same after all 40 tokens that were compared with LFM2-1.2B, and after 39 with
   LFM3-1.7B; the KL divergence is 0.003 and 0.007 on average. With experts, a small difference can choose another expert,

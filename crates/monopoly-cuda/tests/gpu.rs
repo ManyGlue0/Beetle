@@ -93,6 +93,7 @@ fn profiling_counts_launches() {
 fn the_cpu_works_in_a_recorded_pass() {
     use monopoly_cuda::HostFn;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let gpu = gpu();
     let (block, n) = (Arc::new(gpu.alloc_pinned(256).unwrap()), 64);
     let shared = block.clone();
@@ -103,7 +104,7 @@ fn the_cpu_works_in_a_recorded_pass() {
     let x = gpu.upload(&vec![3i32; n]).unwrap();
     let work = || {
         gpu.copy(block.dev, x.ptr, 256)?;
-        unsafe { gpu.launch_host(&double) }?;
+        gpu.launch_host(&double)?;
         gpu.copy(x.ptr, block.dev, 256)
     };
     let graph = gpu.record(work).unwrap();
@@ -112,9 +113,36 @@ fn the_cpu_works_in_a_recorded_pass() {
     }
     assert_eq!(gpu.read::<i32>(x.ptr, n).unwrap(), vec![3 * 32; n]);
     assert!(!double.panicked());
+    // many in a row, recorded and not, with the thread asleep in between
+    gpu.write(x.ptr, &vec![1i32; n]).unwrap();
+    let (count, seen) = (Arc::new(AtomicUsize::new(0)), block.clone());
+    let counted = count.clone();
+    // SAFETY: as above
+    let next = HostFn::new(move || unsafe {
+        let v = std::slice::from_raw_parts_mut(seen.ptr.cast::<i32>(), n);
+        assert!(v.iter().all(|&x| x == v[0]), "{v:?}");
+        v.iter_mut().for_each(|x| *x += 1);
+        counted.fetch_add(1, Ordering::Relaxed);
+    });
+    let one = || {
+        gpu.copy(block.dev, x.ptr, 256)?;
+        gpu.launch_host(&next)?;
+        gpu.copy(x.ptr, block.dev, 256)
+    };
+    let graph = gpu.record(|| (0..20).try_for_each(|_| one())).unwrap();
+    for round in 0..100 {
+        gpu.replay(&graph).unwrap();
+        one().unwrap();
+        if round % 25 == 0 {
+            gpu.sync().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+    }
+    assert_eq!(gpu.read::<i32>(x.ptr, n).unwrap(), vec![1 + 100 * 21; n]);
+    assert!(!next.panicked() && count.load(Ordering::Relaxed) == 2100);
 
     let wrong = HostFn::new(|| panic!("on purpose"));
-    unsafe { gpu.launch_host(&wrong) }.unwrap();
+    gpu.launch_host(&wrong).unwrap();
     gpu.sync().unwrap();
     assert!(wrong.panicked() && !wrong.panicked());
 }

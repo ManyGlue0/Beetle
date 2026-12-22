@@ -32,8 +32,8 @@ impl ShortConv {
 }
 
 impl Step<'_> {
-    /// Over the rows at `x`, whose quantized form is in `q8`, from the first one's `position` on; the output at `y`. `m`:
-    /// room for `ShortConv::scratch`.
+    /// Over the rows at `x`, whose quantized form is in `q8`, from the first one's `position` on; the output at `y`.
+    /// `m`: room for `ShortConv::scratch`.
     pub fn short_conv(&self, w: &ShortConv, rows: Rows, position: u64, m: [u64; 2], x: u64, y: u64) -> Result<()> {
         let (gpu, t, [product, out]) = (self.gpu, self.t, m);
         let (d, before) = (w.out.k, w.kernel - 1);

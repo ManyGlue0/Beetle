@@ -1,5 +1,5 @@
-//! How a question is put to a model, and which tokens stand for its answers. The texts are those of the `systemone` template
-//! in the models' files and, for the kinds of questions that has not, of the code that comes with d1-2B.
+//! How a question is put to a model, and which tokens stand for its answers. The texts are those of the `systemone`
+//! template in the models' files and, for the kinds of questions that has not, of the code that comes with d1-2B.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -243,8 +243,8 @@ impl Writer {
         self.with_slots(p, &(1..=most).flat_map(of).collect::<Vec<_>>(), most < INSTANCES, &labels)
     }
 
-    /// Let the answer have a line for each of `names`, which the model fills in after the colon. `cut`: it has learned to
-    /// see more lines after these.
+    /// Let the answer have a line for each of `names`, which the model fills in after the colon. `cut`: it has learned
+    /// to see more lines after these.
     fn with_slots(&self, p: Prompt, names: &[String], cut: bool, labels: &dyn Fn(usize) -> Labels) -> Result<Put> {
         let mut tokens = p.tokens(&self.tokenizer)?;
         let mut answer = Prompt::default();
@@ -325,8 +325,8 @@ impl Writer {
         self.options(&keys.iter().map(String::as_str).collect::<Vec<_>>())
     }
 
-    /// A text of one token for each option, and the tokens it can be: letters if there are enough of them, or the names of
-    /// the options if those are letters.
+    /// A text of one token for each option, and the tokens it can be: letters if there are enough of them, or the names
+    /// of the options if those are letters.
     fn options(&self, keys: &[&str]) -> Result<(Vec<String>, Labels)> {
         let letter = |i: usize| char::from(b'A' + i as u8);
         let pairs = || (0..26 * 26).map(|i| format!("{}{}", letter(i / 26), letter(i % 26)));

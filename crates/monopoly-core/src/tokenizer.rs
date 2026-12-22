@@ -226,8 +226,8 @@ impl Tokenizer {
         Ok(out)
     }
 
-    /// Encode a text to go on with: special-token strings become their tokens, and the first token is the one with which
-    /// texts start, if the model expects that.
+    /// Encode a text to go on with: special-token strings become their tokens, and the first token is the one with
+    /// which texts start, if the model expects that.
     pub fn encode_start(&self, text: &str) -> Result<Vec<u32>> {
         let mut tokens = self.encode_prompt(text, &[])?;
         if let Some(bos) = self.bos.filter(|&bos| self.starts && tokens.first() != Some(&bos)) {

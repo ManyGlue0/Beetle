@@ -1,5 +1,5 @@
-//! The engine against itself, on a small model with random weights: however a sequence is read, what follows must be the
-//! same.
+//! The engine against itself, on a small model with random weights: however a sequence is read, what follows must be
+//! the same.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -8,7 +8,9 @@ use std::sync::OnceLock;
 use monopoly_core::{Gguf, Value};
 use monopoly_muse::{Engine, Options};
 use monopoly_runtime::{Model, Row};
-use monopoly_testing::{Build, GREEDY, ROUNDING, adapters, alone, apart, around, ask, begin, go_on, going_back, input, lead, picture};
+use monopoly_testing::{
+    Build, GREEDY, ROUNDING, adapters, alone, apart, around, ask, begin, go_on, going_back, input, leads_to, picture,
+};
 
 const D: usize = 384;
 const HEADS: usize = 4;
@@ -166,6 +168,14 @@ fn chunks_and_steps() {
 }
 
 #[test]
+fn on_the_cpu() {
+    let _alone = alone();
+    for mixed in [false, true] {
+        monopoly_testing::on_the_cpu(|options| load(mixed, options), LAYERS, VOCAB);
+    }
+}
+
+#[test]
 fn recorded() {
     let _alone = alone();
     monopoly_testing::recorded(|record| load(true, Options { record, streams: 2, ..Options::default() }), VOCAB);
@@ -195,13 +205,6 @@ fn drafts() {
     [true, false].into_iter().for_each(drafts_of);
 }
 
-/// The best token after a prompt is `next`, unless rounding decides.
-fn leads_to(e: &mut Engine, prompt: &[u32], next: u32) {
-    let best = begin(e, 0, prompt).1;
-    let lead = lead(&e.logits().unwrap());
-    assert!(best == next || lead < ROUNDING, "{best} after {} tokens, {lead} ahead, and not {next}", prompt.len());
-}
-
 fn drafts_of(second: bool) {
     let load = |chunk, streams, drafts| {
         let drafter = Some(drafter(second));
@@ -212,12 +215,18 @@ fn drafts_of(second: bool) {
     let mut written = vec![begin(&mut plain, 0, &prompt).1];
     written.extend(go_on(&mut plain, 0, 30));
 
+    // also with layers in RAM
+    let drafter = Some(self::drafter(second));
+    let some = Options { chunk: Some(16), drafts: Some(BLOCK - 1), drafter, cpu_layers: Some(2), ..Options::default() };
     let mut e = load(16, 2, Some(BLOCK - 1));
-    begin(&mut e, 0, &prompt);
-    // the same text, unless rounding decides between two tokens
-    let drafted = go_on(&mut e, 0, 30);
-    if let Some(i) = (0..30).find(|&i| drafted[i] != written[1 + i]) {
-        leads_to(&mut plain, &[&prompt[..], &written[..=i]].concat(), drafted[i]);
+    let mut drafted = Vec::new();
+    for e in [&mut self::load(false, some), &mut e] {
+        begin(e, 0, &prompt);
+        // the same text, unless rounding decides between two tokens
+        drafted = go_on(e, 0, 30);
+        if let Some(i) = (0..30).find(|&i| drafted[i] != written[1 + i]) {
+            leads_to(&mut plain, &[&prompt[..], &written[..=i]].concat(), drafted[i]);
+        }
     }
     written.truncate(1);
     written.extend(drafted);

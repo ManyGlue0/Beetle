@@ -53,7 +53,7 @@ crates/
   monopoly-cuda      driver API wrapper: buffers, streams, events, graphs, memory budgets, profiling.
                      The shared kernels: codecs, matvec, matmul, norms, sampling, KV formats.
   monopoly-nvcc      build-script helper that compiles a crate's kernels.
-  monopoly-cpu       experts on the CPU: products of quantized rows, a thread pool. No GPU.
+  monopoly-cpu       feed-forward blocks and experts on the CPU: products of rows, a thread pool. No GPU.
   monopoly-store     experts in VRAM, in RAM and on the SSD: packed files, direct reads, what to keep where.
   monopoly-runtime   planner, generation loop, prompt cache, parallel streams, speculative decoding,
                      the traits a family implements.
@@ -132,8 +132,8 @@ Calls are per pass, not per layer, so the indirection costs nothing measurable a
 step as one CUDA graph. The prompt cache is the family's, because all but the simplest of these models carry recurrent
 state, which cannot be rewound.
 
-A dense model is a family whose `Footprint` has no experts. It has to fit in VRAM: running some of its layers on the CPU
-is not there yet.
+A dense model has the feed-forward blocks of its layers in the place of experts: two thirds to three quarters of the
+weights, and nothing that a stream remembers.
 
 ## Placement
 
@@ -155,9 +155,24 @@ The planner takes the free VRAM and RAM, reserves the context, and then:
 2. If the rest fits in RAM, and in what `--ram` allows, the fewest layers that make it fit become `Cpu`, spread over the depth as today.
 3. Otherwise the layers stream, and the caches take what is left of both budgets.
 
-Qwen4 can be in all three places, Inkling in the first two, GLM and DeepSeek in the third. `monopoly plan <model>` prints
+Qwen4 can be in all three places, Inkling and the families of `monopoly-engine` in the first two, GLM and DeepSeek in the
+third. `monopoly plan <model>` prints
 the result without loading anything, with the read speed of the model's disk if experts come from there, and flags
 override each choice.
+
+**Dense layers on the CPU.** Every token needs all of a dense block, so the RAM sets the pace: about 37 GB/s with two
+channels of DDR4-3200, or 4 ms for 150 MB. Three things keep it bearable:
+
+- A row of weights is read once for all tokens of a pass, so four or five tokens take little longer than one. Drafts are
+  worth much more there than in VRAM, and the planner gives up the drafting head only if everything else then fits in
+  VRAM.
+- Attention and what it remembers stay on the GPU, so a long context does not get slower.
+- A prompt is computed on the GPU. It gets the weights of these layers one after the other, each while it computes the
+  layers before.
+
+**From the GPU to the CPU and back.** The step stays one recorded graph. A kernel copies the activations to pinned
+memory, another sets a flag there and waits for the answer, and a thread of the CPU sees the flag. That takes some 20 us
+per layer. Copies by the driver between kernels had taken more than 100 us on Windows.
 
 **Not mixed: `Cpu` and `Stream`.** When an expert is already in RAM, running it on the CPU might beat copying it to the
 GPU. For GLM there is little to gain: about 18% of the 336 experts a token uses come from RAM. That is some 450 MB,
@@ -229,7 +244,7 @@ Before the first release, each family with text, images, drafts and LoRA adapter
    DFlash. Done.
 10. **LFM 2 to 3**, and Liquid AI's d1: short convolutions and attention, dense or with experts. Done, except for those
     that hear or speak: they come with milestones 14 and 16.
-11. **Dense layers on the CPU**, for all dense families, when a model does not fit in VRAM.
+11. **Dense layers on the CPU**, for all dense families, when a model does not fit in VRAM. Done.
 12. **Gemma 4**, all sizes: dense or with experts, embeddings per layer in the small ones, and drafters in files of their
     own.
 13. **Mistral 5 Nano**: DeltaNets, sparse attention, hyper-connections and 512 experts in a small space, in VRAM, in RAM and

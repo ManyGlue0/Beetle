@@ -9,8 +9,9 @@ use monopoly_runtime::{Footprint, Free, Place, Plan, SPARE_RAM, Wishes};
 use monopoly_vision::Needs;
 
 use crate::SHORT;
-use crate::load::{adapter_bytes, ram_bytes, vram_bytes};
+use crate::load::{adapter_bytes, ram_bytes, room, vram_bytes};
 use crate::network::{Config, DrafterShape, Network, Shape};
+use crate::offload;
 use crate::state::{Rooms, Scratch, State};
 
 const F32: usize = size_of::<f32>();
@@ -43,6 +44,8 @@ pub struct Options {
     pub images: Option<PathBuf>,
     /// VRAM to use, in bytes; all that is free if not given.
     pub vram: Option<usize>,
+    /// Layers whose feed-forward blocks stay in RAM, for the CPU to compute; as few as needed if not given.
+    pub cpu_layers: Option<usize>,
     /// Record the passes that are repeated and replay them. Without, every kernel is launched on its own.
     pub record: bool,
 }
@@ -59,6 +62,7 @@ impl Default for Options {
             lora: None,
             images: None,
             vram: None,
+            cpu_layers: None,
             record: true,
         }
     }
@@ -69,6 +73,12 @@ impl Options {
     pub(crate) fn drafts(&self, drafter: Option<&DrafterShape>) -> usize {
         self.drafts.unwrap_or(drafter.map_or(0, |d| d.usual))
     }
+}
+
+/// Bytes of the largest layer that stays in RAM, if any does.
+pub(crate) fn largest_in_ram(model: &Header, places: &[Place]) -> Option<usize> {
+    let in_ram = (0..places.len()).filter(|&l| places[l] == Place::Cpu);
+    in_ram.map(|l| offload::tensors(model, l).iter().map(|t| t.n_bytes as usize).sum()).max()
 }
 
 /// What a model takes, or what is wrong with the options.
@@ -94,6 +104,10 @@ fn footprint<'a, C: Config>(
     let changing = State::changing_bytes(shape.layers.iter().flatten());
     let logits = shape.vocab * F32;
     let fixed = (streams + short) * logits + RESERVE;
+    let blocks = || (0..shape.layers.len()).map(|l| offload::tensors(model, l));
+    let experts: Vec<usize> = blocks().map(|tensors| room(tensors.into_iter())).collect();
+    let dense = !blocks().flatten().any(|t| t.name.contains("_exps."));
+    let all = vram_bytes(model, shape) - experts.iter().sum::<usize>();
     let rest = move |context: usize, chunk: usize, head| {
         let drafter = drafter.filter(|_| head);
         let memory = drafter.map_or(&[][..], |d| &d.memory);
@@ -101,17 +115,19 @@ fn footprint<'a, C: Config>(
         let states = streams * State::bytes(shape, memory, Rooms::new(context, chunk.max(short)));
         let scratch: usize = [1, short, chunk].iter().map(|&cap| Scratch::bytes(cfg, shape, drafter, cap)).sum();
         let adapter = adapter.as_ref().map_or(0, |a| adapter_bytes(a, chunk.max(short)));
-        vram_bytes(model, shape) + adapter + of_drafter + fixed + scratch + states
+        all + adapter + of_drafter + fixed + scratch + states
     };
     Ok(Footprint {
-        experts: Vec::new(),
+        experts,
         rest: Box::new(rest),
         ram: ram_bytes(model),
         chunks: [CHUNK, SMALL_CHUNK],
         longest: shape.context,
-        places: &[Place::Gpu],
+        places: &[Place::Gpu, Place::Cpu],
         order: None,
-        buffer: Box::new(|_, _| 0),
+        // a row of dense weights is read once for all tokens of a pass
+        keep_head: dense,
+        buffer: Box::new(|_, bytes| offload::room(bytes)),
     })
 }
 
@@ -143,7 +159,8 @@ fn plan_with<N: Network>(model: &Header, cfg: &N::Config, options: &Options, fre
     let vram = free.vram.min(options.vram.unwrap_or(usize::MAX));
     let decided = options.drafts.is_some() || drafter.is_none();
     let head = decided.then_some(options.drafts(drafter.as_ref()) > 0);
-    let wishes = Wishes { context: options.context, chunk: options.chunk, head, ..Wishes::default() };
+    let &Options { context, chunk, cpu_layers, .. } = options;
+    let wishes = Wishes { context, chunk, head, cpu_layers, ..Wishes::default() };
     let footprint = footprint(model, cfg, &shape, drafter.as_ref(), options)?;
     let plan = |taken: usize| footprint.plan(&wishes, Free { vram: vram.saturating_sub(taken), ..free });
     let Some(path) = &options.images else { return plan(0) };
@@ -153,10 +170,14 @@ fn plan_with<N: Network>(model: &Header, cfg: &N::Config, options: &Options, fre
     let scratch = |weights: usize| (scratch + weights).saturating_sub(Scratch::bytes(cfg, &shape, None, SMALL_CHUNK));
     let with = |taken: usize| plan(taken).map(|plan| Plan { rest: plan.rest + taken, ..plan });
     let (beside, without) = (with(weights + scratch(0)), with(scratch(visiting)));
-    let as_good = |a: &Plan, b: &Plan| (a.head, a.chunk) == (b.head, b.chunk) && a.context >= b.context.min(ROOMY);
+    let as_good = |a: &Plan, b: &Plan| {
+        let kind = |p: &Plan| (p.head, p.chunk, p.count(Place::Cpu));
+        kind(a) == kind(b) && a.context >= b.context.min(ROOMY)
+    };
+    let fits_in_ram = |layers| free.ram.is_none_or(|ram| weights + ram_bytes(model) + layers + SPARE_RAM <= ram);
     match (beside, without) {
         (Ok(beside), Ok(without)) if as_good(&beside, &without) => Ok(beside),
-        (_, Ok(without)) if free.ram.is_none_or(|ram| weights + ram_bytes(model) + SPARE_RAM <= ram) => {
+        (_, Ok(without)) if fits_in_ram(without.in_ram) => {
             Ok(Plan { encoder_in_ram: weights, ..without })
         }
         (beside, _) => beside,
@@ -177,6 +198,7 @@ impl TryFrom<&monopoly_runtime::Options> for Options {
             lora: o.lora.clone(),
             images: o.images.clone(),
             vram: o.vram,
+            cpu_layers: o.cpu_layers,
             record: !o.no_record,
         })
     }

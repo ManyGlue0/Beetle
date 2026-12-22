@@ -287,7 +287,8 @@ pub fn g32(fmt: u32, row: &[u8], g: usize) -> G32 {
             r.s1 = r.s0;
         }
         Q5_0 => {
-            // d | qh u32 | qs 16: value l = (low nibble of qs[l] | bit l of qh << 4) - 16, value 16 + l: high nibble, bit 16 + l
+            // d | qh u32 | qs 16: value l = (low nibble of qs[l] | bit l of qh << 4) - 16, value 16 + l: high nibble,
+            // bit 16 + l
             let b = &row[g * 22..];
             let qh = u32le(&b[2..]);
             for l in 0..16 {

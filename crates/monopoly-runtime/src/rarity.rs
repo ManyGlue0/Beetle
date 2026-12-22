@@ -1,5 +1,5 @@
-//! Which tokens a drafting head chooses among. It uses the output matrix of the model, and with every row of it that takes
-//! a good part of the time of a pass.
+//! Which tokens a drafting head chooses among. It uses the output matrix of the model, and with every row of it that
+//! takes a good part of the time of a pass.
 
 /// The first tokens of a vocabulary are the common ones in English and in code, as merges are numbered in the order
 /// they were found.

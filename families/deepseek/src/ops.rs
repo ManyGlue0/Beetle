@@ -327,8 +327,8 @@ struct Down {
 unsafe impl Param for GateUp {}
 unsafe impl Param for Down {}
 
-/// The experts that one token uses, up to `GROUP`, added up in this order into `y`. `x` is a Q8_K row, and there is room
-/// for a row of `ff` values of each expert in `mid`, and for all of them as Q8_K in `mid_q8k`.
+/// The experts that one token uses, up to `GROUP`, added up in this order into `y`. `x` is a Q8_K row, and there is
+/// room for a row of `ff` values of each expert in `mid`, and for all of them as Q8_K in `mid_q8k`.
 #[allow(clippy::too_many_arguments)]
 pub fn experts(
     gpu: &Gpu,

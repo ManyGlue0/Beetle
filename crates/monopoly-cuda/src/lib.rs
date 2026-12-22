@@ -21,7 +21,7 @@ pub mod shortconv;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::sys::CUdevice_attribute as Attr;
@@ -30,6 +30,7 @@ use cudarc::driver::{CudaContext, CudaEvent, CudaGraph, CudaStream, result, sys}
 use budget::Budget;
 use pool::Pool;
 pub use cudarc;
+use host::Desk;
 pub use host::{CopyQueue, Event, HostFn, SideCopy};
 pub use memory::{DevBuf, HostBuf, PerStream, Plain, as_bytes};
 
@@ -38,6 +39,8 @@ include!(concat!(env!("OUT_DIR"), "/kernels.rs"));
 
 /// Largest `Gpu::read` that goes through the pinned buffer.
 const SMALL_READ: usize = 64 << 10;
+/// Copies of up to so many bytes are launches.
+const SMALL_COPY: usize = 1 << 20;
 
 /// A kernel argument, passed by value. Buffers are passed as their `ptr`.
 ///
@@ -112,10 +115,30 @@ struct Kernel {
 }
 
 /// Launches and copies recorded with `Gpu::record`, which replay as one.
-pub struct Graph(CudaGraph);
+pub struct Graph {
+    graph: CudaGraph,
+    /// What it asks the CPU for.
+    calls: Vec<HostFn>,
+}
 
 // SAFETY: a graph may be used from any thread, one at a time, and `Graph` is not Sync
 unsafe impl Send for Graph {}
+
+/// As in `mp_copies`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CopyPart {
+    src: u64,
+    dst: u64,
+    n: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CopyParts([CopyPart; 4]);
+
+// SAFETY: it is laid out like the struct of the kernel
+unsafe impl Param for CopyParts {}
 
 /// Time spent in one kernel.
 #[derive(Debug, Clone, PartialEq)]
@@ -138,6 +161,10 @@ pub struct Gpu {
     profile: Mutex<Option<Vec<(String, CudaEvent, CudaEvent)>>>,
     /// Launches go into a graph instead of running.
     recording: AtomicBool,
+    /// The CPU's work in it so far.
+    recorded: Mutex<Vec<HostFn>>,
+    /// Runs the CPU's work, if there has been any.
+    desk: OnceLock<Desk>,
     modules: Vec<Module>,
     stream: Arc<CudaStream>,
     ctx: Arc<CudaContext>,
@@ -150,6 +177,7 @@ unsafe impl Sync for Gpu {}
 impl Drop for Gpu {
     fn drop(&mut self) {
         let _ = self.stream.synchronize();
+        drop(self.desk.take());
         for m in &self.modules {
             let _ = unsafe { result::module::unload(m.0) };
         }
@@ -191,6 +219,8 @@ impl Gpu {
             kernels: Default::default(),
             profile: Default::default(),
             recording: Default::default(),
+            recorded: Default::default(),
+            desk: OnceLock::new(),
             modules: Vec::new(),
             ctx,
         };
@@ -275,10 +305,26 @@ impl Gpu {
         Ok(unsafe { result::memcpy_htod_async(dst, data, self.stream.cu_stream()) }?)
     }
 
-    /// Copy between places on the device, in order with the launches.
+    /// Copy between places on the device, in order with the launches. They must not overlap.
     pub fn copy(&self, dst: u64, src: u64, bytes: usize) -> Result<()> {
+        if (1..=SMALL_COPY).contains(&bytes) {
+            return self.copies(&[(dst, src, bytes)]);
+        }
         self.ctx.bind_to_thread()?;
         Ok(unsafe { result::memcpy_dtod_async(dst, src, bytes, self.stream.cu_stream()) }?)
+    }
+
+    /// Copies (destination, source, bytes) as a launch, which starts right behind the one before it. On Windows the
+    /// driver's own copies start tens of microseconds late, which matters for small ones. The places can be in pinned
+    /// memory too.
+    pub fn copies(&self, copies: &[(u64, u64, usize)]) -> Result<()> {
+        for copies in copies.chunks(4) {
+            let mut parts = CopyParts::default();
+            parts.0.iter_mut().zip(copies).for_each(|(p, &(dst, src, n))| *p = CopyPart { src, dst, n: n as i64 });
+            let most = copies.iter().map(|c| c.2).max().unwrap_or(0);
+            self.launch("mp_copies", (most.div_ceil(16 * 256).min(64), copies.len()), 256, args![parts])?;
+        }
+        Ok(())
     }
 
     /// Wait for the work so far and copy `n` values back.
@@ -319,17 +365,20 @@ impl Gpu {
         self.recording.store(true, Ordering::Relaxed);
         let worked = work();
         self.recording.store(false, Ordering::Relaxed);
+        let calls = std::mem::take(&mut *self.recorded.lock().unwrap());
         let graph = self.stream.end_capture(sys::CUgraphInstantiate_flags(0));
         worked?;
         let graph = graph.context("recording a graph")?.context("no work was recorded")?;
         graph.upload()?;
-        Ok(Graph(graph))
+        Ok(Graph { graph, calls })
     }
 
     /// Run a recorded graph, in order with the launches.
     pub fn replay(&self, graph: &Graph) -> Result<()> {
         self.not_recording()?;
-        Ok(graph.0.launch()?)
+        graph.graph.launch()?;
+        self.desk.get().into_iter().for_each(|desk| desk.expect(&graph.calls));
+        Ok(())
     }
 
     fn not_recording(&self) -> Result<()> {

@@ -24,7 +24,7 @@ impl Family for Qwen35 {
     }
 
     fn options(&self) -> &[&str] {
-        &["images", "kv", "lora", "no-record"]
+        &["cpu-layers", "images", "kv", "lora", "no-record"]
     }
 
     fn plan(&self, model: &Header, options: &monopoly_runtime::Options, free: Free) -> Result<Plan> {

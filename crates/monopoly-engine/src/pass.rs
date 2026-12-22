@@ -15,6 +15,7 @@ use monopoly_runtime::ImageRows;
 
 use crate::load::{Embed, FeedForward, Soften};
 use crate::network::{Memory, Network};
+use crate::offload::{Input, Offload};
 use crate::state::{Kept, Scratch, Slots, State};
 
 /// Up to so many tokens, a norm is spread over more threads than one block has.
@@ -32,6 +33,8 @@ pub struct Pass<'a, N> {
     pub eps: f32,
     /// The images of the stream; only those among the tokens matter.
     pub images: &'a [ImageRows],
+    /// The layers whose feed-forward blocks stay in RAM.
+    pub offload: Option<&'a Offload>,
     /// Which tokens see each other, if they do not only see those before them.
     pub sets: Option<&'a Seen>,
 }
@@ -287,6 +290,15 @@ impl<N: Network> Pass<'_, N> {
 
     /// A feed-forward block over `b.x`, with its output in `b.y`. `scratch`: room for [2, 1] times the inner width.
     pub fn feed_forward(&self, w: &FeedForward, scratch: &[u64]) -> Result<()> {
+        if let (Some(l), Some(offload)) = (w.home, self.offload) {
+            let x = Input { floats: self.b.x.ptr, q8: self.b.q8.q8(), route: None };
+            return offload.run(self.gpu, (l, self.t), (x, self.b.y.ptr), || self.dense(w, scratch));
+        }
+        self.dense(w, scratch)
+    }
+
+    /// The same with the weights in VRAM.
+    fn dense(&self, w: &FeedForward, scratch: &[u64]) -> Result<()> {
         let (b, n, step) = (self.b, w.down.k, self.step());
         let &[gate, inner] = scratch else { unreachable!("a feed-forward block has two buffers") };
         // in one matrix every row has both

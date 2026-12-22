@@ -190,7 +190,8 @@ impl Packer<'_> {
         Ok(Linear { w: self.rows(names, k, n, |_, _| ())?, bias, k: k.next_multiple_of(32), n: names.len() * n })
     }
 
-    /// The queries, keys and values of `heads` heads that share the `kv` of keys and values, which are repeated for all.
+    /// The queries, keys and values of `heads` heads that share the `kv` of keys and values, which are repeated for
+    /// all.
     pub fn shared_heads(&mut self, names: &[String; 3], k: usize, heads: usize, kv: usize) -> Result<Linear> {
         ensure!(kv > 0 && heads % kv == 0 && k % heads == 0, "{heads} heads with {kv} of keys and values");
         ensure!(!names.iter().any(|name| self.has(&format!("{name}.bias"))), "{names:?} have biases");

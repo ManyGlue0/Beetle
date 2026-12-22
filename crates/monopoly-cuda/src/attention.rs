@@ -144,8 +144,8 @@ pub enum Cells {
 pub const SPAN: usize = 16;
 
 /// Which positions the tokens of a chunk attend to: from the last one of so many before each (0: from the first) to the
-/// token itself. `end`: the position after the last token's, if it is known: not if the pass is recorded, to be replayed at
-/// any position.
+/// token itself. `end`: the position after the last token's, if it is known: not if the pass is recorded, to be
+/// replayed at any position.
 #[derive(Clone, Copy)]
 pub struct Prefix {
     pub position: u64,
@@ -368,7 +368,8 @@ pub const MOST_CHUNKS: usize = 64;
 
 /// What the kernels' `rope_at` reads: the frequency of each rotated pair as ggml computes it, then as integers the
 /// position (0 time, 1 height, 2 width) each pair turns with, then a header that says there are no images, and whether
-/// pairs are `neighbours` or half of the rotated values apart. `factors`: what each frequency is divided by, if not empty.
+/// pairs are `neighbours` or half of the rotated values apart. `factors`: what each frequency is divided by, if not
+/// empty.
 pub fn rope_table(
     base: f32,
     n_rot: usize,

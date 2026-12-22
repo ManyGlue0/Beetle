@@ -1,12 +1,13 @@
 //! Threads that stay ready between pieces of work which are only some 100 us apart.
 
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// How long a thread looks for new work before it sleeps.
-const SPIN: Duration = Duration::from_micros(400);
+const SPIN: Duration = Duration::from_millis(2);
 
 pub struct Pool {
     shared: Arc<Shared>,
@@ -51,6 +52,20 @@ impl Pool {
 
     pub fn threads(&self) -> usize {
         self.threads.len() + 1
+    }
+
+    /// Call `f` for `0..n` in ranges of up to `piece`, each on the thread that is free first, and wait for all of them.
+    pub fn share(&self, n: usize, piece: usize, f: &(dyn Fn(Range<usize>) + Sync)) {
+        let next = AtomicUsize::new(0);
+        self.run(&|_| {
+            loop {
+                let first = next.fetch_add(piece, Ordering::Relaxed);
+                if first >= n {
+                    return;
+                }
+                f(first..n.min(first + piece));
+            }
+        });
     }
 
     /// Call `f` with the number of each thread, on that thread, and wait for all of them. One caller at a time.
@@ -142,6 +157,19 @@ mod tests {
                 }
             }
             assert!(sums.iter().all(|s| s.load(Ordering::Relaxed) == 1999 * 1000), "{n} threads");
+        }
+    }
+
+    #[test]
+    fn every_piece_once() {
+        let pool = Pool::new(3);
+        for (n, piece) in [(0, 4), (1, 4), (100, 7), (64, 1)] {
+            let seen: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
+            pool.share(n, piece, &|range| {
+                assert!(range.len() <= piece);
+                range.for_each(|i| _ = seen[i].fetch_add(1, Ordering::Relaxed));
+            });
+            assert!(seen.iter().all(|s| s.load(Ordering::Relaxed) == 1));
         }
     }
 

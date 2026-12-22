@@ -17,8 +17,8 @@
 //! TEXT<|im_end|>
 //! ```
 //!
-//! What changed between versions is in the template: the first ones reason or do not, later ones know efforts. The first
-//! ones forget the reasoning before the last message of the user, later ones keep all of it.
+//! What changed between versions is in the template: the first ones reason or do not, later ones know efforts. The
+//! first ones forget the reasoning before the last message of the user, later ones keep all of it.
 
 use std::sync::Arc;
 

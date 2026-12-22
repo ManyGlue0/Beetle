@@ -1,4 +1,5 @@
-//! Model hyperparameters from the GGUF metadata (`lfm2.*`, `lfm2moe.*`, `lfm3.*`), checked against what the kernels can run.
+//! Model hyperparameters from the GGUF metadata (`lfm2.*`, `lfm2moe.*`, `lfm3.*`), checked against what the kernels can
+//! run.
 
 use anyhow::{Context, Result, ensure};
 use monopoly_core::{Header, Value};

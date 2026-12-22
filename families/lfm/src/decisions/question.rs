@@ -81,8 +81,8 @@ impl Question {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Wishes {
     pub score: Readout,
-    /// Of the probability of the answers to choose from, the share that one has to have. With less, the one that says "I
-    /// don't know" is chosen, if there is one.
+    /// Of the probability of the answers to choose from, the share that one has to have. With less, the one that says
+    /// "I don't know" is chosen, if there is one.
     pub sure: Option<f64>,
     /// Questions that are read at once.
     pub together: Option<usize>,

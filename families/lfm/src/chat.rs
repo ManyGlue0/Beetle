@@ -12,13 +12,13 @@
 //! RESULT<|im_end|>
 //! ```
 //!
-//! LFM2 and 2.5 list tools as JSON and write calls as Python would, `<|tool_call_start|>[f(a='x')]<|tool_call_end|>`. Some of
-//! those models reason, but nothing in the prompt turns it on or off. LFM3 has tags for tools like Qwen's, and the prompt
-//! opens the reasoning or closes it.
+//! LFM2 and 2.5 list tools as JSON and write calls as Python would, `<|tool_call_start|>[f(a='x')]<|tool_call_end|>`.
+//! Some of those models reason, but nothing in the prompt turns it on or off. LFM3 has tags for tools like Qwen's, and
+//! the prompt opens the reasoning or closes it.
 //!
-//! An image is `<|vision_start|><|image|>...<|vision_end|>` in LFM3 and `<|image_start|><image>...<|image_end|>` before. There
-//! a large one is cut into tiles, with a token before each that tells its row and column, and a small copy of the whole
-//! image comes last.
+//! An image is `<|vision_start|><|image|>...<|vision_end|>` in LFM3 and `<|image_start|><image>...<|image_end|>`
+//! before. There a large one is cut into tiles, with a token before each that tells its row and column, and a small
+//! copy of the whole image comes last.
 
 use std::sync::Arc;
 
@@ -226,8 +226,8 @@ fn prompt(style: Style, messages: &[Message], tools: &[Value], effort: Effort) -
     p
 }
 
-/// The prompt that goes on after an answer the model has just written, up to but without its end token. `thinking`: it was
-/// stopped before it finished thinking.
+/// The prompt that goes on after an answer the model has just written, up to but without its end token. `thinking`: it
+/// was stopped before it finished thinking.
 fn next_turn(style: Style, messages: &[Message], effort: Effort, thinking: bool) -> Prompt {
     let mut p = Prompt::default();
     if thinking {

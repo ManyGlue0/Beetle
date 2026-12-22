@@ -1,17 +1,20 @@
 //! Work beside the launches: functions the CPU runs in their order, and copies that run at the same time.
 
-use std::ffi::c_void;
+use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use cudarc::driver::{CudaEvent, CudaStream, result, sys};
 
-use crate::{Gpu, HostBuf};
+use crate::{Gpu, HostBuf, args};
 
 /// A function the CPU runs between launches.
-pub struct HostFn(Box<Inner>);
+#[derive(Clone)]
+pub struct HostFn(Arc<Inner>);
 
 struct Inner {
     run: Box<dyn Fn() + Send + Sync>,
@@ -19,21 +22,126 @@ struct Inner {
 }
 
 impl HostFn {
+    /// `run` must not use the GPU.
     pub fn new(run: impl Fn() + Send + Sync + 'static) -> Self {
-        Self(Box::new(Inner { run: Box::new(run), panicked: AtomicBool::new(false) }))
+        Self(Arc::new(Inner { run: Box::new(run), panicked: AtomicBool::new(false) }))
     }
 
     /// Whether it has panicked since this was last asked. The GPU goes on after that.
     pub fn panicked(&self) -> bool {
         self.0.panicked.swap(false, Ordering::AcqRel)
     }
+
+    fn call(&self) {
+        if catch_unwind(AssertUnwindSafe(&self.0.run)).is_err() {
+            self.0.panicked.store(true, Ordering::Release);
+        }
+    }
 }
 
-unsafe extern "C" fn call(inner: *mut c_void) {
-    // SAFETY: `launch_host` was promised that it still exists
-    let inner = unsafe { &*inner.cast::<Inner>() };
-    if catch_unwind(AssertUnwindSafe(&inner.run)).is_err() {
-        inner.panicked.store(true, Ordering::Release);
+/// How long the thread looks for new work before it sleeps.
+const SPIN: Duration = Duration::from_millis(2);
+
+/// A thread that runs functions between launches. A kernel (`mp_call_host`) asks for each in memory that both sides
+/// see, and waits there for the answer. Unlike CUDA's own host functions, this does not go through the driver.
+pub(crate) struct Desk {
+    shared: Arc<Shared>,
+    /// Two numbers in different cache lines: the question and the answer.
+    flags: HostBuf,
+    thread: Option<JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct Shared {
+    /// What the launches will ask for, in their order.
+    calls: Mutex<VecDeque<HostFn>>,
+    waiting: AtomicUsize,
+    wake: Condvar,
+    stop: AtomicBool,
+}
+
+const FLAGS: usize = 256;
+
+/// The question and the answer on the host.
+#[derive(Clone, Copy)]
+struct Flags(*const AtomicU32, *const AtomicU32);
+
+// SAFETY: they are atomics, which live as long as the thread that they are sent to
+unsafe impl Send for Flags {}
+
+impl Desk {
+    pub fn new(gpu: &Gpu) -> Result<Self> {
+        let flags = gpu.alloc_pinned(FLAGS)?;
+        // SAFETY: the buffer is that long and new
+        unsafe { flags.ptr.write_bytes(0, FLAGS) };
+        let at = |i: usize| unsafe { flags.ptr.add(i * FLAGS / 2) }.cast::<AtomicU32>().cast_const();
+        let (shared, sides) = (Arc::new(Shared::default()), Flags(at(0), at(1)));
+        let of_thread = shared.clone();
+        let serve = move || {
+            let sides = sides;
+            // SAFETY: `Desk` ends the thread before it frees the memory
+            let (question, answer) = unsafe { (&*sides.0, &*sides.1) };
+            of_thread.serve(question, answer);
+        };
+        let thread = std::thread::Builder::new().name("monopoly-host".into()).spawn(serve)?;
+        Ok(Self { shared, flags, thread: Some(thread) })
+    }
+
+    /// Expect these calls from launches that have been queued.
+    pub fn expect(&self, calls: &[HostFn]) {
+        if calls.is_empty() {
+            return;
+        }
+        let mut queue = self.shared.calls.lock().unwrap();
+        queue.extend(calls.iter().cloned());
+        self.shared.waiting.store(queue.len(), Ordering::Release);
+        self.shared.wake.notify_one();
+    }
+}
+
+impl Shared {
+    fn serve(&self, question: &AtomicU32, answer: &AtomicU32) {
+        while let Some(call) = self.next() {
+            while question.load(Ordering::Acquire) == 0 {
+                if self.stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::hint::spin_loop();
+            }
+            question.store(0, Ordering::Relaxed);
+            call.call();
+            answer.store(1, Ordering::Release);
+        }
+    }
+
+    /// The next call that a launch will ask for; None at the end.
+    fn next(&self) -> Option<HostFn> {
+        let start = Instant::now();
+        while self.waiting.load(Ordering::Acquire) == 0 && start.elapsed() < SPIN {
+            std::hint::spin_loop();
+        }
+        let mut calls = self.calls.lock().unwrap();
+        loop {
+            if self.stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            if let Some(call) = calls.pop_front() {
+                self.waiting.store(calls.len(), Ordering::Release);
+                return Some(call);
+            }
+            calls = self.wake.wait(calls).unwrap();
+        }
+    }
+}
+
+impl Drop for Desk {
+    fn drop(&mut self) {
+        {
+            let _calls = self.shared.calls.lock().unwrap();
+            self.shared.stop.store(true, Ordering::Relaxed);
+            self.shared.wake.notify_one();
+        }
+        self.thread.take().into_iter().for_each(|thread| drop(thread.join()));
     }
 }
 
@@ -64,15 +172,19 @@ pub struct SideCopy {
 
 impl Gpu {
     /// Let the CPU run `f` after the work queued so far; later work waits for it. It can be recorded too.
-    ///
-    /// # Safety
-    /// `f` must not be dropped before this work, or a graph it is recorded in, is done, and it must not use the GPU.
-    pub unsafe fn launch_host(&self, f: &HostFn) -> Result<()> {
-        self.ctx.bind_to_thread()?;
-        let data = std::ptr::from_ref(&*f.0).cast_mut().cast();
-        unsafe { sys::cuLaunchHostFunc(self.stream.cu_stream(), Some(call), data) }
-            .result()
-            .context("queueing work for the CPU")
+    pub fn launch_host(&self, f: &HostFn) -> Result<()> {
+        if self.desk.get().is_none() {
+            // buffers cannot be made while work is recorded, but this one is not for the launches
+            let _ = self.desk.set(Desk::new(self)?);
+        }
+        let desk = self.desk.get().expect("it was just made");
+        self.launch("mp_call_host", 1, 1, args![desk.flags.dev, desk.flags.dev + (FLAGS / 2) as u64])?;
+        if self.recording.load(Ordering::Relaxed) {
+            self.recorded.lock().unwrap().push(f.clone());
+        } else {
+            desk.expect(std::slice::from_ref(f));
+        }
+        Ok(())
     }
 
     pub fn event(&self) -> Result<Event> {

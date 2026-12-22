@@ -33,7 +33,7 @@ pub struct Free {
 
 /// What a model takes.
 pub struct Footprint<'a> {
-    /// Bytes of the routed experts of each layer that has some.
+    /// Bytes of the routed experts of each layer that has some, or of the feed-forward block for dense models.
     pub experts: Vec<usize>,
     /// VRAM for everything else, with a context, a chunk, and with or without the head that drafts.
     pub rest: Box<dyn Fn(usize, usize, bool) -> usize + 'a>,
@@ -48,6 +48,8 @@ pub struct Footprint<'a> {
     /// The layers in the order in which their experts go to the CPU. Evenly over the depth if not given: the GPU then
     /// has work between them during which the experts of the next one can be copied.
     pub order: Option<Vec<usize>>,
+    /// Whether to keep the head that drafts when layers go to the CPU: if a few tokens take it little longer than one.
+    pub keep_head: bool,
     /// VRAM through which experts in RAM or on the disk get to the GPU, with the bytes of the largest such layer.
     pub buffer: Box<dyn Fn(Place, usize) -> usize + 'a>,
 }
@@ -137,15 +139,23 @@ impl Footprint<'_> {
             plans.extend(all.map(|(chunk, head)| (chunk, head, vec![Place::Gpu; layers])));
         }
         if known(Place::Cpu) {
-            plans.extend((1..=layers).filter(on_cpu).map(|n| (chunk, last_head, self.on_cpu(n))));
+            let with = |head| (1..=layers).filter(on_cpu).map(move |n| (chunk, head, self.on_cpu(n)));
+            plans.extend(with(head).filter(|_| self.keep_head));
+            plans.extend(with(last_head));
         }
         let vram = |(chunk, head, places): &(usize, bool, Vec<Place>)| {
             (self.rest)(context, *chunk, *head) + self.in_vram(places)
         };
-        let fits = plans.iter().find(|plan| vram(plan) <= free.vram);
-        let ram = fits.map_or(0, |(_, _, places)| self.in_ram(places));
-        let allowed = wishes.ram.filter(|_| known(Place::Disk)).is_none_or(|most| ram <= most);
-        let enough_ram = ram == 0 || allowed && free.ram.is_none_or(|free| self.ram + ram + SPARE_RAM <= free);
+        let enough = |ram: usize| {
+            let allowed = wishes.ram.filter(|_| known(Place::Disk)).is_none_or(|most| ram <= most);
+            ram == 0 || allowed && free.ram.is_none_or(|free| self.ram + ram + SPARE_RAM <= free)
+        };
+        let in_ram = |(_, _, places): &(usize, bool, Vec<Place>)| self.in_ram(places);
+        // without the head less has to stay in RAM
+        let mut in_vram = plans.iter().filter(|plan| vram(plan) <= free.vram);
+        let fits = in_vram.clone().find(|plan| enough(in_ram(plan))).or_else(|| in_vram.next());
+        let ram = fits.map_or(0, in_ram);
+        let enough_ram = enough(ram);
 
         let (chunk, head, places) = match fits {
             Some(plan) if enough_ram => plan.clone(),
@@ -219,6 +229,7 @@ mod tests {
             places,
             ram: 0,
             order: None,
+            keep_head: false,
             buffer: Box::new(|_, bytes| bytes),
         }
     }
@@ -256,6 +267,15 @@ mod tests {
         assert_eq!(get(any, all - 8), Some((1024, false, 2)));
         assert_eq!(get(any, all - 5 - 60), Some((1024, false, 4)));
         assert_eq!(get(any, all - 5 - 61), None);
+        // a head that pays with layers in RAM stays with them
+        let mut dense = footprint(&EVERYWHERE[..2]);
+        dense.keep_head = true;
+        let kept = |vram, ram| {
+            dense.plan(&any, Free { vram, ram }).map(|p| (p.chunk, p.head, p.count(Place::Cpu))).ok()
+        };
+        assert_eq!(kept(all - 6, None), Some((512, false, 0)));
+        assert_eq!(kept(all - 8, None), Some((1024, true, 2)));
+        assert_eq!(kept(all - 25, Some((2 << 30) + 40)), Some((1024, false, 2)));
         // what was asked for stays
         assert_eq!(get(Wishes { head: Some(true), ..any }, all - 3), Some((1024, true, 2)));
         assert_eq!(get(Wishes { chunk: Some(1024), ..any }, all - 1), Some((1024, false, 0)));

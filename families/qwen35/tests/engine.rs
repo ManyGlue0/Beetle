@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 
 use monopoly_core::{Gguf, Header, Sampling, Value};
 use monopoly_qwen35::{Engine, Options, Qwen35};
-use monopoly_runtime::{Family, Free, Image, Model, Row};
+use monopoly_runtime::{Family, Free, Place, Image, Model, Row};
 use monopoly_testing::{Build, GREEDY, ROUNDING, adapters, alone, apart, around, ask, begin, go_on, input, picture};
 
 const D: usize = 384;
@@ -124,6 +124,14 @@ fn chunks_and_steps() {
     for mixed in [false, true] {
         let load = |chunk| load(mixed, Options { chunk: Some(chunk), ..Options::default() });
         monopoly_testing::chunks_and_steps(load, THINK);
+    }
+}
+
+#[test]
+fn on_the_cpu() {
+    let _alone = alone();
+    for mixed in [false, true] {
+        monopoly_testing::on_the_cpu(|options| load(mixed, options), 3, THINK);
     }
 }
 
@@ -399,7 +407,7 @@ fn limits() {
     let error = plan(1 << 26).unwrap_err().to_string();
     assert!(error.contains("does not fit in VRAM"), "{error}");
     let plan = plan(8 << 30).unwrap();
-    assert_eq!((plan.context, plan.places.len()), (4096, 0));
+    assert_eq!((plan.context, plan.count(Place::Cpu)), (4096, 0));
 }
 
 #[test]

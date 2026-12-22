@@ -235,11 +235,12 @@ struct Special {
     /// Qwen4: let the guesses look at only so many of the last tokens, which leaves room for more context
     #[arg(long)]
     draft_window: Option<usize>,
-    /// Qwen4, Inkling: layers whose experts stay in RAM, for the CPU to compute; as few as needed if not given
+    /// Not for GLM and DeepSeek: layers whose experts, or feed-forward weights, stay in RAM for the CPU to compute; as
+    /// few as needed if not given
     #[arg(long)]
     cpu_layers: Option<usize>,
-    /// Qwen4, Qwen3.5, Muse, LFM, Inkling: take images too, with the encoder in this file (mmproj-*.gguf); the one beside
-    /// the model if none is named
+    /// Qwen4, Qwen3.5, Muse, LFM, Inkling: take images too, with the encoder in this file (mmproj-*.gguf); the one
+    /// beside the model if none is named
     #[arg(long, value_name = "FILE", num_args = 0..=1, require_equals = true)]
     images: Option<Option<PathBuf>>,
     /// The model that guesses tokens; the one beside the model if none is named. Inkling: a DSpark file (dspark-*.gguf)
@@ -520,6 +521,7 @@ fn plan(load: &Load, parallel: usize) -> Result<()> {
     println!("prompts   in chunks of {} tokens", plan.chunk);
     println!("drafts    {drafts}");
     let [gpu, cpu, disk] = [Place::Gpu, Place::Cpu, Place::Disk].map(|place| plan.count(place));
+    let kind = if model.tensors.iter().any(|t| t.name.contains("_exps.")) { "experts" } else { "feed-forward weights" };
     if disk > 0 {
         let names = family.streamed().context("a family that streams has experts")?;
         let layers = monopoly_store::layers(&model, names)?;
@@ -536,9 +538,10 @@ fn plan(load: &Load, parallel: usize) -> Result<()> {
             println!("          `monopoly pack` would copy the experts into one file, from which they load faster.");
         }
     } else if cpu > 0 {
-        println!("experts   of {gpu} layers in VRAM, of {cpu} in RAM, {:.1} GiB, for the CPU", gib(plan.in_ram));
+        let size = gib(plan.in_ram);
+        println!("layers    {gpu} in VRAM, and {cpu} with their {kind} in RAM, {size:.1} GiB, for the CPU");
     } else if gpu > 0 {
-        println!("experts   all in VRAM");
+        println!("layers    all in VRAM");
     }
     if plan.encoder_in_ram > 0 {
         println!("images    with the encoder in RAM, {:.1} GiB, from where it visits the GPU", gib(plan.encoder_in_ram));
@@ -546,7 +549,7 @@ fn plan(load: &Load, parallel: usize) -> Result<()> {
     let used = plan.rest + plan.in_vram + plan.cache[0];
     let experts = match plan.places.len() {
         0 => String::new(),
-        _ => format!(", of which the experts take {:.1} GiB", gib(used - plan.rest)),
+        _ => format!(", of which the {kind} take {:.1} GiB", gib(used - plan.rest)),
     };
     println!("VRAM      {:.1} GiB{experts}", gib(used));
     Ok(())

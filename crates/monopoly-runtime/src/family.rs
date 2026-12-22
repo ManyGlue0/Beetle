@@ -81,7 +81,7 @@ pub struct Options {
     pub draft_window: Option<usize>,
     /// Tokens of a prompt that go through all layers before the next ones do.
     pub sweep: Option<usize>,
-    /// Layers whose experts stay in RAM, where the CPU computes them.
+    /// Layers whose experts, or whole feed-forward blocks, stay in RAM, where the CPU computes them.
     pub cpu_layers: Option<usize>,
     /// RAM for experts, in bytes.
     pub ram: Option<usize>,

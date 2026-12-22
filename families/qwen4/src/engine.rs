@@ -55,7 +55,8 @@ pub struct Options {
     /// The most RAM for experts, in bytes. If they need more, they stay on the disk, and the ones used most are kept in
     /// VRAM and RAM.
     pub ram: Option<usize>,
-    /// Read the experts from the disk even if there is room for them, with so many bytes of VRAM for the ones used most.
+    /// Read the experts from the disk even if there is room for them, with so many bytes of VRAM for the ones used
+    /// most.
     pub stream: Option<usize>,
     /// Threads that read experts from the disk.
     pub readers: usize,
@@ -214,6 +215,7 @@ fn footprint<'a>(model: &'a Header, cfg: &'a Config, options: &Options) -> Resul
         longest: cfg.context_length,
         places: if options.stream.is_some() { &[Place::Disk] } else { &[Place::Gpu, Place::Cpu, Place::Disk] },
         order: None,
+        keep_head: false,
         buffer: Box::new(|_, bytes| offload::room(bytes, EXPERTS.len())),
     })
 }

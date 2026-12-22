@@ -24,7 +24,7 @@ impl Family for Lfm {
     }
 
     fn options(&self) -> &[&str] {
-        &["images", "kv", "lora", "no-record"]
+        &["cpu-layers", "images", "kv", "lora", "no-record"]
     }
 
     fn plan(&self, model: &Header, options: &Options, free: Free) -> Result<Plan> {
@@ -52,8 +52,8 @@ impl Family for Lfm {
 }
 
 /// The options in the engine's terms. Keys and values in 6 bits, the usual format, change what these small models write
-/// more than all other rounding together, and in 8 bits they do not. They take little room. A model that reads a prompt as a
-/// whole keeps them for a moment only, so there is no reason to round them.
+/// more than all other rounding together, and in 8 bits they do not. They take little room. A model that reads a prompt
+/// as a whole keeps them for a moment only, so there is no reason to round them.
 fn from(options: &Options, cfg: &Config) -> Result<monopoly_engine::Options> {
     let usual = if cfg.both_ways() { "f16" } else { "q8" };
     let own: monopoly_engine::Options = options.try_into()?;

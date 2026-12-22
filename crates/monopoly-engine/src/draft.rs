@@ -208,6 +208,8 @@ impl<N: Network> Engine<N> {
     /// How many drafts of the last pass are right, and the token after them.
     fn outcome(&mut self, row: &Row, drafts: &[u32]) -> Result<(usize, u32)> {
         let (sampling, t, n) = (row.sampling, 1 + drafts.len(), self.shape.vocab);
+        self.gpu.sync()?;
+        self.check_cpu()?;
         let history = &self.streams[row.stream].tokens;
         if let Some(allowed) = row.allowed {
             // the drafts are from before there was a limit

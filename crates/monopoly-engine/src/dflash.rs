@@ -140,8 +140,8 @@ impl Config {
     }
 }
 
-/// How the planner sees the drafter in a file. `pass`: how long a pass takes without drafts, in units of what each draft
-/// adds.
+/// How the planner sees the drafter in a file. `pass`: how long a pass takes without drafts, in units of what each
+/// draft adds.
 pub fn shape(path: &Path, model: &Shape, kv: KvFormats, pass: f32) -> Result<DrafterShape> {
     let file = Header::read(path)?;
     let c = Config::from_gguf(&file, model).with_context(|| path.display().to_string())?;

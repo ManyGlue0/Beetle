@@ -89,6 +89,8 @@ Then:
 - **Decisions**, if the model scores answers instead of writing: `ChatFormat::decisions` returns what turns a request into
   prompts and scores into answers. `Config::both_ways` tells that tokens see those after them too.
 - **Adapters:** nothing, as long as matrices are loaded by the `Loader` and multiplied by `Step::product` or `products`.
+- **Layers in RAM:** what `Loader::feed_forward` and `Loader::experts` load can stay in RAM for the CPU, and
+  `Pass::feed_forward` and `Pass::experts` see to it. The family only lists `cpu-layers` among its options.
 - **Tests:** `monopoly-testing` writes small models with `Build` and has what all families check, such as `adapters`.
 
 `families/muse/src/model.rs` shows all of it. Steps 1, 2 and 6 to 9 are the same as for any family.
@@ -182,8 +184,9 @@ What has cost time before:
 `Footprint` (`crates/monopoly-runtime/src/plan.rs`) and calls `footprint.plan(&wishes, free)`:
 
 - `rest(context, chunk, head)`: the bytes of VRAM of everything but the routed experts: weights, state, buffers.
-- `experts`: the bytes of the routed experts of each layer. For a dense model the list is empty.
-- `places`: where the family can have them: `Gpu`, `Cpu`, `Disk`. For a dense model it is `[Gpu]`.
+- `experts`: the bytes of the routed experts of each layer, or of the feed-forward block for a dense model.
+- `places`: where the family can have them: `Gpu`, `Cpu`, `Disk`.
+- `keep_head`: whether drafting still pays when layers are on the CPU, as for dense models.
 - `chunks`: how many tokens of a prompt to process at once, and a smaller number for when room is short.
 - `longest`: the most tokens a context can have.
 

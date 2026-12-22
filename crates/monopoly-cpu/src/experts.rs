@@ -1,6 +1,8 @@
 //! The routed experts of a layer: from the activations of some tokens and the experts chosen for each to the output of
 //! every one of them.
 
+use std::sync::Arc;
+
 use crate::dot::{Activations, Rows};
 use crate::pool::Pool;
 
@@ -27,12 +29,13 @@ pub struct Layer {
 pub enum Gating {
     /// silu(g) * u, with a scale for every 32 values.
     Silu,
-    /// sigmoid(g) * soft(g, `gate`) * soft(u, `up`) with soft(v, m) = m * tanh(v / m), with a scale for every 16 values.
+    /// sigmoid(g) * soft(g, `gate`) * soft(u, `up`) with soft(v, m) = m * tanh(v / m), with a scale for every 16
+    /// values.
     Soft { gate: f32, up: f32 },
 }
 
 impl Gating {
-    fn group(self) -> usize {
+    pub(crate) fn group(self) -> usize {
         match self {
             Self::Silu => 32,
             Self::Soft { .. } => 16,
@@ -40,7 +43,7 @@ impl Gating {
     }
 
     #[inline]
-    fn hidden(self, g: f32, u: f32) -> f32 {
+    pub(crate) fn hidden(self, g: f32, u: f32) -> f32 {
         match self {
             Self::Silu => g / (1.0 + (-g).exp()) * u,
             Self::Soft { gate, up } => gate * (g / gate).tanh() / (1.0 + (-g).exp()) * (up * (u / up).tanh()),
@@ -48,7 +51,7 @@ impl Gating {
     }
 
     /// The scale of a group of hidden values. The values are rounded like the GPU does it.
-    fn quantize(self, values: &[f32], mut out: impl FnMut(usize, i8)) -> f32 {
+    pub(crate) fn quantize(self, values: &[f32], mut out: impl FnMut(usize, i8)) -> f32 {
         let most = values.iter().fold(0f32, |m, v| m.max(v.abs()));
         let scale = most / 127.0;
         for (i, v) in values.iter().enumerate() {
@@ -87,7 +90,7 @@ pub struct Exchange {
 
 /// The sizes the layers of a model have in common, and the threads.
 pub struct Experts {
-    pub pool: Pool,
+    pub pool: Arc<Pool>,
     /// Values of a token.
     pub d: usize,
     /// Values in between.
@@ -100,19 +103,23 @@ pub struct Experts {
     pub add_up: bool,
 }
 
+/// Groups of hidden values, and rows of all experts of a token, that a thread takes at once.
+const GROUPS: usize = 4;
+const ROWS: usize = 64;
+
 /// The parts of the block start at multiples of this.
 const ALIGN: usize = 32;
 
 /// For threads that write to different places.
 #[derive(Clone, Copy)]
-struct Out<T>(*mut T);
+pub(crate) struct Out<T>(pub *mut T);
 
 // SAFETY: `write` leaves it to its caller that no two threads write to the same place
 unsafe impl<T> Send for Out<T> {}
 unsafe impl<T> Sync for Out<T> {}
 
 impl<T> Out<T> {
-    unsafe fn write(self, i: usize, v: T) {
+    pub unsafe fn write(&self, i: usize, v: T) {
         unsafe { self.0.add(i).write(v) }
     }
 }
@@ -158,16 +165,15 @@ impl Experts {
         };
         let factor = |i: usize, e: usize| layer.factors[i].get(e).copied().unwrap_or(1.0);
         let x = activations(&layer.gate.rows, values, scales, d);
-        let n = self.pool.threads();
 
         // first the hidden values, a group of one expert at a time
         let size = self.gating.group();
         let (mut h, mut h_scales) = (vec![0i8; t * used * hidden], vec![0f32; t * used * hidden / size]);
         let (h_out, h_scales_out) = (Out(h.as_mut_ptr()), Out(h_scales.as_mut_ptr()));
         let groups = h_scales.len();
-        self.pool.run(&|thread| {
+        self.pool.share(groups, GROUPS, &|groups| {
             let mut values = [0f32; 32];
-            for g in thread * groups / n..(thread + 1) * groups / n {
+            for g in groups {
                 let (slot, first) = (g * size / hidden, g * size % hidden);
                 let (e, x) = (ids[slot], &x[slot / used]);
                 let factor = factor(0, e);
@@ -175,7 +181,7 @@ impl Experts {
                     let gate = layer.gate.dot(e, first + i, x) * factor;
                     *value = self.gating.hidden(gate, layer.up.dot(e, first + i, x) * factor);
                 }
-                // SAFETY: each group belongs to one thread
+                // SAFETY: each group belongs to one piece
                 unsafe {
                     let scale = self.gating.quantize(&values[..size], |i, q| h_out.write(size * g + i, q));
                     h_scales_out.write(g, scale);
@@ -183,10 +189,9 @@ impl Experts {
             }
         });
 
-        // then the outputs, each thread a range of the rows of every expert
+        // then the outputs, each piece a range of the rows of every expert
         let x = activations(&layer.down.rows, &h, &h_scales, hidden);
-        self.pool.run(&|thread| {
-            let rows = thread * d / n..(thread + 1) * d / n;
+        self.pool.share(d, ROWS, &|rows| {
             let mut sums = vec![0f32; rows.len()];
             for (slot, x) in x.iter().enumerate() {
                 let e = ids[slot];
@@ -196,7 +201,7 @@ impl Experts {
                 for (sum, i) in sums.iter_mut().zip(rows.clone()) {
                     *sum += factor * layer.down.dot(e, i, x);
                     if last {
-                        // SAFETY: each row belongs to one thread
+                        // SAFETY: each row belongs to one piece
                         unsafe { out.write(token * d + i, *sum) };
                         *sum = 0.0;
                     }
@@ -264,7 +269,7 @@ mod tests {
         }
 
         for threads in [1, 3] {
-            let pool = Pool::new(threads);
+            let pool = Arc::new(Pool::new(threads));
             let mut experts = Experts { pool, d, hidden, n_expert, used, gating, add_up: false };
             let at = experts.exchange(4);
             let mut block = vec![0f32; at.bytes / 4];

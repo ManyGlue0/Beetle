@@ -130,6 +130,7 @@ pub(crate) fn plan(model: &Header, cfg: &Config, options: &Options, free: Free) 
         longest,
         places: &[Place::Disk],
         order: None,
+        keep_head: false,
         buffer: Box::new(|_, _| 0),
     };
     let wishes = Wishes {
@@ -341,7 +342,8 @@ impl Engine {
         self.gpu.read(self.logits.ptr, self.cfg.n_vocab)
     }
 
-    /// Read tokens as the next ones of a stream and return the logits after each. With `steps` they are read one by one.
+    /// Read tokens as the next ones of a stream and return the logits after each. With `steps` they are read one by
+    /// one.
     pub fn all_logits(&mut self, tokens: &[u32], steps: bool) -> Result<Vec<f32>> {
         ensure!(self.weights.head.is_none(), "the logits after every token are there only without drafts");
         self.check(0, tokens)?;

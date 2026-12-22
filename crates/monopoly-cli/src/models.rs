@@ -111,9 +111,12 @@ pub fn pull(text: &str, folders: &[PathBuf], images: bool, then: Then) -> Result
 /// Tokens of context that a larger quantization is not worth giving up.
 const ROOMY: usize = 1 << 17;
 
-/// The largest quantization whose experts all fit in VRAM, without giving up drafts or much context for it. If the one
-/// the catalogue recommends doesn't either, that one if it runs here, else the largest that does. `drafter`: the bytes
-/// of a model that goes with it.
+/// How much smaller a version of a dense model may be to have all of it in VRAM: much less costs too much quality.
+const SMALLER: f64 = 0.6;
+
+/// The largest quantization that is all in VRAM but for the embeddings, without giving up drafts or much context for
+/// it. If the one the catalogue recommends isn't either, that one if it runs here, or for a dense model a smaller one
+/// that is, and else the largest that runs. `drafter`: the bytes of a model that goes with it.
 fn suitable<'a>(hub: &Hub, entry: &Entry, quants: &'a [Quant], drafter: usize) -> Result<&'a Quant> {
     // the kernels need quantized weights
     let quants: Vec<&Quant> = quants.iter().filter(|q| !["BF16", "F16", "F32"].contains(&q.name.as_str())).collect();
@@ -126,7 +129,8 @@ fn suitable<'a>(hub: &Hub, entry: &Entry, quants: &'a [Quant], drafter: usize) -
     let Ok(free) = free() else { return Ok(quants[default]) };
     eprintln!("looking for the version that suits this machine, with {:.1} GiB of VRAM free", gib(free.vram));
     let free = Free { vram: free.vram.saturating_sub(drafter), ..free };
-    // None if it does not run here, else whether the experts are all in VRAM and whether there are drafts, and the context
+    // None if it does not run here, else whether the experts are all in VRAM and whether there are drafts, and the
+    // context
     let fits = |quant: &Quant| -> Result<Option<((bool, bool), usize)>> {
         let model: Header = 
             hub.header(Repo::model(&entry.repo), quant).with_context(|| format!("looking at {}", quant.name))?;
@@ -145,7 +149,22 @@ fn suitable<'a>(hub: &Hub, entry: &Entry, quants: &'a [Quant], drafter: usize) -
             }
             Ok(quants[low])
         }
-        Some(((false, _), _)) => Ok(quants[default]),
+        Some(((false, _), _)) => {
+            // the CPU has to read all of a dense layer for every token, and not only the experts that it goes to
+            let dense = |quant: &Quant| -> Result<bool> {
+                let model = hub.header(Repo::model(&entry.repo), quant)?;
+                Ok(!model.tensors.iter().any(|t| t.name.contains("_exps.")))
+            };
+            if dense(quants[default])? {
+                let smaller = |q: &&&Quant| q.size() as f64 >= SMALLER * quants[default].size() as f64;
+                for quant in quants[..default].iter().rev().take_while(smaller) {
+                    if let Some(((true, _), _)) = fits(quant)? {
+                        return Ok(quant);
+                    }
+                }
+            }
+            Ok(quants[default])
+        }
         None => {
             for quant in quants[..default].iter().rev() {
                 if fits(quant)?.is_some() {

@@ -43,7 +43,7 @@ impl Desk {
     /// This comes before the weights, because the system may not pin any more memory after them.
     pub fn new(gpu: &Gpu, c: &Config) -> Result<Self> {
         let experts = monopoly_cpu::Experts {
-            pool: Pool::new(monopoly_cpu::threads()),
+            pool: Arc::new(Pool::new(monopoly_cpu::threads())),
             d: WIDTH,
             hidden: EXPERT,
             n_expert: c.n_expert,
@@ -151,11 +151,13 @@ impl Offload {
             return self.compute_one(gpu, layer, x, chosen, shares);
         }
         let Desk { block, more: at, .. } = &self.desk;
-        gpu.copy(block.dev + at.values as u64, x.values, n * WIDTH)?;
-        gpu.copy(block.dev + at.scales as u64, x.scales, n * WIDTH / 32 * 4)?;
-        gpu.copy(block.dev + at.ids as u64, chosen, n * CHOSEN * 4)?;
         let to = at.shares.expect("the CPU adds the outputs up");
-        gpu.copy(block.dev + to as u64, shares, n * CHOSEN * 4)?;
+        gpu.copies(&[
+            (block.dev + at.values as u64, x.values, n * WIDTH),
+            (block.dev + at.scales as u64, x.scales, n * WIDTH / 32 * 4),
+            (block.dev + at.ids as u64, chosen, n * CHOSEN * 4),
+            (block.dev + to as u64, shares, n * CHOSEN * 4),
+        ])?;
         self.call(gpu, layer, n, *at)?;
         Ok(block.dev + at.out as u64)
     }
@@ -171,9 +173,7 @@ impl Offload {
                 unsafe { experts.run(&weights, block.ptr, &at, n) }
             })
         });
-        // SAFETY: the calls are kept until the buffers of the engine are dropped, which waits for the GPU, and the
-        // recorded passes are gone before
-        unsafe { gpu.launch_host(call) }
+        gpu.launch_host(call)
     }
 
     /// Launch `run` for each group of a layer's experts, with both matrices of the group in VRAM.

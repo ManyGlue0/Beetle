@@ -1,10 +1,13 @@
-//! Mixture-of-experts layers on the CPU, with the weights in RAM in the same formats and layouts as on the GPU.
+//! Feed-forward blocks on the CPU, with experts or without. The weights are in RAM in the same formats and layouts as
+//! on the GPU.
 
+mod dense;
 mod dot;
 mod experts;
 mod pool;
 mod ram;
 
+pub use dense::{Change, Dense, DenseExchange};
 pub use dot::{Activations, Layout, Rows};
 pub use experts::{Exchange, Experts, Gating, Layer, Projection};
 pub use pool::Pool;

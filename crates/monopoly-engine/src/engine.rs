@@ -17,9 +17,10 @@ use monopoly_vision::{Encoder, Home, Vision};
 use crate::SHORT;
 use crate::draft::{Drafting, PassRows};
 use crate::load::Loader;
+use crate::offload::{Homes, Offload};
 use crate::network::{Config, DrafterShape, Network, Shape};
 use crate::pass::{Pass, Tokens};
-use crate::plan::{Options, plan};
+use crate::plan::{Options, largest_in_ram, plan};
 use crate::state::{Rooms, Scratch, Slots, State};
 use crate::stream::Stream;
 
@@ -66,6 +67,8 @@ pub struct Engine<N: Network> {
     pub(crate) single: Scratch,
     pub(crate) drafting: Option<Drafting<N>>,
     pub(crate) sampler: Sampler,
+    /// The layers whose feed-forward blocks stay in RAM.
+    pub(crate) offload: Option<Offload>,
     /// The logits of the last prompt or step, and the token chosen from them.
     pub(crate) logits: DevBuf,
     pub(crate) next: DevBuf,
@@ -118,7 +121,7 @@ impl<N: Network> Engine<N> {
         let tokenizer = Arc::new(Tokenizer::from_gguf(&model)?);
         let gpu = N::gpu(Limits { vram: options.vram.unwrap_or(usize::MAX), ..Limits::default() })?;
         let free = Free { vram: gpu.free_vram()?, ram: monopoly_cpu::free_ram() };
-        let Plan { context, chunk, head, encoder_in_ram, .. } = plan::<N>(&model, &cfg, options, free)?;
+        let Plan { context, chunk, head, encoder_in_ram, places, .. } = plan::<N>(&model, &cfg, options, free)?;
         let drafter = N::drafter_shape(&model, &cfg, options)?.filter(|_| head);
 
         let home = if encoder_in_ram > 0 { Home::Ram } else { Home::Vram };
@@ -131,7 +134,11 @@ impl<N: Network> Engine<N> {
         if let Some(adapter) = adapter {
             loader.adapt(adapter, chunk.max(short))?;
         }
+        let bytes = largest_in_ram(&model, &places);
+        loader.homes = bytes.map(|bytes| Homes::new(&gpu, places, bytes)).transpose()?;
         let net = N::load(&loader, &cfg, &mut |done| progress(done, shape.layers.len()))?;
+        let homes = loader.homes.take();
+        let offload = homes.map(|homes| Offload::new(&gpu, homes, shape.width, short)).transpose()?;
         let most = options.drafts(drafter.as_ref());
         let (head, rooms) = (drafter.as_ref(), Rooms::new(context, chunk.max(short)));
         let state = State::new(&gpu, &model, &shape, head, options.kv, rooms, options.streams)?;
@@ -160,6 +167,7 @@ impl<N: Network> Engine<N> {
             single: Scratch::new(&gpu, &cfg, &shape, head, 1)?,
             drafting,
             sampler: Sampler::new(&gpu)?,
+            offload,
             logits: gpu.alloc(shape.vocab * F32)?,
             next: gpu.alloc(4)?,
             logits_of: None,
@@ -180,6 +188,11 @@ impl<N: Network> Engine<N> {
             stepped: None,
             staged: None,
         })
+    }
+
+    /// How many layers have their feed-forward blocks in RAM.
+    pub fn cpu_layers(&self) -> usize {
+        self.offload.as_ref().map_or(0, Offload::layers)
     }
 
     pub fn config(&self) -> &N::Config {
@@ -283,6 +296,9 @@ impl<N: Network> Engine<N> {
         for chunk in tokens.chunks(chunk) {
             self.streams[stream].add(chunk);
             done += chunk.len();
+            if let Some(offload) = &self.offload {
+                offload.more.set(offload.copies((tokens.len() - done).min(chunk.len())));
+            }
             let last = done == tokens.len();
             self.read_chunk(stream, chunk.len(), images, last)?;
             if !last && !reading(done) {
@@ -359,6 +375,7 @@ impl<N: Network> Engine<N> {
     /// The best token after the last prompt or step.
     fn best(&mut self) -> Result<u32> {
         let token = self.gpu.read::<u32>(self.next.ptr, 1)?[0];
+        self.check_cpu()?;
         self.staged = self.stepped.map(|_| token);
         Ok(token)
     }
@@ -384,7 +401,9 @@ impl<N: Network> Engine<N> {
 
     /// The logits after the last prompt or step.
     pub fn logits(&self) -> Result<Vec<f32>> {
-        self.gpu.read(self.logits.ptr, self.shape.vocab)
+        let logits = self.gpu.read(self.logits.ptr, self.shape.vocab)?;
+        self.check_cpu()?;
+        Ok(logits)
     }
 
     pub(crate) fn check(&self, stream: usize, tokens: &[u32]) -> Result<()> {
@@ -399,6 +418,7 @@ impl<N: Network> Engine<N> {
 
     /// Replay `work` as it was recorded the first time, or run it.
     pub fn run(&self, key: Work, work: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.settle_weights(1)?;
         if !self.record || self.gpu.profiling() {
             return work();
         }
@@ -411,9 +431,20 @@ impl<N: Network> Engine<N> {
         Ok(())
     }
 
+    /// Before a pass over `t` tokens: have the weights in VRAM that it expects there.
+    pub(crate) fn settle_weights(&self, t: usize) -> Result<()> {
+        self.offload.as_ref().map_or(Ok(()), |o| o.settle(&self.gpu, t))
+    }
+
+    /// An error if the CPU's part of a pass failed.
+    pub(crate) fn check_cpu(&self) -> Result<()> {
+        self.offload.as_ref().map_or(Ok(()), Offload::check)
+    }
+
     pub fn pass<'a>(&'a self, b: &'a Scratch, t: usize, rows: Tokens<'a>) -> Pass<'a, N> {
         let eps = self.net.trunk().eps;
-        Pass { gpu: &self.gpu, net: &self.net, state: &self.state, b, t, rows, eps, images: &[], sets: None }
+        let (gpu, net, state, offload) = (&self.gpu, &self.net, &self.state, self.offload.as_ref());
+        Pass { gpu, net, state, b, t, rows, eps, images: &[], offload, sets: None }
     }
 
     /// Something else than a step is about to run.
@@ -451,6 +482,7 @@ impl<N: Network> Engine<N> {
         let tokens = &self.streams[stream].tokens;
         let first = tokens.len() - n;
         let b = self.batch.as_ref().expect("no room for a chunk");
+        self.settle_weights(n)?;
         self.gpu.write(b.tokens.ptr, &tokens[first..])?;
         self.gpu.write(b.position.ptr, &[first as i32])?;
         let pass = Pass { images, ..self.pass(b, n, Tokens::Next { stream, first: Some(first), slots: None }) };

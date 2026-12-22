@@ -1,8 +1,9 @@
 //! Image encoders: vision transformers in a GGUF file of their own, the "mmproj".
 //!
 //! An image is cut into square patches. Each becomes a row of values, which gets a learned embedding of its place and
-//! goes through blocks of attention over the patches, or of a convolution, and an MLP. In the end every 2 x 2 patches are
-//! joined into the embedding of one token. `kinds` has what differs between the families, and the kernels are in `kernels/vision.cu`.
+//! goes through blocks of attention over the patches, or of a convolution, and an MLP. In the end every 2 x 2 patches
+//! are joined into the embedding of one token. `kinds` has what differs between the families, and the kernels are in
+//! `kernels/vision.cu`.
 
 use std::path::Path;
 

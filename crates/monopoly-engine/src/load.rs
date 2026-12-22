@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use anyhow::{Result, ensure};
 use monopoly_core::{Gguf, Header, Lora, TensorInfo, codecs};
+use monopoly_cpu::{Dense, Gating};
 use monopoly_cuda::attention::{Attention, Gate, Heads};
 use monopoly_cuda::lora::{self, Change};
 use monopoly_cuda::ops::Matrix;
@@ -12,6 +13,7 @@ use monopoly_cuda::shortconv::ShortConv;
 use monopoly_cuda::{DevBuf, Gpu};
 
 use crate::network::Shape;
+use crate::offload::{Block, Homes, Packed};
 
 /// What is around the layers of every model.
 pub struct Trunk {
@@ -41,6 +43,8 @@ pub struct Soften {
 
 /// `down(act(gate x) * up x)`.
 pub struct FeedForward {
+    /// The layer, if the weights stay in RAM.
+    pub(crate) home: Option<usize>,
     /// The gate's rows and then those of up in one matrix, or two if they have different formats.
     pub gate_up: Vec<Matrix>,
     pub down: Matrix,
@@ -92,6 +96,8 @@ pub struct Loader<'a> {
     /// Memory for what is read.
     read: RefCell<[Vec<u8>; 2]>,
     adapter: Option<Adapter>,
+    /// The layers that stay in RAM.
+    pub(crate) homes: Option<Homes>,
 }
 
 /// An adapter whose changes go to the matrices it is for.
@@ -104,7 +110,7 @@ struct Adapter {
 
 impl<'a> Loader<'a> {
     pub fn new(gpu: &'a Gpu, model: &'a Gguf) -> Self {
-        Self { gpu, model, read: RefCell::default(), adapter: None }
+        Self { gpu, model, read: RefCell::default(), adapter: None, homes: None }
     }
 
     /// Matrices loaded from now on get the changes of an adapter, for up to `tokens` at once.
@@ -133,6 +139,26 @@ impl<'a> Loader<'a> {
         Ok(())
     }
 
+    /// The same for products on the CPU.
+    fn change_on_cpu(&self, name: &str) -> Result<Vec<monopoly_cpu::Change>> {
+        let pairs = self.adapter.iter().flat_map(|a| &a.lora.pairs).filter(|pair| pair.target == name);
+        let read = |pair| {
+            let Adapter { lora, .. } = self.adapter.as_ref().expect("it has the pair");
+            lora.read(pair).map(|[a, b]| monopoly_cpu::Change { rank: pair.rank, scale: pair.scale, a, b })
+        };
+        pairs.map(read).collect()
+    }
+
+    /// Memory for the weights of layer `l`, if they stay in RAM.
+    pub(crate) fn home(&self, l: usize) -> Result<Option<Packed>> {
+        self.homes.as_ref().map_or(Ok(None), |homes| homes.of(self.gpu, self.model, l))
+    }
+
+    /// One matrix from pieces of `k` values to a row, in RAM if there is a home for it.
+    fn put(&self, home: Option<&mut Packed>, fmt: u32, k: usize, pieces: &[&[u8]]) -> Result<Matrix> {
+        home.map_or_else(|| Matrix::stack(self.gpu, fmt, k, pieces), |home| home.stack(fmt, k, pieces))
+    }
+
     /// The embeddings, the output and the norm before it.
     pub fn trunk(&self, vocab: usize, width: usize, eps: f32) -> Result<Trunk> {
         let tied = self.model.tensor(OUTPUT).is_none();
@@ -148,9 +174,13 @@ impl<'a> Loader<'a> {
 
     /// `n` rows of `k` values.
     pub fn matrix(&self, name: &str, n: usize, k: usize) -> Result<Matrix> {
+        self.matrix_at(None, name, n, k)
+    }
+
+    pub(crate) fn matrix_at(&self, home: Option<&mut Packed>, name: &str, n: usize, k: usize) -> Result<Matrix> {
         let t = self.model.require(name)?;
         let data = &mut self.read.borrow_mut()[0];
-        let mut matrix = Matrix::upload(self.gpu, t.ty.id(), t.row_len(), self.model.read(t, data)?)?;
+        let mut matrix = self.put(home, t.ty.id(), t.row_len(), &[self.model.read(t, data)?])?;
         check(&matrix, n, k, name)?;
         self.change(&mut matrix, name, 0)?;
         Ok(matrix)
@@ -158,9 +188,13 @@ impl<'a> Loader<'a> {
 
     /// A matrix whose kernels only exist for quantized formats here.
     pub fn quantized(&self, name: &str, n: usize, k: usize) -> Result<Matrix> {
+        self.quantized_at(None, name, n, k)
+    }
+
+    pub(crate) fn quantized_at(&self, home: Option<&mut Packed>, name: &str, n: usize, k: usize) -> Result<Matrix> {
         let t = self.model.require(name)?;
         ensure!(!codecs::is_float(t.ty.id()), "{name} is not quantized ({}): use a quantized model", t.ty);
-        self.matrix(name, n, k)
+        self.matrix_at(home, name, n, k)
     }
 
     pub fn pinned(&self, name: &str) -> Result<Matrix> {
@@ -172,6 +206,16 @@ impl<'a> Loader<'a> {
 
     /// Two tensors with `k` values to a row as one matrix, or None if their formats differ.
     pub fn stacked(&self, names: [&str; 2], rows: [usize; 2], k: usize) -> Result<Option<Matrix>> {
+        self.stacked_at(None, names, rows, k)
+    }
+
+    fn stacked_at(
+        &self,
+        home: Option<&mut Packed>,
+        names: [&str; 2],
+        rows: [usize; 2],
+        k: usize,
+    ) -> Result<Option<Matrix>> {
         let [a, b] = [self.model.require(names[0])?, self.model.require(names[1])?];
         if a.ty != b.ty {
             return Ok(None);
@@ -181,15 +225,24 @@ impl<'a> Loader<'a> {
         }
         let [first, second] = &mut *self.read.borrow_mut();
         let pieces = [self.model.read(a, first)?, self.model.read(b, second)?];
-        let mut matrix = Matrix::stack(self.gpu, a.ty.id(), k, &pieces)?;
+        let mut matrix = self.put(home, a.ty.id(), k, &pieces)?;
         self.change(&mut matrix, names[0], 0)?;
         self.change(&mut matrix, names[1], rows[0])?;
         Ok(Some(matrix))
     }
 
-    /// Two tensors of experts as one matrix that has for each of the `count` experts its rows of the one and then those of
-    /// the other; None if their formats differ.
+    /// Two tensors of experts as one matrix that has for each of the `count` experts its rows of the one and then those
+    /// of the other; None if their formats differ.
     pub fn interleaved(&self, names: [&str; 2], count: usize) -> Result<Option<Matrix>> {
+        self.interleaved_at(None, names, count)
+    }
+
+    pub(crate) fn interleaved_at(
+        &self,
+        home: Option<&mut Packed>,
+        names: [&str; 2],
+        count: usize,
+    ) -> Result<Option<Matrix>> {
         let tensors = [self.model.require(names[0])?, self.model.require(names[1])?];
         let [a, b] = tensors;
         if a.ty != b.ty {
@@ -204,7 +257,7 @@ impl<'a> Loader<'a> {
         let (first, second) = (self.model.read(a, first)?, self.model.read(b, second)?);
         let experts = first.chunks_exact(first.len() / count).zip(second.chunks_exact(second.len() / count));
         let pieces: Vec<&[u8]> = experts.flat_map(|(a, b)| [a, b]).collect();
-        Ok(Some(Matrix::stack(self.gpu, a.ty.id(), a.row_len(), &pieces)?))
+        Ok(Some(self.put(home, a.ty.id(), a.row_len(), &pieces)?))
     }
 
     /// `n` values as f32: norm weights, biases and conv kernels.
@@ -258,11 +311,32 @@ impl<'a> Loader<'a> {
     /// The feed-forward block of layer `l`, whose tensors have their usual names.
     pub fn feed_forward(&self, l: usize, width: usize, inner: usize) -> Result<FeedForward> {
         let [gate, up, down] = ["gate", "up", "down"].map(|s| format!("blk.{l}.ffn_{s}.weight"));
-        let gate_up = match self.stacked([&gate, &up], [inner; 2], width)? {
+        let mut home = self.home(l)?;
+        let gate_up = match self.stacked_at(home.as_mut(), [&gate, &up], [inner; 2], width)? {
             Some(both) => vec![both],
-            None => vec![self.matrix(&gate, inner, width)?, self.matrix(&up, inner, width)?],
+            None => {
+                let mut one = |name| self.matrix_at(home.as_mut(), name, inner, width);
+                vec![one(&gate)?, one(&up)?]
+            }
         };
-        Ok(FeedForward { gate_up, down: self.matrix(&down, width, inner)? })
+        let down_matrix = self.matrix_at(home.as_mut(), &down, width, inner)?;
+        let ff = FeedForward { home: home.is_some().then_some(l), gate_up, down: down_matrix };
+        if let (Some(homes), Some(home)) = (&self.homes, home) {
+            let [g, u] = match &ff.gate_up[..] {
+                [both] => [(both, 0), (both, inner)],
+                [gate, up] => [(gate, 0), (up, 0)],
+                _ => unreachable!("gate and up are one or two matrices"),
+            };
+            let dense = Dense {
+                gate: home.rows(g.0, g.1, inner),
+                up: home.rows(u.0, u.1, inner),
+                down: home.rows(&ff.down, 0, width),
+                gating: Gating::Silu,
+                changes: [self.change_on_cpu(&gate)?, self.change_on_cpu(&up)?, self.change_on_cpu(&down)?],
+            };
+            homes.left.borrow_mut().insert(l, (home, Block::Dense(dense)));
+        }
+        Ok(ff)
     }
 }
 

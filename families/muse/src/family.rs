@@ -24,7 +24,7 @@ impl Family for Muse {
     }
 
     fn options(&self) -> &[&str] {
-        &["drafter", "images", "kv", "lora", "no-record"]
+        &["cpu-layers", "drafter", "images", "kv", "lora", "no-record"]
     }
 
     fn plan(&self, model: &Header, options: &Options, free: Free) -> Result<Plan> {

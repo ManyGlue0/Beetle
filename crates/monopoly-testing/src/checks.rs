@@ -1,5 +1,5 @@
-//! What every family of the shared engine is checked for, on a small model with random weights: however a sequence is read,
-//! what follows is the same.
+//! What every family of the shared engine is checked for, on a small model with random weights: however a sequence is
+//! read, what follows is the same.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -48,8 +48,8 @@ pub fn every_logit<N: Network>(e: &mut Engine<N>, vocabulary: usize) {
     }
 }
 
-/// Recorded steps are the same steps, also when another stream comes between them. `load` gives an engine with two streams
-/// that records or not.
+/// Recorded steps are the same steps, also when another stream comes between them. `load` gives an engine with two
+/// streams that records or not.
 pub fn recorded<N: Network>(load: impl Fn(bool) -> Engine<N>, vocabulary: usize) {
     let texts = [true, false].map(|record| {
         let mut e = load(record);
@@ -82,13 +82,25 @@ pub fn streams<N: Network>(e: &mut Engine<N>, prompts: [usize; 3], vocabulary: u
         .unwrap();
     }
     for (row, tokens) in rows.iter().zip(&together) {
-        assert_eq!(tokens, &alone[row.stream], "stream {}", row.stream);
+        let want = &alone[row.stream];
+        if let Some(i) = (0..want.len()).find(|&i| tokens[i] != want[i]) {
+            leads_to(e, &[&prompts[row.stream][..], &want[..i]].concat(), tokens[i]);
+        }
     }
 }
 
+/// The best token after a prompt is `next`, unless rounding decides.
+pub fn leads_to<N: Network>(e: &mut Engine<N>, prompt: &[u32], next: u32) {
+    let best = begin(e, 0, prompt).1;
+    let logits = e.logits().unwrap();
+    let ahead = (logits[best as usize] - logits[next as usize]) / logits[best as usize].abs();
+    println!("{best} after {} tokens is {ahead} ahead of {next}", prompt.len());
+    assert!(ahead < ROUNDING, "{best} after {} tokens, {ahead} ahead of {next}", prompt.len());
+}
+
 /// A stream goes on from wherever a prompt leaves what it has, if the memory still holds what is before that, and
-/// otherwise from the copy after its last prompt. For each case: how much is written after a prompt of 200 tokens, where
-/// the next prompt leaves it, and how much of it is known.
+/// otherwise from the copy after its last prompt. For each case: how much is written after a prompt of 200 tokens,
+/// where the next prompt leaves it, and how much of it is known.
 pub fn going_back<N: Network>(e: &mut Engine<N>, vocabulary: usize, cases: &[(usize, usize, usize)]) {
     let first = text(200, 8, vocabulary);
     for &(written, at, known) in cases {
@@ -118,6 +130,32 @@ pub fn lead(logits: &[f32]) -> f32 {
     (sorted[0] - sorted[1]) / sorted[0].abs()
 }
 
+/// A model with `layers` of its feed-forward blocks in RAM writes what it writes with all of them in VRAM: after long
+/// prompts, which copy them to the GPU, and short ones, with recorded steps and with several streams.
+pub fn on_the_cpu<N: Network>(load: impl Fn(Options) -> Engine<N>, layers: usize, vocabulary: usize) {
+    let mut whole = load(Options { cpu_layers: Some(0), streams: 2, ..Options::default() });
+    for (cpu_layers, record) in [(1, true), (layers, true), (layers, false)] {
+        let some = Options { cpu_layers: Some(cpu_layers), chunk: Some(64), streams: 3, record, ..Options::default() };
+        let mut e = load(some);
+        assert_eq!((whole.cpu_layers(), e.cpu_layers()), (0, cpu_layers));
+        // chunks of 64 and a rest for the GPU, a rest for the CPU, only that, and one token
+        for n in [170, 130, 5, 1] {
+            let prompt = input(&text(n, n as u64, vocabulary));
+            let (_, _, want) = ask(&mut whole, 0, &prompt);
+            let off = apart(&want, &ask(&mut e, 0, &prompt).2);
+            assert!(off < ROUNDING, "{cpu_layers} layers, {n} tokens: {off}");
+            for token in text(5, 1, vocabulary) {
+                for e in [&mut whole, &mut e] {
+                    e.step(0, token).unwrap();
+                }
+                let off = apart(&whole.logits().unwrap(), &e.logits().unwrap());
+                assert!(off < ROUNDING, "{cpu_layers} layers, a step after {n} tokens: {off}");
+            }
+        }
+        streams(&mut e, [100, 3, 90], vocabulary);
+    }
+}
+
 /// An adapter for all of a model's matrices with layers of their own, of several ranks, against the model with the same
 /// changes in its weights, which `merged` writes: in chunks, token by token, and with two streams at once.
 pub fn adapters<N: Network>(model: &Path, merged: impl Fn(HashMap<String, Vec<f32>>) -> PathBuf) {
@@ -130,11 +168,12 @@ pub fn adapters<N: Network>(model: &Path, merged: impl Fn(HashMap<String, Vec<f3
         .collect();
     let path = model.with_extension("lora.gguf");
     let merged = merged(adapter(&path, header.arch().unwrap(), &targets));
-    let load = |file: &Path, lora: Option<&PathBuf>, chunk| {
+    let load_with = |file: &Path, lora: Option<&PathBuf>, chunk, cpu_layers| {
         let (context, chunk, drafts, lora) = (Some(512), Some(chunk), Some(0), lora.cloned());
-        let options = Options { context, chunk, drafts, lora, streams: 2, ..Options::default() };
+        let options = Options { context, chunk, drafts, lora, streams: 2, cpu_layers, ..Options::default() };
         Engine::<N>::load(Gguf::open(file).unwrap(), &options, &mut |_, _| {}).unwrap()
     };
+    let load = |file: &Path, lora, chunk| load_with(file, lora, chunk, Some(0));
     let tokens = text(150, 21, 256);
     let ask = |e: &mut Engine<N>| ask(e, 0, &input(&tokens)).2;
     let want = ask(&mut load(model, Some(&path), 512));
@@ -143,11 +182,12 @@ pub fn adapters<N: Network>(model: &Path, merged: impl Fn(HashMap<String, Vec<f3
     assert!(off < 3.0 * ROUNDING, "in the weights: {off}");
     let unchanged = apart(&want, &ask(&mut load(model, None, 512)));
     assert!(unchanged > 6.0 * ROUNDING, "without: {unchanged}");
-    for chunk in [6, 40] {
-        let mut e = load(model, Some(&path), chunk);
+    // chunks of 6 leave the layers in RAM to the CPU
+    for (chunk, cpu_layers) in [(6, 0), (40, 0), (6, 2), (40, 2)] {
+        let mut e = load_with(model, Some(&path), chunk, Some(cpu_layers));
         assert_eq!(e.adapted_by(), Some(path.file_stem().unwrap().to_str().unwrap()));
         let off = apart(&want, &ask(&mut e));
-        assert!(off < ROUNDING, "chunks of {chunk}: {off}");
+        assert!(off < ROUNDING, "chunks of {chunk}, {cpu_layers} layers in RAM: {off}");
     }
     let mut e = load(model, Some(&path), 32);
     tokens.iter().for_each(|&token| e.step(0, token).unwrap());

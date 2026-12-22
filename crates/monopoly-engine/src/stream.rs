@@ -1,9 +1,10 @@
 //! What the streams do: read a prompt, reusing what they know of it, and write on, alone or together.
 //!
 //! Most of a stream's state is per position, and a prefix of it stays valid. Recurrent state cannot be rewound, and
-//! windows not by much, so a copy of those is kept for each prompt. A later prompt goes on from the last token that both
-//! have, if the state after it is still there, or from that copy. In a chat the last answer often comes back without its reasoning, or a little different from
-//! how it was written, so the copy is of the state before the reasoning starts, at the end of the prompt.
+//! windows not by much, so a copy of those is kept for each prompt. A later prompt goes on from the last token that
+//! both have, if the state after it is still there, or from that copy. In a chat the last answer often comes back
+//! without its reasoning, or a little different from how it was written, so the copy is of the state before the
+//! reasoning starts, at the end of the prompt.
 
 use std::sync::Arc;
 
@@ -63,7 +64,8 @@ impl<N: Network> Engine<N> {
         self.state.all_changing(stream).into_iter().try_for_each(|(piece, bytes)| self.gpu.clear_at(piece, bytes))
     }
 
-    /// The pieces a copy consists of: what later tokens overwrite, and the logits after the last token with the best one.
+    /// The pieces a copy consists of: what later tokens overwrite, and the logits after the last token with the best
+    /// one.
     fn copied(&self, stream: usize) -> Vec<(u64, usize)> {
         let mut pieces = self.state.overwritten(stream);
         pieces.extend([&self.logits, &self.next].map(|b| (b.ptr, b.bytes)));
@@ -225,6 +227,7 @@ impl<N: Network> Engine<N> {
             }
         }
         let mut chosen: Vec<u32> = gpu.read(short.next.ptr, t)?;
+        self.check_cpu()?;
         for (i, row) in rows.iter().enumerate() {
             if let Some(allowed) = row.allowed {
                 let history = &self.streams[row.stream].tokens;

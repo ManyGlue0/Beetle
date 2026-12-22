@@ -534,9 +534,9 @@ struct Split {
 }
 
 impl Split {
-    /// Enough parts for `blocks` blocks to fill the GPU one and a half times, as far as `scratch` holds `size` values for each. If they
-    /// are a few more than the multiprocessors, a second round would leave most of the GPU idle: three parts of long
-    /// rows all run at once (measured on an RTX 3090, where two parts of more blocks do not pay).
+    /// Enough parts for `blocks` blocks to fill the GPU one and a half times, as far as `scratch` holds `size` values
+    /// for each. If they are a few more than the multiprocessors, a second round would leave most of the GPU idle:
+    /// three parts of long rows all run at once (measured on an RTX 3090, where two parts of more blocks do not pay).
     fn new(gpu: &Gpu, blocks: usize, k: usize, unit: usize, size: usize, scratch: Option<&DevBuf>) -> Self {
         let whole = Self { parts: 1, k, scratch: 0 };
         let sms = gpu.info.sm_count;

@@ -66,8 +66,8 @@ pub trait Model {
     /// none if other rows had to go first. A stream that is left out has to `begin` again before it can go on.
     fn decode(&mut self, rows: &[Row], each: &mut dyn FnMut(usize, u32) -> bool) -> Result<()>;
 
-    /// Read these prompts and tell how likely their answers are, if the model is made for that (`ChatFormat::decisions`).
-    /// The first stream is used for it.
+    /// Read these prompts and tell how likely their answers are, if the model is made for that
+    /// (`ChatFormat::decisions`). The first stream is used for it.
     fn decide(&mut self, _readings: &[Reading]) -> Result<Scores> {
         bail!("this model writes, it does not answer questions by itself")
     }

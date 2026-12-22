@@ -1,5 +1,5 @@
-//! How many tokens to draft per pass. Every draft makes the pass a little longer, and is worth it as long as it is right
-//! often enough: more of them pay in code than in prose.
+//! How many tokens to draft per pass. Every draft makes the pass a little longer, and is worth it as long as it is
+//! right often enough: more of them pay in code than in prose.
 
 /// Passes the estimates look back at, roughly.
 const MEMORY: f32 = 24.0;

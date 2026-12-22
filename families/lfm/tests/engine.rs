@@ -12,8 +12,8 @@ use monopoly_testing::{Build, adapters, alone, apart, begin, going_back, input, 
 const D: usize = 384;
 const FF: usize = 640;
 const VOCAB: usize = 288;
-/// Experts, those a token goes to, their size, and the layers before the first that has them. About half of the scores are
-/// near 0, so that it matters little which of two experts a token goes to after a near-tie.
+/// Experts, those a token goes to, their size, and the layers before the first that has them. About half of the scores
+/// are near 0, so that it matters little which of two experts a token goes to after a near-tie.
 const EXPERTS: [usize; 4] = [24, 16, 256, 2];
 const WINDOW: usize = 40;
 
@@ -166,6 +166,24 @@ fn streams() {
     for version in [Lfm2, Moe, Lfm3] {
         let mut e = load(version, Options { streams: 3, chunk: Some(16), ..Options::default() });
         monopoly_testing::streams(&mut e, [100, 3, 170], VOCAB);
+    }
+}
+
+#[test]
+fn on_the_cpu() {
+    let _alone = alone();
+    for version in [Lfm2, Moe, Lfm3] {
+        monopoly_testing::on_the_cpu(|options| load(version, options), LAYERS.len(), VOCAB);
+    }
+    // questions that are read as a whole, copied to the GPU and not
+    for n in [300, 20] {
+        let prompt = text(n, 1, VOCAB);
+        let ask = |cpu_layers| {
+            let mut e = load(D1, Options { cpu_layers: Some(cpu_layers), ..Options::default() });
+            decide(&mut e, &prompt, 5, &[n / 2, n], &[n / 2 - 1, n - 1])
+        };
+        let (want, got) = (ask(0), ask(3));
+        assert!(want.iter().zip(&got).all(|(a, b)| apart(a, b) < 0.05), "{want:?} and {got:?}");
     }
 }
 

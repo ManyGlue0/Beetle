@@ -1,7 +1,7 @@
 //! Weight formats, and the layouts in which the kernels read them.
 //!
-//! The kernels with a tuned path want a tensor's scales apart from its values, so that the values are aligned. Splitting
-//! moves bytes and changes no value.
+//! The kernels with a tuned path want a tensor's scales apart from its values, so that the values are aligned.
+//! Splitting moves bytes and changes no value.
 
 use anyhow::{Result, ensure};
 use monopoly_core::GgmlType;

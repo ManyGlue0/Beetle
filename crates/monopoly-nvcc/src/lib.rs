@@ -21,9 +21,9 @@ fn nvcc() -> PathBuf {
     env::var_os("NVCC").map(PathBuf::from).or_else(from_cuda_path).unwrap_or_else(|| "nvcc".into())
 }
 
-/// Compile the calling crate's `kernels/*.cu` and write `$OUT_DIR/kernels.rs`, which defines
-/// `KERNELS: &[&[&[u8]]]`, the fatbins to open a `Gpu` with: for each file those that hold its kernels, of which the first
-/// that the GPU can run is taken. A file is compiled again only when it or something it includes has changed.
+/// Compile the calling crate's `kernels/*.cu` and write `$OUT_DIR/kernels.rs`, which defines `KERNELS: &[&[&[u8]]]`,
+/// the fatbins to open a `Gpu` with: for each file those that hold its kernels, of which the first that the GPU can run
+/// is taken. A file is compiled again only when it or something it includes has changed.
 pub fn build() {
     build_as(false, true);
 }

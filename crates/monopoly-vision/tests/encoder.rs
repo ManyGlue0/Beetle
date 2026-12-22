@@ -184,7 +184,8 @@ fn encode(m: &Cpu, tiny: &Tiny, image: &Prepared) -> Vec<f32> {
                 for h in row.chunks_mut(head) {
                     for i in 0..head / 2 {
                         let quarter = head / 4;
-                        // Qwen and LFM3 count from 0, the rows first; the others have pairs of neighbours, the columns first
+                        // Qwen and LFM3 count from 0, the rows first; the others have pairs of neighbours, the columns
+                        // first
                         let (place, one, other) = match rows_first {
                             false => (if i < quarter { c } else { y }, 2 * i, 2 * i + 1),
                             true => (if i < quarter { y - 1 } else { c - 1 }, i, i + head / 2),

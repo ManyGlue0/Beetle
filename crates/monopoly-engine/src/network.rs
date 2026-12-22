@@ -69,8 +69,8 @@ impl Shape {
 pub enum Memory {
     /// So many bytes that change with every token, and cannot be taken back.
     Changing(usize),
-    /// A row of so many bytes per position. With a window only the last so many positions matter, and there are rows for
-    /// little more than those.
+    /// A row of so many bytes per position. With a window only the last so many positions matter, and there are rows
+    /// for little more than those.
     Rows { bytes: usize, window: usize },
     /// The same for a layer that writes its rows only after it has read those of the last `reach` positions: there are
     /// far fewer.

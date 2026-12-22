@@ -1,5 +1,5 @@
-//! Questions with a fixed set of answers. A model that is made for them writes nothing: its answer is how likely it finds
-//! some tokens at some places of the prompt.
+//! Questions with a fixed set of answers. A model that is made for them writes nothing: its answer is how likely it
+//! finds some tokens at some places of the prompt.
 
 use std::sync::Arc;
 
@@ -31,8 +31,8 @@ pub struct Reading {
     pub prompt: Input,
     /// How many tokens that has.
     pub shared: usize,
-    /// Where each question ends. They follow each other and do not read each other. A model that reads from left to right
-    /// takes one per prompt, with its slot at the end.
+    /// Where each question ends. They follow each other and do not read each other. A model that reads from left to
+    /// right takes one per prompt, with its slot at the end.
     pub ends: Vec<usize>,
     pub slots: Vec<Slot>,
 }
@@ -56,7 +56,7 @@ impl Asked {
 
 /// How a family puts questions to a model that is made for them.
 pub trait Decisions: Send + Sync {
-    /// A request as the System One API writes it: a `state`, `questions` and maybe `images`. No prompt may have more tokens
-    /// than `context`.
+    /// A request as the System One API writes it: a `state`, `questions` and maybe `images`. No prompt may have more
+    /// tokens than `context`.
     fn ask(&self, request: &Value, context: usize) -> Result<Asked>;
 }

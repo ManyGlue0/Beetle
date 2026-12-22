@@ -1,5 +1,5 @@
-//! The gated DeltaNet of the hybrid models, a linear attention with a recurrent state (`delta.cu`, `delta_step.cu`), and
-//! the `Step` that a family launches it and attention through, with weights, state and scratch of its own.
+//! The gated DeltaNet of the hybrid models, a linear attention with a recurrent state (`delta.cu`, `delta_step.cu`),
+//! and the `Step` that a family launches it and attention through, with weights, state and scratch of its own.
 
 use anyhow::Result;
 use monopoly_core::codecs::{self, Q8_0R};

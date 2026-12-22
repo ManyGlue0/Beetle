@@ -66,8 +66,8 @@ impl Calibration {
         self.tables.get(table).map_or(v, |table| through(table, v))
     }
 
-    /// The answer to a question. `scores`: those of its answers, for each place where it is answered. `scale`: that of the
-    /// edges of boxes. `images`: whether there are any.
+    /// The answer to a question. `scores`: those of its answers, for each place where it is answered. `scale`: that of
+    /// the edges of boxes. `images`: whether there are any.
     pub fn answer(&self, q: &Question, scores: &[Vec<f32>], scale: Option<Scale>, wishes: &Wishes, images: bool) -> Value {
         let heated = |kind: &str, scores: &[f32]| {
             let image = self.temperatures.get("image").copied().filter(|_| images);
@@ -252,7 +252,8 @@ fn overlap(a: Edges, b: Edges) -> f64 {
     both / (area(a) + area(b) - both)
 }
 
-/// The likeliest box from the scores of its four edges, and how many of the boxes that could be instead are nearly the same.
+/// The likeliest box from the scores of its four edges, and how many of the boxes that could be instead are nearly the
+/// same.
 fn place(scale: Scale, scores: &[Vec<f32>]) -> (Edges, f64) {
     let (values, step) = (scale.all(), scale.step());
     let p: Vec<Vec<f64>> = scores.iter().map(|s| softmax(s, 1.0)).collect();

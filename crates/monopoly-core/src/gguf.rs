@@ -331,8 +331,8 @@ impl Gguf {
         }
     }
 
-    /// Read a tensor with several threads. `memory` is only there to be used again. For large tensors that are copied elsewhere only once this is
-    /// much faster than going through the map, which takes a page fault every 4 KiB.
+    /// Read a tensor with several threads. `memory` is only there to be used again. For large tensors that are copied
+    /// elsewhere only once this is much faster than going through the map, which takes a page fault every 4 KiB.
     pub fn read<'a>(&self, t: &TensorInfo, memory: &'a mut Vec<u8>) -> Result<&'a [u8]> {
         const PART: usize = 1 << 20;
         let n = t.n_bytes as usize;
