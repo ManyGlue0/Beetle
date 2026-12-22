@@ -1081,6 +1081,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "monopoly-inkling"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "monopoly-core",
+ "monopoly-cpu",
+ "monopoly-cuda",
+ "monopoly-nvcc",
+ "monopoly-runtime",
+ "serde_json",
+]
+
+[[package]]
 name = "monopoly-nvcc"
 version = "0.1.0"
 dependencies = [

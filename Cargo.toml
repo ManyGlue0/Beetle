@@ -20,6 +20,7 @@ monopoly-store = { path = "crates/monopoly-store" }
 monopoly-server = { path = "crates/monopoly-server" }
 monopoly-families = { path = "crates/monopoly-families" }
 monopoly-glm = { path = "families/glm" }
+monopoly-inkling = { path = "families/inkling" }
 monopoly-qwen4 = { path = "families/qwen4" }
 anyhow = "1.0.104"
 base64 = "0.22"
