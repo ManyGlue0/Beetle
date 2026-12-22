@@ -11,6 +11,7 @@ use monopoly_runtime::{Model, Row};
 use crate::engine::{Engine, Options};
 use crate::pass::Pending;
 use crate::state::Scratch;
+use crate::weights::EXPERTS;
 use tiny::{D, FUSED, Formats, HC, PLAIN, RANK, TinyFile, VOCAB};
 
 fn noise(n: usize, seed: u64) -> Vec<f32> {
@@ -164,6 +165,47 @@ fn experts_on_the_cpu() {
     }
 }
 
+/// Experts from the disk, with room in VRAM and RAM for fewer than there are.
+fn streamed(file: &TinyFile, options: Options) -> Options {
+    let e = engine(file, 64);
+    let layers = monopoly_store::layers(e.model(), EXPERTS).unwrap();
+    let bytes = 24 * layers[0].shape.slot();
+    // the store's buffer is rounded up and has a page at its end
+    let rounding = e.gpu().vram().charge(1).unwrap() + 4096;
+    Options { stream: Some(rounding + bytes), ram: Some(bytes), ..options }
+}
+
+/// Where the experts come from does not change a bit.
+#[test]
+fn experts_from_the_disk() {
+    // which has other kernels when it is in VRAM from the start
+    const EIGHT: Formats = Formats { gate: 8, up: 8, down: 8, ..FUSED };
+    for (formats, tolerance) in [(FUSED, 0.0), (PLAIN, 0.0), (EIGHT, 0.03)] {
+        let file = TinyFile::new(formats);
+        let tokens = prompt(200);
+        for chunk in [7, 64] {
+            let mut here = engine(&file, chunk);
+            let mut there = load(&file, streamed(&file, options(chunk)));
+            let all = 8 * here.config().n_layer;
+            assert_eq!(there.disk.as_ref().unwrap().store().capacity().map(|(slots, _)| slots < all), [true; 2]);
+            let what = format!("chunks of {chunk}");
+            close(&what, &there.prefill_logits(&tokens).unwrap(), &here.prefill_logits(&tokens).unwrap(), tolerance);
+            here.reset(0).unwrap();
+            there.reset(0).unwrap();
+            for &t in &tokens[..60] {
+                here.step(0, t).unwrap();
+                there.step(0, t).unwrap();
+                close(&what, &there.logits().unwrap(), &here.logits().unwrap(), tolerance);
+            }
+        }
+        for drafts in [0, 2] {
+            let with = Options { drafts: Some(drafts), ..options(64) };
+            let (text, _) = write(&mut load(&file, streamed(&file, with)), GREEDY, &tokens[..40], 30);
+            plausible(&format!("{drafts} drafts"), &file, &tokens[..40], &text, 1, None);
+        }
+    }
+}
+
 #[test]
 fn a_reset_forgets_everything() {
     let file = TinyFile::new(FUSED);
@@ -288,9 +330,12 @@ fn streams_do_not_mix() {
         Row { stream: 1, allowed: Some(&allowed), ..GREEDY },
     ];
     let n = 24;
-    let together = |file: &TinyFile, (drafts, cpu_layers): (usize, usize), prompts: &[Vec<u32>; 3]| {
-        let cpu_layers = Some(cpu_layers);
-        let mut e = load(file, Options { streams: 3, drafts: Some(drafts), cpu_layers, ..options(64) });
+    let together = |file: &TinyFile, (drafts, elsewhere): (usize, Option<usize>), prompts: &[Vec<u32>; 3]| {
+        let options = Options { streams: 3, drafts: Some(drafts), ..options(64) };
+        let mut e = match elsewhere {
+            Some(cpu_layers) => load(file, Options { cpu_layers: Some(cpu_layers), ..options }),
+            None => load(file, streamed(file, options)),
+        };
         let mut got = vec![Vec::new(); 3];
         // The others start while the first one writes: alone, when a pass over its next drafts is already on its way,
         // and together with another one.
@@ -322,11 +367,11 @@ fn streams_do_not_mix() {
     };
     for formats in [FUSED, PLAIN] {
         let file = TinyFile::new(formats);
-        for drafts in [(0, 0), (2, 0), (0, 3), (2, 2)] {
+        for drafts in [(0, Some(0)), (2, Some(0)), (0, Some(3)), (2, Some(2)), (0, None), (2, None)] {
             let prompts = [prompt(12), prompt(50), prompt(33)[3..].to_vec()];
             let got = together(&file, drafts, &prompts);
             for (i, row) in rows.iter().enumerate() {
-                let what = format!("row {i} with {drafts:?} drafts and layers on the CPU");
+                let what = format!("row {i} with {drafts:?} drafts and layers on the CPU, or all on the disk");
                 assert_eq!(got[i].len(), n, "{what}");
                 plausible(&what, &file, &prompts[i], &got[i], if i == 1 { 3 } else { 1 }, row.allowed);
                 // with other neighbours the same passes give the same tokens, to the last bit

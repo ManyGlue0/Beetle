@@ -174,6 +174,10 @@ impl Engine {
 }
 
 impl Model for Engine {
+    fn warm(&mut self) -> Result<bool> {
+        self.warm()
+    }
+
     fn streams(&self) -> usize {
         self.streams.len()
     }

@@ -35,6 +35,24 @@ What is different on purpose:
 - Experts on the CPU work together with parallel requests and with drafting.
 - If Windows does not let the experts in RAM be pinned, they are copied from ordinary memory. FlashQwen stops there.
 
+What FlashQwen cannot do is read the experts from the disk while it runs. Monopoly does so when they fit neither in VRAM
+nor in RAM. A prompt of 2711 tokens and 200 tokens written without drafts, with an NVMe drive, the experts used most
+loaded at the start, and at most so much VRAM:
+
+| VRAM | experts that do not fit in VRAM | prompt | writing |
+|---|---|---|---|
+| 24 GB | none | 2879 tok/s | 157.8 tok/s |
+| 10 GiB | 27 layers in RAM, for the CPU (11 GiB) | 1503 tok/s | 43.3 tok/s |
+| 10 GiB | 10.5 GiB of RAM, packed file | 605, 648 tok/s | 50.5, 48.7 tok/s |
+| 10 GiB | 4 GiB of RAM, packed file | 530, 562 tok/s | 42.1, 42.1 tok/s |
+| 10 GiB | 4 GiB of RAM, packed file, chunks of 4096 | 827, 823 tok/s | 34.7, 35.1 tok/s |
+| 10 GiB | 4 GiB of RAM, model file | 261, 268 tok/s | 35.2, 35.2 tok/s |
+| 6 GiB | 37 layers in RAM, for the CPU (16 GiB) | 1028 tok/s | 29.9 tok/s |
+| 6 GiB | 12 GiB of RAM, packed file | 611, 606 tok/s | 33.8, 33.6 tok/s |
+| 6 GiB | 4 GiB of RAM, packed file | 452, 451 tok/s | 25.4, 25.1 tok/s |
+
+Reading them from the disk does not change the logits by a bit, for 200 tokens in chunks and for 60 single steps.
+
 ## GLM-5.3-Flash, against GLM-SSD (November 2026, 25 commits after 0.2.0)
 
 GLM-5.3-Flash UD-IQ2_XXS with packed experts (88.8 GiB) on an NVMe drive that reads 6.5 GB/s, greedy, f16 KV cache,

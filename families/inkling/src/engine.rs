@@ -171,7 +171,7 @@ fn footprint<'a>(model: &'a Header, cfg: &'a Config, options: &Options) -> Resul
         longest: cfg.context_length,
         places: &[Place::Gpu, Place::Cpu],
         order: Some(order),
-        buffer: Box::new(|bytes| group_bytes(cfg, bytes)),
+        buffer: Box::new(|_, bytes| group_bytes(cfg, bytes)),
     })
 }
 

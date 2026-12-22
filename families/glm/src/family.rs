@@ -111,17 +111,7 @@ impl monopoly_runtime::Engine for Engine {
     }
 
     fn report(&mut self) -> Option<String> {
-        let s = std::mem::take(&mut self.store.stats);
-        let share = |n: u64| 100.0 * n as f64 / s.uses.max(1) as f64;
-        (s.uses > 0).then(|| {
-            format!(
-                "experts: {:.0}% in VRAM, {:.0}% in RAM, {:.1} GiB from the disk, {:.1} s waiting for it",
-                share(s.in_vram),
-                share(s.in_ram),
-                gib(s.bytes_read as usize),
-                s.waited.as_secs_f64()
-            )
-        })
+        self.store.report()
     }
 
     fn reset(&mut self, stream: usize) -> Result<()> {

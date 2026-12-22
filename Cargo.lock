@@ -1166,6 +1166,7 @@ dependencies = [
  "monopoly-cuda",
  "monopoly-nvcc",
  "monopoly-runtime",
+ "monopoly-store",
  "serde_json",
 ]
 

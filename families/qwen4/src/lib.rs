@@ -3,6 +3,7 @@
 
 pub mod chat;
 pub mod config;
+mod disk;
 mod draft;
 mod engine;
 mod family;

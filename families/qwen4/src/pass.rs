@@ -14,6 +14,7 @@ use monopoly_cuda::{DevBuf, Gpu, PerStream, args};
 use monopoly_runtime::ImageRows;
 
 use crate::config::Config;
+use crate::disk::Disk;
 use crate::offload::{CPU_TOKENS, Offload};
 use crate::state::{HeadScratch, LayerState, SCORE_ROWS, Scratch, Slots, State, max_cells};
 use crate::weights::{Attention, DeltaNet, EngramWeights, Head, Layer, Mix, Mixer, Moe, Weights};
@@ -38,6 +39,7 @@ pub struct Pass<'a> {
     pub weights: &'a Weights,
     pub state: &'a State,
     pub offload: Option<&'a Offload>,
+    pub disk: Option<&'a Disk>,
     pub b: &'a Scratch,
     /// Tokens.
     pub t: usize,
@@ -590,6 +592,9 @@ impl Pass<'_> {
         if let Some(offload) = offload.filter(|o| o.on_cpu(l, t)) {
             offload.compute(gpu, l, t, q, b.ids.ptr, b.experts.ptr)?;
             return self.shared_expert(w);
+        }
+        if let Some(disk) = self.disk.filter(|disk| disk.holds(l)) {
+            disk.fetch(gpu, l, t, &gpu.read(b.ids.ptr, t * used)?)?;
         }
         // the experts for a pass over a few tokens are in place already
         let offload = offload.filter(|_| t > CPU_TOKENS);

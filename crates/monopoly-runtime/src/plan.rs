@@ -48,8 +48,8 @@ pub struct Footprint<'a> {
     /// The layers in the order in which their experts go to the CPU. Evenly over the depth if not given: the GPU then
     /// has work between them during which the experts of the next one can be copied.
     pub order: Option<Vec<usize>>,
-    /// VRAM through which experts in RAM get to the GPU, with the bytes of the largest such layer.
-    pub buffer: Box<dyn Fn(usize) -> usize + 'a>,
+    /// VRAM through which experts in RAM or on the disk get to the GPU, with the bytes of the largest such layer.
+    pub buffer: Box<dyn Fn(Place, usize) -> usize + 'a>,
 }
 
 /// What the user asks for; the rest is chosen.
@@ -60,7 +60,7 @@ pub struct Wishes {
     /// Whether to draft.
     pub head: Option<bool>,
     pub cpu_layers: Option<usize>,
-    /// RAM for experts from the disk.
+    /// The most RAM for experts.
     pub ram: Option<usize>,
 }
 
@@ -97,7 +97,8 @@ impl Footprint<'_> {
     /// VRAM for the experts and for the buffer that those in RAM share.
     fn in_vram(&self, places: &[Place]) -> usize {
         let of = |place| self.experts.iter().zip(places).filter(move |(_, p)| **p == place).map(|(bytes, _)| *bytes);
-        of(Place::Gpu).sum::<usize>() + of(Place::Cpu).max().map_or(0, &self.buffer)
+        let buffer = |place| of(place).max().map_or(0, |most| (self.buffer)(place, most));
+        of(Place::Gpu).sum::<usize>() + buffer(Place::Cpu) + buffer(Place::Disk)
     }
 
     fn in_ram(&self, places: &[Place]) -> usize {
@@ -141,7 +142,8 @@ impl Footprint<'_> {
         };
         let fits = plans.iter().find(|plan| vram(plan) <= free.vram);
         let ram = fits.map_or(0, |(_, _, places)| self.in_ram(places));
-        let enough_ram = ram == 0 || free.ram.is_none_or(|free| self.ram + ram + SPARE_RAM <= free);
+        let allowed = wishes.ram.filter(|_| known(Place::Disk)).is_none_or(|most| ram <= most);
+        let enough_ram = ram == 0 || allowed && free.ram.is_none_or(|free| self.ram + ram + SPARE_RAM <= free);
 
         let (chunk, head, places) = match fits {
             Some(plan) if enough_ram => plan.clone(),
@@ -183,7 +185,7 @@ impl Footprint<'_> {
         let cache = if places.contains(&Place::Disk) {
             let left = |free: usize| free.saturating_sub(self.ram + SPARE_BESIDE_DISK);
             let ram = wishes.ram.or(free.ram.map(left));
-            [free.vram - rest, ram.context("the free RAM is not known, so say how much to use with --ram")?]
+            [free.vram - rest - in_vram, ram.context("the free RAM is not known, so say how much to use with --ram")?]
         } else {
             [0; 2]
         };
@@ -215,7 +217,7 @@ mod tests {
             places,
             ram: 0,
             order: None,
-            buffer: Box::new(|bytes| bytes),
+            buffer: Box::new(|_, bytes| bytes),
         }
     }
 
@@ -232,7 +234,7 @@ mod tests {
         model.order = Some((0..40).rev().collect());
         assert_eq!(chosen(&model, 3), [37, 38, 39]);
         // a buffer for a part of a layer
-        model.buffer = Box::new(|bytes| bytes / 4);
+        model.buffer = Box::new(|_, bytes| bytes / 4);
         assert_eq!(model.in_vram(&model.on_cpu(3)), 37 * 20 + 5);
     }
 
@@ -272,9 +274,15 @@ mod tests {
         assert!(get(&EVERYWHERE[..2], vram, Some(enough - 1)).unwrap_err().to_string().contains("in RAM"));
         // a model that only reads from the disk does so even if there is room
         let plan = get(&EVERYWHERE[2..], 1000, Some(5 * gib)).unwrap();
-        assert_eq!((plan.count(Place::Disk), plan.cache), (4, [1000 - 46, gib]));
+        assert_eq!((plan.count(Place::Disk), plan.cache), (4, [1000 - 46 - 20, gib]));
         assert!(get(&EVERYWHERE[2..], 1000, None).is_err());
-        assert!(get(&EVERYWHERE[2..], 40, Some(5 * gib)).is_err());
+        // with the smaller chunks, all but the experts takes 44 bytes, and something has to be left for a cache
+        assert_eq!(get(&EVERYWHERE[2..], 44 + 20 + 1, Some(5 * gib)).unwrap().cache[0], 1);
+        assert!(get(&EVERYWHERE[2..], 44 + 20, Some(5 * gib)).is_err());
+        // less RAM than the layers for the CPU take
+        let wishes = Wishes { ram: Some(39), ..Wishes::default() };
+        let plan = footprint(EVERYWHERE).plan(&wishes, Free { vram, ram: Some(enough) }).unwrap();
+        assert_eq!((plan.count(Place::Disk), plan.cache), (4, [40, 39]));
     }
 
     #[test]

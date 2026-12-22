@@ -62,6 +62,20 @@ impl Packed {
     }
 }
 
+/// Where the routed experts of a layer are if not in VRAM.
+pub enum Home {
+    Ram(Packed),
+    /// `next`: where in the buffer on the GPU there is room for the next matrix.
+    Disk { next: u64 },
+}
+
+/// Room for a matrix from `next` on, as `Packed::stack` would place it.
+pub fn place(next: &mut u64, w: Weights) -> Matrix {
+    let ptr = *next;
+    *next = (ptr + (w.n * codecs::row_bytes(w.fmt, w.k)) as u64).next_multiple_of(ALIGN as u64);
+    Matrix::view(Weights { ptr, ..w })
+}
+
 const ALIGN: usize = 256;
 
 /// Memory for `n` matrices of `bytes` bytes together.
@@ -106,8 +120,12 @@ impl Offload {
             let layer = monopoly_cpu::Layer { gate, up, down, factors: [Vec::new(), Vec::new()] };
             (Arc::new(packed), layer)
         };
-        let in_ram = std::mem::take(&mut weights.in_ram).into_iter().zip(&weights.layers);
-        let layers: Vec<_> = in_ram.map(|(packed, layer)| packed.map(|p| for_cpu((p, &layer.moe)))).collect();
+        let homes = std::mem::take(&mut weights.homes).into_iter().zip(&weights.layers);
+        let of = |(home, layer): (Option<Home>, &crate::weights::Layer)| match home {
+            Some(Home::Ram(packed)) => Some(for_cpu((packed, &layer.moe))),
+            _ => None,
+        };
+        let layers: Vec<_> = homes.map(of).collect();
         let resident = layers.iter().rposition(Option::is_some).context("no layer has its experts in RAM")?;
         let experts = Arc::new(Experts {
             pool: Pool::new(monopoly_cpu::threads()),

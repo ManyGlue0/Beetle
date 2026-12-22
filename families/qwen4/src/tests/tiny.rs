@@ -94,10 +94,13 @@ impl Writer {
     }
 
     fn tensor(&mut self, name: &str, fmt: u32, k: usize, n: usize, data: &[u8]) {
+        self.shaped(name, fmt, &[k, n], data);
+    }
+
+    fn shaped(&mut self, name: &str, fmt: u32, shape: &[usize], data: &[u8]) {
         string(&mut self.infos, name);
-        self.infos.extend(2u32.to_le_bytes());
-        self.infos.extend((k as u64).to_le_bytes());
-        self.infos.extend((n as u64).to_le_bytes());
+        self.infos.extend((shape.len() as u32).to_le_bytes());
+        shape.iter().for_each(|&n| self.infos.extend((n as u64).to_le_bytes()));
         self.infos.extend(fmt.to_le_bytes());
         self.infos.extend((self.data.len() as u64).to_le_bytes());
         self.data.extend(data);
@@ -107,6 +110,11 @@ impl Writer {
 
     fn random(&mut self, name: &str, fmt: u32, k: usize, n: usize) {
         self.tensor(name, fmt, k, n, &random_rows(fmt, k, n, self.n_tensors + 1));
+    }
+
+    /// The matrices of all experts.
+    fn experts(&mut self, name: &str, fmt: u32, k: usize, n: usize) {
+        self.shaped(name, fmt, &[k, n, EXPERTS], &random_rows(fmt, k, n * EXPERTS, self.n_tensors + 1));
     }
 
     /// `n` values around `mean`.
@@ -248,9 +256,9 @@ fn write(f: Formats) -> Vec<u8> {
         }
         w.random(&name("ffn_gate_inp.weight"), F32, D, EXPERTS);
         w.random(&name("ffn_gate_inp_shexp.weight"), F32, D, 1);
-        w.random(&name("ffn_gate_exps.weight"), f.gate, D, FF * EXPERTS);
-        w.random(&name("ffn_up_exps.weight"), f.up, D, FF * EXPERTS);
-        w.random(&name("ffn_down_exps.weight"), f.down, FF, D * EXPERTS);
+        w.experts(&name("ffn_gate_exps.weight"), f.gate, D, FF);
+        w.experts(&name("ffn_up_exps.weight"), f.up, D, FF);
+        w.experts(&name("ffn_down_exps.weight"), f.down, FF, D);
         w.random(&name("ffn_gate_shexp.weight"), 14, D, FF);
         w.random(&name("ffn_up_shexp.weight"), 14, D, FF);
         w.random(&name("ffn_down_shexp.weight"), Q8_0, FF, D);

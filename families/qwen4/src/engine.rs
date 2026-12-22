@@ -12,9 +12,11 @@ use monopoly_core::{Gguf, Header, Tokenizer};
 use monopoly_cuda::sampler::Sampler;
 use monopoly_cuda::{DevBuf, Gpu, Graph, Limits};
 use monopoly_runtime::{Footprint, Free, ImageRows, Place, Placed, Plan, Wishes};
+use monopoly_store::Profile;
 
 use crate::chat::Chat;
 use crate::config::Config;
+use crate::disk::Disk;
 use crate::draft::Drafting;
 use crate::kv::KvFormats;
 use crate::offload::{self, CPU_TOKENS, Offload};
@@ -22,7 +24,7 @@ use crate::pass::{Pass, Tokens};
 use crate::state::{Scratch, Shape, State};
 use crate::stream::Stream;
 use crate::vision::{Reader, Vision};
-use crate::weights::{ENGRAM_TABLE, Weights, expert_bytes, vram_bytes};
+use crate::weights::{EMBEDDINGS, ENGRAM_TABLE, EXPERTS, Weights, expert_bytes, vram_bytes};
 
 const MIB: usize = 1 << 20;
 /// Tokens of a prompt that are processed at once, and with little room.
@@ -50,6 +52,17 @@ pub struct Options {
     pub chunk: Option<usize>,
     /// Layers whose experts stay in RAM; if not given, as few as needed for the rest to fit.
     pub cpu_layers: Option<usize>,
+    /// The most RAM for experts, in bytes. If they need more, they stay on the disk, and the ones used most are kept in
+    /// VRAM and RAM.
+    pub ram: Option<usize>,
+    /// Read the experts from the disk even if there is room for them, with so many bytes of VRAM for the ones used most.
+    pub stream: Option<usize>,
+    /// Threads that read experts from the disk.
+    pub readers: usize,
+    /// The file that says which experts were used most, for a model that reads them from the disk.
+    pub profile: Option<PathBuf>,
+    /// Keep that file up to date.
+    pub learn: bool,
     /// The file with the image encoder; without it there are no images.
     pub images: Option<PathBuf>,
     /// VRAM to use, in bytes; all that is free if not given.
@@ -68,6 +81,11 @@ impl Default for Options {
             draft_window: None,
             chunk: None,
             cpu_layers: None,
+            ram: None,
+            stream: None,
+            readers: 8,
+            profile: None,
+            learn: false,
             images: None,
             vram: None,
             record: true,
@@ -118,6 +136,7 @@ pub struct Engine {
     pub(crate) logits_of: Option<(usize, usize)>,
     pub(crate) state: State,
     pub(crate) offload: Option<Offload>,
+    pub(crate) disk: Option<Disk>,
     vision: Option<Vision>,
     pub(crate) weights: Weights,
     engram: Option<EngramTable>,
@@ -127,6 +146,8 @@ pub struct Engine {
     tokenizer: Arc<Tokenizer>,
     chunk: usize,
     record: bool,
+    /// The file in which to keep which experts were used.
+    learned: Option<PathBuf>,
     /// All weights have kernels for batches.
     pub(crate) batches: bool,
     pub(crate) streams: Vec<Stream>,
@@ -154,7 +175,7 @@ impl Options {
             chunk: self.chunk,
             head: decided.then_some(self.drafts(cfg) > 0),
             cpu_layers: self.cpu_layers,
-            ram: None,
+            ram: self.ram,
         }
     }
 }
@@ -188,12 +209,12 @@ fn footprint<'a>(model: &'a Header, cfg: &'a Config, options: &Options) -> Resul
     Ok(Footprint {
         experts,
         rest: Box::new(rest),
-        ram: 0,
+        ram: model.tensor(EMBEDDINGS).map_or(0, |t| t.n_bytes as usize),
         chunks: [CHUNK, SMALL_CHUNK],
         longest: cfg.context_length,
-        places: &[Place::Gpu, Place::Cpu],
+        places: if options.stream.is_some() { &[Place::Disk] } else { &[Place::Gpu, Place::Cpu, Place::Disk] },
         order: None,
-        buffer: Box::new(|bytes| bytes),
+        buffer: Box::new(|_, bytes| offload::room(bytes, EXPERTS.len())),
     })
 }
 
@@ -222,27 +243,30 @@ impl Engine {
         gpu.sync()?;
         let footprint = footprint(&model, &cfg, options)?;
         let free_now = Free { vram: free()?, ram: monopoly_cpu::free_ram() };
-        let Plan { chunk, head, ref places, .. } = footprint.plan(&options.wishes(&cfg), free_now)?;
-        let in_ram = footprint.experts.iter().zip(places).filter(|(_, place)| **place == Place::Cpu);
-        let buffer = match in_ram.map(|(bytes, _)| *bytes).max() {
-            Some(bytes) => Some(gpu.alloc(offload::room(bytes, 3))?),
+        let plan = footprint.plan(&options.wishes(&cfg), free_now)?;
+        let Plan { chunk, head, ref places, .. } = plan;
+        let elsewhere = footprint.experts.iter().zip(places).filter(|(_, place)| **place != Place::Gpu);
+        let buffer = match elsewhere.map(|(bytes, _)| *bytes).max() {
+            Some(bytes) => Some(gpu.alloc(offload::room(bytes, EXPERTS.len()))?),
             None => None,
         };
-        let to_ram = (&places[..], buffer.as_ref().map_or(0, |b| b.ptr));
-        let mut weights = Weights::load(&gpu, &model, &cfg, head, to_ram, &mut |done| progress(done, cfg.n_layer))?;
-        let offload = match buffer {
-            Some(buffer) => Some(Offload::new(&gpu, &cfg, &mut weights, buffer)?),
-            None => None,
+        let homes = (&places[..], buffer.as_ref().map_or(0, |b| b.ptr));
+        let mut weights = Weights::load(&gpu, &model, &cfg, head, homes, &mut |done| progress(done, cfg.n_layer))?;
+        let streamed = plan.count(Place::Disk) > 0;
+        let (offload, buffer) = match buffer {
+            Some(buffer) if !streamed => (Some(Offload::new(&gpu, &cfg, &mut weights, buffer)?), None),
+            buffer => (None, buffer),
         };
         gpu.sync()?;
+        // now that the weights are there
+        let rest = vram_bytes(&model, &cfg, head) - footprint.experts.iter().sum::<usize>();
+        let room = free()? + rest;
         let context = match options.context {
             Some(n) => n,
-            None => {
-                // now that the weights are there
-                let rest = vram_bytes(&model, &cfg, head) - footprint.experts.iter().sum::<usize>();
-                footprint.longest_within(free()? + rest, chunk, head)
-            }
+            None if streamed => plan.context,
+            None => footprint.longest_within(room, chunk, head),
         };
+        let for_experts = room.saturating_sub((footprint.rest)(context, chunk, head));
         drop(footprint);
         // the block scores need a whole number of blocks
         let positions = context.next_multiple_of(cfg.idx_block);
@@ -255,7 +279,10 @@ impl Engine {
                     Some(t) => *codecs::dequant_row(t.ty.id(), model.data(t), 1).first().context("an empty scale")?,
                     None => 1.0,
                 };
-                model.warm(&tensor);
+                // experts from the disk have more use for the RAM
+                if !streamed {
+                    model.warm(&tensor);
+                }
                 Some(EngramTable { tensor, scale })
             }
             None => None,
@@ -264,23 +291,39 @@ impl Engine {
         let state = State::new(&gpu, &cfg, Shape { kv, positions, streams, head, window })?;
         let batches = weights.batches();
         ensure!(batches || vision.is_none(), "images need formats with batched kernels, which not all weights have");
+        let short = Short {
+            scratch: Scratch::new(&gpu, &cfg, positions, SHORT, head)?,
+            rows: gpu.alloc(SHORT * 8)?,
+            logits: gpu.alloc(SHORT * cfg.n_vocab * 4)?,
+            next: gpu.alloc(SHORT * 4)?,
+        };
+        let single = Scratch::new(&gpu, &cfg, positions, 1, head)?;
+        let drafting = if head && batches { Some(Drafting::new(&gpu, &cfg, &state, drafts)?) } else { None };
+        let disk = match buffer {
+            Some(buffer) => {
+                let profile = options.profile.as_deref().map(Profile::load).transpose()?.unwrap_or_default();
+                let (vram, ram) = (for_experts.min(options.stream.unwrap_or(usize::MAX)), plan.cache[1]);
+                let config = monopoly_store::Config { vram, ram, readers: options.readers, profile };
+                Some(Disk::new(&gpu, &model, &weights, buffer, config)?)
+            }
+            None => None,
+        };
         Ok(Self {
             graphs: RefCell::default(),
             batch: None,
-            short: Short {
-                scratch: Scratch::new(&gpu, &cfg, positions, SHORT, head)?,
-                rows: gpu.alloc(SHORT * 8)?,
-                logits: gpu.alloc(SHORT * cfg.n_vocab * 4)?,
-                next: gpu.alloc(SHORT * 4)?,
-            },
-            single: Scratch::new(&gpu, &cfg, positions, 1, head)?,
-            drafting: if head && batches { Some(Drafting::new(&gpu, &cfg, &state, drafts)?) } else { None },
+            short,
+            single,
+            drafting,
             sampler: Sampler::new(&gpu)?,
             logits: gpu.alloc(cfg.n_vocab * 4)?,
             next: gpu.alloc(4)?,
             logits_of: None,
             state,
             offload,
+            // the choices are read back during a pass, which a recorded one cannot do
+            record: options.record && disk.is_none(),
+            learned: options.profile.clone().filter(|_| options.learn && disk.is_some()),
+            disk,
             vision,
             weights,
             engram,
@@ -289,7 +332,6 @@ impl Engine {
             model,
             tokenizer,
             chunk,
-            record: options.record,
             batches,
             streams: (0..streams).map(|_| Stream::default()).collect(),
             stepped: None,
@@ -330,6 +372,22 @@ impl Engine {
     /// Layers whose experts are in RAM.
     pub fn cpu_layers(&self) -> usize {
         self.offload.as_ref().map_or(0, Offload::layers)
+    }
+
+    /// Go on with loading the experts that earlier runs used most. Returns whether some are left.
+    pub fn warm(&mut self) -> Result<bool> {
+        let Some(disk) = &self.disk else { return Ok(false) };
+        let mut store = disk.store();
+        store.fill(true)?;
+        Ok(store.missing() > 0)
+    }
+
+    /// Keep which experts were used, so that the next run starts with the right ones in memory.
+    pub fn remember(&self) -> Result<()> {
+        match (&self.learned, &self.disk) {
+            (Some(path), Some(disk)) => disk.store().profile().save(path),
+            _ => Ok(()),
+        }
     }
 
     /// Process `tokens` as the next ones of a stream, in chunks. The logits after the last are then ready to choose
@@ -534,9 +592,9 @@ impl Engine {
     }
 
     pub(crate) fn pass<'a>(&'a self, b: &'a Scratch, t: usize, rows: Tokens<'a>) -> Pass<'a> {
-        let offload = self.offload.as_ref();
+        let (offload, disk) = (self.offload.as_ref(), self.disk.as_ref());
         let (gpu, cfg, weights, state) = (&self.gpu, &self.cfg, &self.weights, &self.state);
-        Pass { gpu, cfg, weights, state, offload, b, t, rows, images: &[] }
+        Pass { gpu, cfg, weights, state, offload, disk, b, t, rows, images: &[] }
     }
 
     pub(crate) fn next_tokens<'a>(

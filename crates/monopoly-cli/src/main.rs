@@ -232,7 +232,8 @@ struct Special {
     /// Inkling: a LoRA adapter in llama.cpp's GGUF format, which changes how the model writes
     #[arg(long, value_name = "FILE")]
     lora: Option<PathBuf>,
-    /// GLM, DeepSeek: RAM for experts, in GiB; most of what is free if not given
+    /// GLM, DeepSeek: RAM for experts, in GiB; most of what is free if not given. Qwen4: the same, and if the CPU would
+    /// need more for its layers, all experts are read from the disk instead
     #[arg(long)]
     ram: Option<f64>,
     /// GLM: tokens of a prompt that go through all layers before the next ones do; each time all experts are read
@@ -242,7 +243,7 @@ struct Special {
     /// faster, but not quite what the model would do
     #[arg(long)]
     margin: Option<f32>,
-    /// GLM, DeepSeek: do not note in hot-experts.txt beside the model which experts were used
+    /// GLM, DeepSeek, Qwen4 from the disk: do not note in hot-experts.txt beside the model which experts were used
     #[arg(long)]
     forget: bool,
     /// Launch every kernel on its own instead of replaying a recorded step

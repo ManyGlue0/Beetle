@@ -4,13 +4,17 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
-use monopoly_core::{Gguf, Header, Tokenizer};
+use monopoly_core::{Gguf, Header, Tokenizer, gib};
 use monopoly_cuda::{Gpu, Limits};
 use monopoly_runtime::{ChatFormat, Family, Free, ImageEncoder, ImageReader, Plan, Prepared};
 
 use crate::chat::Chat;
 use crate::vision::Vision;
+use crate::weights::EXPERTS;
 use crate::{ARCHITECTURE, Config, Engine, Options};
+
+/// The file beside a model with the experts that were used, if they are read from the disk.
+const PROFILE: &str = "hot-experts.txt";
 
 pub struct Qwen4;
 
@@ -24,11 +28,15 @@ impl Family for Qwen4 {
     }
 
     fn options(&self) -> &[&str] {
-        &["kv", "draft-window", "cpu-layers", "images", "no-record"]
+        &["kv", "draft-window", "cpu-layers", "images", "no-record", "ram", "forget"]
+    }
+
+    fn streamed(&self) -> Option<[&str; 3]> {
+        Some(EXPERTS)
     }
 
     fn plan(&self, model: &Header, options: &monopoly_runtime::Options, free: Free) -> Result<Plan> {
-        crate::engine::plan(model, &Config::from_gguf(model)?, &from(options)?, free)
+        crate::engine::plan(model, &Config::from_gguf(model)?, &from(model, options)?, free)
     }
 
     fn load(
@@ -37,7 +45,7 @@ impl Family for Qwen4 {
         options: &monopoly_runtime::Options,
         progress: &mut dyn FnMut(&str, usize, usize),
     ) -> Result<Box<dyn monopoly_runtime::Engine>> {
-        let options = from(options)?;
+        let options = from(&model, options)?;
         Ok(Box::new(Engine::load(model, &options, &mut |done, all| progress("layers", done, all))?))
     }
 
@@ -53,7 +61,7 @@ impl Family for Qwen4 {
 }
 
 /// The options in this family's terms.
-fn from(options: &monopoly_runtime::Options) -> Result<Options> {
+fn from(model: &Header, options: &monopoly_runtime::Options) -> Result<Options> {
     Ok(Options {
         context: options.context,
         kv: options.kv.as_deref().map(str::parse).transpose()?.unwrap_or_default(),
@@ -65,6 +73,10 @@ fn from(options: &monopoly_runtime::Options) -> Result<Options> {
         images: options.images.clone(),
         vram: options.vram,
         record: !options.no_record,
+        ram: options.ram,
+        profile: model.paths[0].parent().map(|folder| folder.join(PROFILE)),
+        learn: !options.forget,
+        ..Options::default()
     })
 }
 
@@ -109,10 +121,22 @@ impl monopoly_runtime::Engine for Engine {
         if self.cpu_layers() > 0 {
             words += &format!(", the experts of {} layers in RAM", self.cpu_layers());
         }
+        if let Some(disk) = &self.disk {
+            let [vram, ram] = disk.store().capacity().map(|(_, bytes)| gib(bytes));
+            words += &format!(", {vram:.1} GiB of the experts in VRAM and {ram:.1} GiB in RAM");
+        }
         if self.images().is_some() {
             words += ", takes images";
         }
         words
+    }
+
+    fn report(&mut self) -> Option<String> {
+        self.disk.as_ref()?.store().report()
+    }
+
+    fn remember(&self) -> Result<()> {
+        self.remember()
     }
 
     fn reset(&mut self, stream: usize) -> Result<()> {

@@ -2,14 +2,14 @@
 
 use std::cell::RefCell;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use monopoly_core::{Gguf, Header, TensorInfo, codecs};
-use monopoly_cuda::ops::Matrix;
+use monopoly_cuda::ops::{self, Matrix};
 use monopoly_cuda::{DevBuf, Gpu};
 use monopoly_runtime::Place;
 
 use crate::config::Config;
-use crate::offload::Packed;
+use crate::offload::{self, Home, Packed};
 
 /// A hyper-connection mix: the streams are normed, projected down to a low rank and back up to a gate per value.
 pub struct Mix {
@@ -96,15 +96,15 @@ pub struct Weights {
     pub mix_out: Mix,
     pub output: Matrix,
     pub head: Option<Head>,
-    /// The routed experts of the layers that have them in RAM.
-    pub in_ram: Vec<Option<Packed>>,
+    /// Where the routed experts of the layers are that do not have them in VRAM.
+    pub homes: Vec<Option<Home>>,
 }
 
-const EXPERTS: [&str; 3] = ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"];
+pub const EXPERTS: [&str; 3] = ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"];
 
 /// Bytes of a layer's routed experts.
 pub fn expert_bytes(model: &Header, layer: usize) -> usize {
-    let tensor = |name| model.tensor(&format!("blk.{layer}.{name}.weight"));
+    let tensor = |name| model.tensor(&format!("blk.{layer}.{name}"));
     EXPERTS.into_iter().filter_map(tensor).map(|t| t.n_bytes as usize).sum()
 }
 
@@ -126,8 +126,8 @@ pub fn vram_bytes(model: &Header, cfg: &Config, head: bool) -> usize {
 }
 
 impl Weights {
-    /// `head`: the drafting head too. `places`: where the experts of each layer are, and `buffer`, where those in
-    /// RAM will be on the GPU when they are needed there. `progress` is called with the number of layers done.
+    /// `head`: the drafting head too. `places`: where the experts of each layer are, and `buffer`, where those that
+    /// are not in VRAM will be when the GPU needs them. `progress` is called with the number of layers done.
     pub fn load(
         gpu: &Gpu,
         model: &Gguf,
@@ -141,19 +141,19 @@ impl Weights {
         let mix_out = loader.mix("output_hc", false)?;
         let output = loader.matrix("output.weight")?;
         ensure!(!codecs::is_float(output.fmt), "output.weight is not quantized");
-        let (mut layers, mut packed) = (Vec::with_capacity(cfg.n_layer), Vec::with_capacity(cfg.n_layer));
+        let (mut layers, mut homes) = (Vec::with_capacity(cfg.n_layer), Vec::with_capacity(cfg.n_layer));
         for l in 0..cfg.n_layer {
             let mut home = match places[l] {
                 Place::Gpu => None,
-                Place::Cpu => Some(Packed::new(gpu, expert_bytes(model, l), EXPERTS.len(), buffer)?),
-                Place::Disk => bail!("Qwen4 models do not read experts from the disk"),
+                Place::Cpu => Some(Home::Ram(Packed::new(gpu, expert_bytes(model, l), EXPERTS.len(), buffer)?)),
+                Place::Disk => Some(Home::Disk { next: buffer }),
             };
             layers.push(loader.layer(l, home.as_mut())?);
-            packed.push(home);
+            homes.push(home);
             progress(l + 1);
         }
         let head = if head { Some(loader.head()?) } else { None };
-        Ok(Self { embeddings, layers, mix_out, output, head, in_ram: packed })
+        Ok(Self { embeddings, layers, mix_out, output, head, homes })
     }
 
     /// Whether all experts have kernels for batches: the matmuls have none for Q2_K, or for rows that are not a
@@ -199,7 +199,12 @@ impl Loader<'_> {
 
     /// Tensors with rows of the same length and format as one matrix: for each of `experts` experts, its rows of every
     /// tensor in turn. It goes to VRAM or to `home`.
-    fn stacked(&self, tensors: &[&TensorInfo], experts: usize, home: Option<&mut Packed>) -> Result<Matrix> {
+    fn stacked(&self, tensors: &[&TensorInfo], experts: usize, home: Option<&mut Home>) -> Result<Matrix> {
+        let (fmt, k) = (tensors[0].ty.id(), tensors[0].row_len());
+        if let Some(Home::Disk { next }) = home {
+            let n = tensors.iter().map(|t| t.n_rows()).sum();
+            return Ok(offload::place(next, ops::Weights { ptr: 0, fmt, n, k }));
+        }
         let rows = |t: &TensorInfo, e: usize| {
             let size = t.n_bytes as usize / experts;
             e * size..(e + 1) * size
@@ -209,10 +214,9 @@ impl Loader<'_> {
         let read = tensors.iter().zip(read.iter_mut()).map(|(t, memory)| Ok((*t, self.model.read(t, memory)?)));
         let read = read.collect::<Result<Vec<_>>>()?;
         let pieces: Vec<&[u8]> = (0..experts).flat_map(|e| read.iter().map(move |(t, data)| &data[rows(t, e)])).collect();
-        let (fmt, k) = (tensors[0].ty.id(), tensors[0].row_len());
         match home {
-            Some(home) => home.stack(fmt, k, &pieces),
-            None => Matrix::stack(self.gpu, fmt, k, &pieces),
+            Some(Home::Ram(packed)) => packed.stack(fmt, k, &pieces),
+            _ => Matrix::stack(self.gpu, fmt, k, &pieces),
         }
     }
 
@@ -232,7 +236,7 @@ impl Loader<'_> {
     }
 
     /// `home`: where the routed experts go if not to VRAM.
-    fn layer(&self, l: usize, home: Option<&mut Packed>) -> Result<Layer> {
+    fn layer(&self, l: usize, home: Option<&mut Home>) -> Result<Layer> {
         let c = self.cfg;
         let name = |s: &str| format!("blk.{l}.{s}");
         let matrix = |s: &str| self.matrix(&name(s));
@@ -303,7 +307,7 @@ impl Loader<'_> {
         })
     }
 
-    fn moe(&self, l: usize, mut home: Option<&mut Packed>) -> Result<Moe> {
+    fn moe(&self, l: usize, mut home: Option<&mut Home>) -> Result<Moe> {
         let c = self.cfg;
         let (d, ff, experts) = (c.n_embd, c.n_ff_exp, c.n_expert);
         let tensor = |s: &str| self.model.require(&format!("blk.{l}.{s}.weight"));

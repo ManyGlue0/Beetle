@@ -12,6 +12,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use monopoly_core::gib;
 use monopoly_core::gguf::{Header, TensorInfo};
 use monopoly_cuda::{CopyQueue, DevBuf, Event, Gpu, HostBuf};
 
@@ -155,6 +156,16 @@ pub struct Store {
     pub stats: Stats,
 }
 
+/// Whether RAM gives up the first of two experts, each with whether it is in VRAM too and what it is worth. One that is
+/// goes first, and of two such the one worth more, which will stay in VRAM longer.
+fn goes_first((twice, worth): (bool, f32), (other_twice, other_worth): (bool, f32)) -> bool {
+    match (twice, other_twice) {
+        (true, true) => worth > other_worth,
+        (false, false) => worth < other_worth,
+        _ => twice,
+    }
+}
+
 /// How many slots of each size fit: the least that work, and an equal share of the rest of what each could use.
 fn share(bytes: &[usize], experts: &[usize], budget: usize, tier: &str) -> Result<Vec<usize>> {
     let sum = |n: &dyn Fn(usize) -> usize| bytes.iter().zip(experts).map(|(b, &e)| b * n(e)).sum::<usize>();
@@ -283,6 +294,21 @@ impl Store {
         [sum(&|c| c.vram.len()), sum(&|c| c.ram.len())]
     }
 
+    /// Where the experts used since this was last asked came from.
+    pub fn report(&mut self) -> Option<String> {
+        let s = std::mem::take(&mut self.stats);
+        let share = |n: u64| 100.0 * n as f64 / s.uses.max(1) as f64;
+        (s.uses > 0).then(|| {
+            format!(
+                "experts: {:.0}% in VRAM, {:.0}% in RAM, {:.1} GiB from the disk, {:.1} s waiting for it",
+                share(s.in_vram),
+                share(s.in_ram),
+                gib(s.bytes_read as usize),
+                s.waited.as_secs_f64()
+            )
+        })
+    }
+
     /// How long the disk was busy with our reads.
     pub fn disk_busy(&self) -> Duration {
         self.readers.busy()
@@ -334,8 +360,8 @@ impl Store {
         }
     }
 
-    /// The RAM slot to give up: of experts that are in VRAM too, or else of all, the one worth least. `settled` leaves
-    /// out those still being copied to VRAM.
+    /// The RAM slot to give up: of the experts that are in VRAM too the one worth most, as it will stay there longest;
+    /// if there are none, the one worth least. `settled` leaves out those still being copied to VRAM.
     fn worst_in_ram(&self, class: usize, settled: bool) -> Result<Option<usize>> {
         let mut worst: Option<(usize, bool, f32)> = None;
         for (i, slot) in self.classes[class].ram.iter().enumerate() {
@@ -350,7 +376,7 @@ impl Store {
                 continue;
             }
             let worth = self.worth(e);
-            if worst.is_none_or(|(_, t, w)| if twice == t { worth < w } else { twice }) {
+            if worst.is_none_or(|(_, t, w)| goes_first((twice, worth), (t, w))) {
                 worst = Some((i, twice, worth));
             }
         }
@@ -725,7 +751,16 @@ impl Fetch {
 
 #[cfg(test)]
 mod tests {
+    use std::cmp::Ordering;
+
     use super::*;
+
+    #[test]
+    fn what_ram_gives_up() {
+        let mut experts = [(false, 3.0), (true, 1.0), (false, 0.5), (true, 2.0)];
+        experts.sort_by(|a, b| if goes_first(*a, *b) { Ordering::Less } else { Ordering::Greater });
+        assert_eq!(experts, [(true, 2.0), (true, 1.0), (false, 0.5), (false, 3.0)]);
+    }
 
     #[test]
     fn slots_are_shared_out() {

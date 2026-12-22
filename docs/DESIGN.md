@@ -3,8 +3,8 @@
 One inference engine for many model families. It replaces FlashQwen, InklingEngine, GLM-SSD and DeepSeek-SSD, and
 makes adding a family a matter of writing one crate instead of one engine.
 
-Status: milestones 1 to 7 are done but for Qwen4 streamed from an SSD, which is next. All four families are as fast as in
-their engines ([PORTS.md](PORTS.md)).
+Status: milestones 1 to 7 are done, and the last one is next. All four families are as fast as in their engines
+([PORTS.md](PORTS.md)).
 Sections marked **open** are not decided yet.
 
 ## Decisions
@@ -115,8 +115,8 @@ A dense model is a family whose `Footprint` has no experts. Its unit of offload 
 ## Placement
 
 A `Footprint` holds the bytes of each layer's experts, the VRAM for everything else as a function of the context, the
-chunk size and whether the drafting head is there, the RAM for other things than experts, and the places the family can
-have experts in.
+chunk size and whether the drafting head is there, the RAM for other things than experts, the places the family can have
+experts in, and the VRAM through which experts in RAM or on the disk get to the GPU, if it needs any.
 
 Each MoE layer gets one of three modes:
 
@@ -129,11 +129,12 @@ Each MoE layer gets one of three modes:
 The planner takes the free VRAM and RAM, reserves the context, and then:
 
 1. If everything fits in VRAM, every layer is `Gpu`.
-2. If the rest fits in RAM, the fewest layers that make it fit become `Cpu`, spread over the depth as today.
+2. If the rest fits in RAM, and in what `--ram` allows, the fewest layers that make it fit become `Cpu`, spread over the depth as today.
 3. Otherwise the layers stream, and the caches take what is left of both budgets.
 
-Qwen4 and Inkling can be in the first two places, GLM and DeepSeek in the third so far. `monopoly plan <model>` prints the result without
-loading anything, with the read speed of the model's disk if experts come from there, and flags override each choice.
+Qwen4 can be in all three places, Inkling in the first two, GLM and DeepSeek in the third. `monopoly plan <model>` prints
+the result without loading anything, with the read speed of the model's disk if experts come from there, and flags
+override each choice.
 
 **Not mixed: `Cpu` and `Stream`.** When an expert is already in RAM, running it on the CPU might beat copying it to the
 GPU. For GLM there is little to gain: about 18% of the 336 experts a token uses come from RAM. That is some 450 MB,
@@ -190,10 +191,9 @@ GLM-SSD's benchmark suite, which locks budgets and requires identical tokens bet
    be archived.
 4. **GLM-5.3-Flash.** Expert store on Windows, then the port with MTP. The family interface settles here. Done;
    GLM-SSD can be archived.
-5. **One planner.** Linux SSD reads, `pull` and the catalogue. Done, but for two things. Qwen4 cannot stream yet, which
-   only PCs with too little RAM for it would need; it comes after DeepSeek, the next user of the expert store. And
-   Linux was checked in WSL: all tests pass, Qwen4 and GLM run, but the models were on a Windows disk, so the speed of
-   the reads is not known.
+5. **One planner.** Linux SSD reads, `pull` and the catalogue. Done. Qwen4 streams too, for PCs with too little
+   RAM for its experts. Linux was checked in WSL: all tests pass, Qwen4 and GLM run, but the models were on a Windows
+   disk, so the speed of the reads is not known.
 6. **Inkling 2.** With the DFlash2 and DSpark drafters, images, LoRA and training. Done; InklingEngine can be archived.
 7. **DeepSeek V4 Flash.** Host side rewritten in Rust. Done; DeepSeek-SSD can be archived.
 8. **A small dense model**, written from the "adding a family" guide alone, to test that the guide and the core hold up.
