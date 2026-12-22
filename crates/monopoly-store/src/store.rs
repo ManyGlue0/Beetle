@@ -235,6 +235,8 @@ impl Store {
             stats: Stats::default(),
         };
         store.apply(&config.profile);
+        // new buffers are cleared among the launches, which the copies would not wait for
+        gpu.sync()?;
         Ok(store)
     }
 

@@ -214,7 +214,7 @@ impl Gpu {
         Ok(device_wide.map_or(free, |n| free.min(n as usize)))
     }
 
-    /// Zeroed device memory.
+    /// Device memory that is zero for the launches; a copy queue must wait for them before it writes there.
     pub fn alloc(&self, bytes: usize) -> Result<DevBuf> {
         self.not_recording()?;
         let buf = DevBuf::new(&self.pool, &self.vram, bytes)?;
