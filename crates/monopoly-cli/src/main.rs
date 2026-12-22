@@ -228,8 +228,8 @@ struct Load {
 #[derive(Args)]
 #[command(next_help_heading = "Options of some families")]
 struct Special {
-    /// KV cache format; Qwen4 and Inkling: f16, q8, q6 or q4, or two of them for keys and values, as in q8:q4;
-    /// Inkling also q5; GLM, Qwen3.5, Muse, LFM: f16 or q8
+    /// KV cache format: f16, q8, q6 or q4, or two of them for keys and values, as in q8:q4; Inkling also q5; GLM: only
+    /// f16 or q8; DeepSeek: none
     #[arg(long)]
     kv: Option<String>,
     /// Qwen4: let the guesses look at only so many of the last tokens, which leaves room for more context
@@ -243,7 +243,7 @@ struct Special {
     #[arg(long, value_name = "FILE", num_args = 0..=1, require_equals = true)]
     images: Option<Option<PathBuf>>,
     /// The model that guesses tokens; the one beside the model if none is named. Inkling: a DSpark file (dspark-*.gguf)
-    /// or the folder of a DFlash2; Muse: a DFlash2 file (dflash-*.gguf)
+    /// or the folder of a DFlash2; Muse: a DFlash file (dflash-*.gguf)
     #[arg(long, value_name = "PATH")]
     drafter: Option<PathBuf>,
     /// Qwen3.5, Muse, LFM, Inkling: a LoRA adapter in llama.cpp's GGUF format, which changes how the model writes
@@ -613,7 +613,11 @@ fn dev(command: Dev) -> Result<()> {
                 generate::replay(engine.as_mut(), &generate::Recording::open(&path)?)?;
             }
         }
-        Dev::Inspect { model, key: Some(key), .. } => print!("{}", Header::read_part(model)?.str(&key)?),
+        Dev::Inspect { model, key: Some(key), .. } => match Header::read_part(model)?.get(&key) {
+            Some(Value::Str(text)) => print!("{text}"),
+            Some(value) => println!("{value:?}"),
+            None => bail!("the file has no `{key}`"),
+        },
         Dev::Inspect { model, tensors, key: None } => inspect(&Header::read(model)?, tensors),
         Dev::Render { model, conversation, think } => {
             let model = Header::read_part(model)?;

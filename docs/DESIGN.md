@@ -225,8 +225,8 @@ GLM-SSD's benchmark suite, which locks budgets and requires identical tokens bet
 
 Before the first release, each family with text, images, drafts and LoRA adapters:
 
-9. **Muse Glimmer 1.5** and 1.0. Dense, with a sliding window in most layers, and a DFlash2 drafter like Inkling's. 1.5 is
-   done.
+9. **Muse Glimmer 1.5** and 1.0. Dense, with a sliding window in most layers, and a DFlash2 drafter like Inkling's, or a
+   DFlash. Done.
 10. **LFM 2 to 3**, and Liquid AI's d1: short convolutions and attention, dense or with experts. Done, except for those
     that hear or speak: they come with milestones 14 and 16.
 11. **Dense layers on the CPU**, for all dense families, when a model does not fit in VRAM.

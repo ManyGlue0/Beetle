@@ -271,8 +271,8 @@ fn speed_of_short_products() {
     }
 }
 
-/// The same for batches: ms, and 10^12 products of values per second. `FORMATS` and `TOKENS` in the environment say
-/// which.
+/// The same for batches: ms, and 10^12 products of values per second. `FORMATS`, `TOKENS` and `SHAPES` (rows, values to
+/// a row, and so on) in the environment say which.
 #[test]
 #[ignore = "a measurement"]
 fn speed_of_batches() {
@@ -283,7 +283,8 @@ fn speed_of_batches() {
     let gpu = Gpu::new(0, &[], Limits::default()).unwrap();
     let tokens = list("TOKENS", "1,8,16,32,64,256,1024");
     let most = *tokens.iter().max().unwrap();
-    for (n, k) in [(39936, 6656), (8192, 6656)] {
+    for shape in list("SHAPES", "39936,6656,8192,6656").chunks(2) {
+        let (n, k) = (shape[0], shape[1]);
         let q = Q8Buf::new(&gpu, most * k).unwrap();
         q.q8().quantize(&gpu, gpu.upload(&noise(most * k, 1)).unwrap().ptr, most * k).unwrap();
         let (y, parts) = (gpu.alloc(most * n * 4).unwrap(), gpu.alloc(16 * most.min(64) * 39936 * 4).unwrap());
@@ -298,9 +299,10 @@ fn speed_of_batches() {
                 gpu.sync().unwrap();
                 let (start, mut rounds) = (std::time::Instant::now(), 0);
                 while start.elapsed().as_secs_f64() < 0.3 {
-                    (0..5).for_each(|_| go());
+                    // many at once, because to wait for the GPU takes a while on Windows
+                    (0..50).for_each(|_| go());
                     gpu.sync().unwrap();
-                    rounds += 5;
+                    rounds += 50;
                 }
                 let s = start.elapsed().as_secs_f64() / rounds as f64;
                 let rate = (n * k * t) as f64 / s / 1e12;

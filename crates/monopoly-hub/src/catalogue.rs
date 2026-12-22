@@ -53,7 +53,11 @@ pub const CATALOGUE: &[Line] = &[
         drafter: "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
         ..line("muse-glimmer-1.5", "unsloth/Muse-Glimmer-1.5-30B-GGUF", "Muse-Glimmer-1.5-30B-", "UD-Q4_K_XL")
     },
-    line("muse-glimmer", "unsloth/Muse-Glimmer-30B-GGUF", "Muse-Glimmer-30B-", "UD-Q4_K_XL"),
+    Line {
+        encoder: "mmproj-Muse-Glimmer-30B-BF16.gguf",
+        drafter: "dflash-kquant.gguf",
+        ..line("muse-glimmer", "unsloth/Muse-Glimmer-30B-GGUF", "Muse-Glimmer-30B-", "UD-Q4_K_XL")
+    },
     line("lfm3-1.7b", "LiquidAI/LFM3-1.7B-GGUF", "LFM3-1.7B-", "Q8_0"),
     Line {
         encoder: "mmproj-LFM3-VL-2B-F16.gguf",

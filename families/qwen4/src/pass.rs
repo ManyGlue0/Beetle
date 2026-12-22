@@ -377,7 +377,8 @@ impl Pass<'_> {
         step.remember(&w.gated, c.heads(), cache.kv, Places { position, rope: &self.state.rope }, m)?;
         match everything {
             Some(end) => {
-                step.attend_prefix(&w.gated, c.heads(), cache.kv, Prefix { position, end, window: 0 }, m, b.y.ptr)
+                let prefix = Prefix { position, end: Some(end), window: 0 };
+                step.attend_prefix(&w.gated, c.heads(), cache.kv, prefix, m, b.y.ptr)
             },
             None => self.attend(w, cache.kv),
         }

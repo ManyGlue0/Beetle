@@ -13,6 +13,24 @@ MP_KERNEL void mp_argmax_part(const float* __restrict__ x, int n, float* __restr
     }
 }
 
+// The best of the first n values in each of several rows (of equals the first), one block for each: out[y].
+MP_KERNEL void mp_argmax_rows(const float* __restrict__ x, int stride, int n, int* __restrict__ out) {
+    const float* row = x + (size_t)blockIdx.x * stride;
+    float v = -INFINITY;
+    int i = 0x7fffffff;
+    constexpr int AHEAD = 8;
+    for (int k = threadIdx.x; k < n; k += AHEAD * blockDim.x) {
+        float next[AHEAD];
+#pragma unroll
+        for (int a = 0; a < AHEAD; ++a) next[a] = k + a * (int)blockDim.x < n ? row[k + a * blockDim.x] : -INFINITY;
+#pragma unroll
+        for (int a = 0; a < AHEAD; ++a)
+            if (next[a] > v) v = next[a], i = k + a * blockDim.x;
+    }
+    block_argmax(v, i);
+    if (threadIdx.x == 0) out[blockIdx.x] = i;
+}
+
 // Argmax, pass 2: one block over the m partial results; the index goes to out[0] (and out2[0] when set), and
 // *pos_inc (when set) moves on by one: the next step's token and position, already in place for greedy decoding.
 MP_KERNEL void mp_argmax_final(const float* __restrict__ pv, const int* __restrict__ pi, int m, int* __restrict__ out, int* __restrict__ out2,

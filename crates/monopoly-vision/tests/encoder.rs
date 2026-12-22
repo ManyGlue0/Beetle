@@ -7,7 +7,7 @@ use monopoly_core::codecs::dequant_row;
 use monopoly_core::sampling::Rng;
 use monopoly_cuda::{Gpu, Limits};
 use monopoly_runtime::{Image, ImageReader, Prepared};
-use monopoly_vision::tiny::{self, INKLING, LFM2, LFM3, MUSE, QWEN3, Tiny};
+use monopoly_vision::tiny::{self, INKLING, LFM2, LFM3, MUSE, MUSE_1, QWEN3, Tiny};
 use monopoly_vision::{Home, Vision};
 
 /// Values of an embedding of the text model.
@@ -65,6 +65,8 @@ fn erf(x: f64) -> f64 {
 fn encode(m: &Cpu, tiny: &Tiny, image: &Prepared) -> Vec<f32> {
     let &Tiny { d, heads, hidden, layers, grid, patch, .. } = tiny;
     let [muse, qwen, inkling, lfm2, lfm3] = [MUSE, QWEN3, INKLING, LFM2, LFM3].map(|t| t.name == tiny.name);
+    let lying = tiny.name == MUSE_1.name;
+    let muse = muse || lying;
     let head = d / heads;
     let (columns, rows) = (image.width / patch, image.height / patch);
     // the patches of a token follow each other
@@ -90,6 +92,11 @@ fn encode(m: &Cpu, tiny: &Tiny, image: &Prepared) -> Vec<f32> {
     }
     let table = if lfm3 { Vec::new() } else { m.values("v.position_embd.weight") };
     for (x, &(row, column)) in x.chunks_mut(d).zip(&places) {
+        // as if the image were on its side, and its patches in the same order
+        let (row, column, rows, columns) = match (lying, row * columns + column) {
+            (true, at) => (at / rows, at % rows, columns, rows),
+            _ => (row, column, rows, columns),
+        };
         // how much each place of the grid adds
         let smooth = |i: usize, n: usize| {
             let scale = grid as f32 / n as f32;
@@ -272,6 +279,11 @@ fn qwen3() {
 #[test]
 fn muse() {
     check("small-muse-vision.gguf", &MUSE, Home::Vram, 5e-2);
+}
+
+#[test]
+fn muse_1() {
+    check("small-muse-1-vision.gguf", &MUSE_1, Home::Vram, 5e-2);
 }
 
 #[test]

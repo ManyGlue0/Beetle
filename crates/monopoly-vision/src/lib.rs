@@ -335,6 +335,15 @@ impl Vision {
         let mut places = vec![[-1; 2]; before];
         places.extend(order.places());
         let n = places.len();
+        // where each patch takes its place from
+        let side_places = kind.lying.then(|| {
+            let taken = |&[row, column]: &[i32; 2]| {
+                let at = row * columns as i32 + column;
+                [at / rows as i32, at % rows as i32]
+            };
+            gpu.upload(places[before..].iter().map(taken).collect::<Vec<_>>().as_flattened())
+        });
+        let side_places = side_places.transpose()?;
         let places = gpu.upload(places.as_flattened())?;
 
         // `t` rows from `x` on times a matrix of the part at `base`, to rows of `to` values
@@ -369,6 +378,10 @@ impl Vision {
             product(base, &Linear { bias: None, ..entry.patch }, None, patches.ptr, x_patches, d, n, Then::Floats)?;
             ensure!(entry.places.is_some() || entry.patch.bias.is_none(), "a bias of the patches without a grid");
             if let Some(grid) = entry.places {
+                let (rows, columns, places) = match &side_places {
+                    Some(places) => (columns, rows, places.ptr),
+                    None => (rows, columns, places),
+                };
                 gpu.launch("vit_pos", n, 256, args![
                     x_patches, entry.patch.bias.map_or(0, |b| base + b), base + grid, self.grid as i32, rows as i32,
                     columns as i32, places, kind.grid as i32, d as i32,

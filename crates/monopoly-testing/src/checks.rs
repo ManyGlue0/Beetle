@@ -112,7 +112,7 @@ pub fn going_back<N: Network>(e: &mut Engine<N>, vocabulary: usize, cases: &[(us
 }
 
 /// How far the best token is ahead of the next one, as a part of the largest logit.
-fn lead(logits: &[f32]) -> f32 {
+pub fn lead(logits: &[f32]) -> f32 {
     let mut sorted = logits.to_vec();
     sorted.sort_by(|a, b| b.total_cmp(a));
     (sorted[0] - sorted[1]) / sorted[0].abs()

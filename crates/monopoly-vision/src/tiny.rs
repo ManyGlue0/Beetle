@@ -27,6 +27,9 @@ pub const QWEN3: Tiny =
 pub const MUSE: Tiny =
     Tiny { name: "muse-glimmer-1.5", d: 192, heads: 2, hidden: 280, layers: 6, grid: 4, patch: 14 };
 
+/// The same, but for the places in images that are not square.
+pub const MUSE_1: Tiny = Tiny { name: "muse-glimmer", ..MUSE };
+
 pub const INKLING: Tiny =
     Tiny { name: "inkling2v", d: 128, heads: 2, hidden: 256, layers: 2, grid: 4, patch: 20 };
 
@@ -39,6 +42,7 @@ pub fn write(path: &Path, tiny: &Tiny, width: usize) -> Result<()> {
     let mut file = Writer::default();
     let &Tiny { name, d, heads, hidden, layers, grid, patch } = tiny;
     let [muse, qwen, inkling, lfm2, lfm3] = [MUSE, QWEN3, INKLING, LFM2, LFM3].map(|t| t.name == name);
+    let muse = muse || name == MUSE_1.name;
     let area = 4 * patch * patch;
     file.kv("general.architecture", Value::Str("clip".into()));
     file.kv("clip.projector_type", Value::Str(name.into()));

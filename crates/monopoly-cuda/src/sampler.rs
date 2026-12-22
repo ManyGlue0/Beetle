@@ -3,6 +3,7 @@
 use anyhow::Result;
 use monopoly_core::sampling::{MAX_WINDOW, Sampling};
 
+use crate::ops::Rows;
 use crate::{DevBuf, Gpu, args};
 
 /// Blocks that share the first pass over the logits.
@@ -35,6 +36,11 @@ impl Sampler {
         let (token, position) = next.unwrap_or_default();
         let args = args![self.best.ptr, self.tokens.ptr, BLOCKS as i32, out, token, position];
         gpu.launch("mp_argmax_final", 1, 128, args)
+    }
+
+    /// The same for `rows` rows of logits at once, whose tokens go to `out` one after the other.
+    pub fn greedy_rows(&self, gpu: &Gpu, logits: Rows, n: usize, rows: usize, out: u64) -> Result<()> {
+        gpu.launch("mp_argmax_rows", rows, 1024, args![logits.ptr, logits.stride as i32, n as i32, out])
     }
 
     /// Draw from the `n` logits at `logits`, which change, after the tokens `history`. The seed and the

@@ -12,7 +12,7 @@ use monopoly_core::{Sampling, Value, Writer, codecs};
 use monopoly_engine::{Engine, Network};
 use monopoly_runtime::{Image, ImageReader, Input, Model, Placed, Row};
 
-pub use checks::{adapters, chunks_and_steps, every_logit, going_back, recorded, streams};
+pub use checks::{adapters, chunks_and_steps, every_logit, going_back, lead, recorded, streams};
 
 /// A GGUF file in the making.
 pub struct Build {

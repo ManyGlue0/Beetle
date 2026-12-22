@@ -3,6 +3,7 @@
 pub mod chat;
 pub mod config;
 mod family;
+mod first;
 pub mod model;
 
 pub use family::Muse;

@@ -82,7 +82,7 @@ different, in two traits:
 Then:
 
 - **Images:** the token for a part of an image as `Network::IMAGE`, and `place_images` if positions depend on images.
-- **Drafts:** `drafter_shape` and `drafter`. A head that guesses one token after the other is a `Chain`; a DFlash2 file,
+- **Drafts:** `drafter_shape` and `drafter`. A head that guesses one token after the other is a `Chain`; a DFlash or DFlash2 file,
   which guesses a block at once, is a `DFlash`, and `dflash::beside` finds it next to the model. Anything else
   implements `Drafter`.
 - **Experts:** `Loader::experts` and `Pass::experts` in place of the feed-forward block (`families/lfm`).

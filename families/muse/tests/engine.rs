@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use monopoly_core::{Gguf, Value};
 use monopoly_muse::{Engine, Options};
 use monopoly_runtime::{Model, Row};
-use monopoly_testing::{Build, GREEDY, ROUNDING, adapters, alone, apart, around, ask, begin, go_on, going_back, input, picture};
+use monopoly_testing::{Build, GREEDY, ROUNDING, adapters, alone, apart, around, ask, begin, go_on, going_back, input, lead, picture};
 
 const D: usize = 384;
 const HEADS: usize = 4;
@@ -83,13 +83,14 @@ fn write(mixed: bool, merged: HashMap<String, Vec<f32>>) -> PathBuf {
 }
 
 /// A drafter for it with a layer that sees a window and one that sees everything.
-fn drafter() -> PathBuf {
-    static PATH: OnceLock<PathBuf> = OnceLock::new();
-    PATH.get_or_init(write_drafter).clone()
+/// `second`: a DFlash2.
+fn drafter(second: bool) -> PathBuf {
+    static PATHS: [OnceLock<PathBuf>; 2] = [const { OnceLock::new() }; 2];
+    PATHS[usize::from(second)].get_or_init(|| write_drafter(second)).clone()
 }
 
-fn write_drafter() -> PathBuf {
-    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("small-muse-dflash.gguf");
+fn write_drafter(second: bool) -> PathBuf {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("small-muse-dflash{}.gguf", if second { 2 } else { 1 }));
     let mut b = Build::new(6);
     b.file.kv("general.architecture", Value::Str("dflash".into()));
     let kv_heads = 2;
@@ -102,11 +103,11 @@ fn write_drafter() -> PathBuf {
         ("attention.key_length", 128),
         ("attention.sliding_window", WINDOW),
         ("block_size", BLOCK),
-        ("conv_kernel_size", 2),
-        ("conv_group_size", 16),
-        ("selector_rank", 256),
-        ("selector_top_k", 16),
     ] {
+        b.number(&format!("dflash.{key}"), v);
+    }
+    let sizes = [("conv_kernel_size", 2), ("conv_group_size", 16), ("selector_rank", 256), ("selector_top_k", 16)];
+    for (key, v) in sizes.into_iter().filter(|_| second) {
         b.number(&format!("dflash.{key}"), v);
     }
     b.float("dflash.attention.layer_norm_rms_epsilon", 1e-5);
@@ -116,17 +117,21 @@ fn write_drafter() -> PathBuf {
     b.number("tokenizer.ggml.mask_token_id", 270);
 
     b.matrix("fc.weight", 2 * D, D, false);
-    b.matrix("selector_hidden.weight", D, 256, true);
-    b.matrix("selector_predecessor.weight", 256, VOCAB, true);
-    b.matrix("selector_successor.weight", 256, VOCAB, true);
+    if second {
+        b.matrix("selector_hidden.weight", D, 256, true);
+        b.matrix("selector_predecessor.weight", 256, VOCAB, true);
+        b.matrix("selector_successor.weight", 256, VOCAB, true);
+    }
     b.values("enc.output_norm.weight", &[D], 1.0, 0.1);
     b.values("output_norm.weight", &[D], 1.0, 0.1);
     for l in 0..2 {
         let name = |s: &str| format!("blk.{l}.{s}");
         for part in ["attn", "ffn"] {
             b.values(&name(&format!("{part}_norm.weight")), &[D], 1.0, 0.1);
-            b.values(&name(&format!("{part}_conv_base")), &[D, 2, 2], 0.5, 0.2);
-            b.matrix(&name(&format!("{part}_conv_proj.weight")), D, D / 4, true);
+            if second {
+                b.values(&name(&format!("{part}_conv_base")), &[D, 2, 2], 0.5, 0.2);
+                b.matrix(&name(&format!("{part}_conv_proj.weight")), D, D / 4, true);
+            }
         }
         b.matrix(&name("attn_q.weight"), D, HEADS * 128, false);
         b.matrix(&name("attn_k.weight"), D, kv_heads * 128, false);
@@ -187,8 +192,19 @@ fn prompts_go_on_from_what_is_known() {
 #[test]
 fn drafts() {
     let _alone = alone();
+    [true, false].into_iter().for_each(drafts_of);
+}
+
+/// The best token after a prompt is `next`, unless rounding decides.
+fn leads_to(e: &mut Engine, prompt: &[u32], next: u32) {
+    let best = begin(e, 0, prompt).1;
+    let lead = lead(&e.logits().unwrap());
+    assert!(best == next || lead < ROUNDING, "{best} after {} tokens, {lead} ahead, and not {next}", prompt.len());
+}
+
+fn drafts_of(second: bool) {
     let load = |chunk, streams, drafts| {
-        let drafter = Some(drafter());
+        let drafter = Some(drafter(second));
         load(false, Options { chunk: Some(chunk), streams, drafts, drafter, ..Options::default() })
     };
     let prompt = text(150, 11);
@@ -198,14 +214,21 @@ fn drafts() {
 
     let mut e = load(16, 2, Some(BLOCK - 1));
     begin(&mut e, 0, &prompt);
-    assert_eq!(go_on(&mut e, 0, 30), written[1..]);
+    // the same text, unless rounding decides between two tokens
+    let drafted = go_on(&mut e, 0, 30);
+    if let Some(i) = (0..30).find(|&i| drafted[i] != written[1 + i]) {
+        leads_to(&mut plain, &[&prompt[..], &written[..=i]].concat(), drafted[i]);
+    }
+    written.truncate(1);
+    written.extend(drafted);
     let guesses = e.guesses(0, written[30], BLOCK - 1).unwrap();
-    let same = |other: Vec<u32>| other.iter().zip(&guesses).filter(|(a, b)| a == b).count();
+    let alike = |a: &[u32], b: &[u32]| a.iter().zip(b).filter(|(a, b)| a == b).count();
+    let same = |other: Vec<u32>| alike(&other, &guesses);
     // all of it as a prompt, in chunks of other sizes
     let all = [&prompt[..], &written[..30]].concat();
     for chunk in [16, 7, 512] {
         let mut e = load(chunk, 1, None);
-        assert_eq!(begin(&mut e, 0, &all).1, written[30]);
+        leads_to(&mut e, &all, written[30]);
         assert!(same(e.guesses(0, written[30], BLOCK - 1).unwrap()) >= 3, "chunks of {chunk}");
     }
     // the end of it token by token, and together with another stream
@@ -219,7 +242,11 @@ fn drafts() {
     for _ in 0..30 {
         e.decode(&[GREEDY, Row { stream: 1, ..GREEDY }], &mut |_, _| true).unwrap();
     }
-    assert!(same(e.guesses(0, written[30], BLOCK - 1).unwrap()) >= 3, "together");
+    let together = e.guesses(0, written[30], BLOCK - 1).unwrap();
+    // rounding can have led to another text
+    let all = e.read(0).to_vec();
+    begin(&mut e, 0, &all);
+    assert!(alike(&together, &e.guesses(0, written[30], BLOCK - 1).unwrap()) >= 3, "together");
     // another text leads to other guesses
     begin(&mut e, 0, &text(180, 13));
     assert!(same(e.guesses(0, written[30], BLOCK - 1).unwrap()) < 2);
@@ -234,7 +261,7 @@ fn limits() {
     assert!(e.decode(&[GREEDY], &mut |_, _| true).is_err());
     let none = |options| Engine::load(Gguf::open(model(false)).unwrap(), &options, &mut |_, _| {}).is_err();
     assert!(none(Options { drafts: Some(2), ..Options::default() }));
-    assert!(none(Options { drafts: Some(BLOCK), drafter: Some(drafter()), ..Options::default() }));
+    assert!(none(Options { drafts: Some(BLOCK), drafter: Some(drafter(true)), ..Options::default() }));
     assert!(none(Options { drafter: Some(model(false)), ..Options::default() }));
     assert!(none(Options { context: Some(5000), ..Options::default() }));
 }
@@ -264,7 +291,7 @@ fn images() {
     assert!(apart(&want, &ask(&mut load(33, 1, None), 0, &one).2) < ROUNDING);
     // the same again is known
     assert_eq!(e.reusable(1, &other), other.len());
-    let mut drafting = load(64, 1, Some(drafter()));
+    let mut drafting = load(64, 1, Some(drafter(true)));
     assert_eq!(ask(&mut drafting, 0, &one).1, first);
     assert_eq!(go_on(&mut drafting, 0, 5), written[1..]);
 }

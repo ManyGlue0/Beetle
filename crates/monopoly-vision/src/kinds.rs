@@ -14,6 +14,9 @@ pub(crate) struct Kind {
     /// Large images are cut.
     pub tiled: bool,
     pub grid: Grid,
+    /// The grid is stretched as if the image were lying on its side, and its places then given to the patches in the
+    /// order in which they come. For square images that is no difference.
+    pub lying: bool,
     /// None: heads know the places only from the grid.
     pub turn: Option<Turn>,
     /// All but every so many layers and the last one have attention only within squares of the learned grid's size.
@@ -58,6 +61,7 @@ const QWEN3: Kind = Kind {
     tokens: (8, 2116),
     tiled: false,
     grid: Grid::Corners,
+    lying: false,
     turn: Some(Turn { column_first: false, from: 0, neighbours: false, base: 1e4 }),
     whole: None,
     rms: false,
@@ -74,6 +78,7 @@ const MUSE: Kind = Kind {
     tokens: (1, 4096),
     tiled: false,
     grid: Grid::Edges,
+    lying: false,
     turn: Some(Turn { column_first: true, from: 1, neighbours: true, base: 1e4 }),
     whole: Some(4),
     rms: false,
@@ -82,6 +87,8 @@ const MUSE: Kind = Kind {
     merge: &["mm.0", "mm.1", "mm.2"],
     interleaved: true,
 };
+
+const MUSE_1: Kind = Kind { lying: true, ..MUSE };
 
 const INKLING: Kind = Kind {
     size: Size::Own,
@@ -116,6 +123,7 @@ const LFM3: Kind = Kind {
 pub(crate) fn named(name: &str) -> Result<&'static Kind> {
     Ok(match name {
         "qwen3vl_merger" => &QWEN3,
+        "muse-glimmer" => &MUSE_1,
         "muse-glimmer-1.5" => &MUSE,
         "inkling2v" => &INKLING,
         "lfm2" => &LFM2,

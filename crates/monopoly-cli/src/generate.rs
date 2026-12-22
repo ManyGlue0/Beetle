@@ -97,11 +97,13 @@ pub fn generate(
 pub fn run(engine: &mut dyn Engine, prompt: &str, n: usize, sampling: &Sampling) -> Result<()> {
     let tokenizer = engine.tokenizer().clone();
     let tokens = tokenizer.encode_start(prompt)?.into();
-    let eos = engine.file().u64("tokenizer.ggml.eos_token_id").ok();
+    // the end of the text, or of a turn if the prompt has the format of a conversation
+    let mut ends = engine.chat().map_or(Vec::new(), |format| format.markers().ends.clone());
+    ends.extend(tokenizer.eos);
     print!("{prompt}");
     let mut text = Utf8Stream::default();
     let done = generate(engine, &tokens, sampling, n, &mut |token| {
-        if eos == Some(token.into()) {
+        if ends.contains(&token) {
             return Ok(false);
         }
         print!("{}", text.push(&tokenizer.token_bytes(token)));

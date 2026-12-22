@@ -4,6 +4,7 @@
 use std::path::Path;
 
 use anyhow::Result;
+use monopoly_cuda::ops::Rows;
 use monopoly_cuda::{DevBuf, Gpu, Param, args};
 use monopoly_runtime::Row;
 
@@ -103,14 +104,14 @@ impl Engine {
         let drafter = &self.drafting.as_ref().expect("no drafter").drafter;
         self.gpu.write(self.room.first.ptr, &[0i32, first as i32, 0, 0])?;
         self.gpu.write(drafter.last_token(), &[next])?;
-        let (n, stride) = (self.cfg.n_tokens, self.cfg.n_vocab * 4);
+        let (n, stride) = (self.cfg.n_tokens, self.cfg.n_vocab);
         let (logits, best) = (&self.together.logits, &self.together.next);
         self.run(Work::Drafted { stream: s, k }, || {
             drafter.guess(&self.bench(s, self.room.first.ptr), k)?;
             let pass = Chunk { history: Some(self.history()), ..self.pass(s, t, None) };
             pass.run()?;
             self.logits_after(&pass, logits.ptr)?;
-            (0..t).try_for_each(|i| self.sampler.greedy(&self.gpu, logits.at(i * stride), n, best.at(i * 4), None))
+            self.sampler.greedy_rows(&self.gpu, Rows { ptr: logits.ptr, stride }, n, t, best.ptr)
         })?;
         let read: Vec<u32> = self.gpu.read(self.room.tokens.ptr, t)?;
         self.check_cpu()?;

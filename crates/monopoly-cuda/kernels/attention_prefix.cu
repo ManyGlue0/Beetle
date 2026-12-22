@@ -67,9 +67,16 @@ __device__ __forceinline__ void st8(uint16_t* tile, int r, int col, const void* 
 // them, up to the tile's last position; `first` is the first one that any token of the chunk attends to (prefix_first).
 // Per row (token x, head h) part[((x n_head + h) NS + sp)][HD] = sum p v and ml[..] = (max score, sum p)
 // with scores in log2 units (q pre-scaled by scale log2 e). Rows whose position is before the chunk keep (-inf, 0).
+// CH = 0: as `prefix_width` says, for a pass that is recorded before the position is known.
 // SETS: the T tokens are a whole prompt, from cell 0 on. Token x attends to the first `shared` cells and to those from
 // own[2 x] up to own[2 x + 1], wherever it is itself; there is no window.
 __device__ __forceinline__ int prefix_first(int pos, int window) { return window ? max(0, pos - window + 1) : 0; }
+
+// Cells per chunk where NS chunks have to hold everything that T tokens from pos on attend to: `Step::attend_prefix`.
+__device__ __forceinline__ int prefix_width(int pos, int T, int window, int NS) {
+    const int cells = pos + T - prefix_first(pos, window);
+    return max(((cells + NS - 1) / NS + 15) / 16 * 16, 128);
+}
 
 template <int HD, int G, bool SETS = false>
 __device__ __forceinline__ void attn_pf(const float* __restrict__ q, const void* __restrict__ kc, const void* __restrict__ vc, int kf, int vf,
@@ -81,6 +88,7 @@ __device__ __forceinline__ void attn_pf(const float* __restrict__ q, const void*
     const int kvh = blockIdx.y, sp = blockIdx.z, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t4 = lane & 3;
     const int pos0 = *posp, t0 = blockIdx.x * TQ, n_head = n_kv * G;
     const int pmax = SETS ? T - 1 : pos0 + min(t0 + TQ, T) - 1;
+    if (CH == 0) CH = prefix_width(pos0, T, window, NS);
     const int c0 = prefix_first(pos0, window) + sp * CH, lo = prefix_first(pos0 + t0, window);
     if (c0 > pmax) return;
     const int c1 = min(c0 + CH, pmax + 1);
@@ -229,6 +237,7 @@ MP_KERNEL void mp_attn_prefix_combine(const float* __restrict__ part, const floa
                                       int g_head, int g_value, float* __restrict__ out, const int* __restrict__ posp, int n_head, int NS, int CH, int hd,
                                       int window, int sets) {
     const int h = blockIdx.x, z = blockIdx.y, i = threadIdx.x;
+    if (CH == 0) CH = prefix_width(*posp, gridDim.y, window, NS);
     const int first = prefix_first(*posp, window), pos = sets ? gridDim.y - 1 : *posp + z;
     const int s0 = (prefix_first(pos, window) - first) / CH, s1 = (pos - first) / CH;
     const size_t o0 = ((size_t)z * n_head + h) * NS;

@@ -214,9 +214,14 @@ fn attention_of(case: Case) {
             return outs;
         }
         if step.has_prefix() {
-            let p = Prefix { position: position.ptr, end: from + t, window };
-            step.attend_prefix(&w, h, cache, p, &m, y.ptr).unwrap();
-            outs.push(gpu.read::<f32>(m.out, t * h.values()).unwrap());
+            for end in [Some(from + t), None] {
+                gpu.write(m.out, &vec![f32::NAN; t * h.values()]).unwrap();
+                let p = Prefix { position: position.ptr, end, window };
+                step.attend_prefix(&w, h, cache, p, &m, y.ptr).unwrap();
+                outs.push(gpu.read::<f32>(m.out, t * h.values()).unwrap());
+            }
+            let known = outs.pop().unwrap();
+            assert!(outs.last() == Some(&known), "{what}: another result where the kernel finds the end itself");
         }
         let spans = gpu.alloc(t * SPAN).unwrap();
         step.spans(position.ptr, window, cells, ring, spans.ptr).unwrap();

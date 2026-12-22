@@ -1,11 +1,11 @@
-//! DFlash2, a drafter that guesses a block of tokens at once.
+//! DFlash, a drafter that guesses a block of tokens at once, in its first version and the second one.
 //!
 //! * Memory: the inputs of some of the model's layers, side by side, go through a matrix and a norm. Each layer of the
 //!   drafter makes its own keys and values of that.
 //! * Guess: the last token and as many mask tokens as there are guesses, with the model's embeddings, go through a few
-//!   layers that see each other and the memory. What goes into and comes out of their parts passes a convolution over
-//!   the block, whose weights depend on the row. Of the best tokens for each place, the selector takes the one that
-//!   fits best after the token before.
+//!   layers that see each other and the memory. The best token for each place is the guess.
+//! * In DFlash2, what goes into and comes out of the layers' parts passes a convolution over the block, whose weights
+//!   depend on the row. Of the best tokens for each place, a selector takes the one that fits best after the token before.
 //!
 //! Follows `dflash.cpp` and `dflash2.cpp` of llama.cpp.
 
@@ -36,6 +36,8 @@ const WEIGHTS: usize = 4;
 
 /// The numbers of a drafter.
 struct Config {
+    /// DFlash2, with convolutions and a selector.
+    second: bool,
     width: usize,
     vocab: usize,
     n_ff: usize,
@@ -57,22 +59,24 @@ impl Config {
         let key = |s: &str| format!("{ARCHITECTURE}.{s}");
         let int = |s: &str| m.u64(&key(s)).map(|v| v as usize);
         let float = |s: &str| m.f64(&key(s)).map(|v| v as f32);
-        ensure!(m.tensor("selector_hidden.weight").is_some(), "only drafters with a selector (DFlash2) are supported");
+        let second = m.tensor("selector_hidden.weight").is_some();
         for unknown in ["embedding_scale", "attention.scale", "attention.value_scale", "hyper_connection.count"] {
             ensure!(m.get(&key(unknown)).is_none(), "drafters with {unknown} are not supported");
         }
         for unknown in ["token_embd.weight", "output.weight", "fc_norm.weight", "d2t.weight"] {
             ensure!(m.tensor(unknown).is_none(), "drafters with a tensor {unknown} are not supported");
         }
-        for (name, expected) in
-            [("conv_kernel_size", 2), ("conv_group_size", GROUP), ("selector_rank", RANK), ("selector_top_k", BEST)]
-        {
+        let sizes = [("conv_kernel_size", 2), ("conv_group_size", GROUP), ("selector_rank", RANK), ("selector_top_k", BEST)];
+        for (name, expected) in sizes.into_iter().filter(|_| second) {
             let found = int(name)?;
             ensure!(found == expected, "{name} is {found}: there are only kernels for {expected}");
         }
         let (layers, width) = (int("block_count")?, int("embedding_length")?);
         ensure!(width == model.width, "a drafter for {width} values, where the model has {}", model.width);
         ensure!((1..=64).contains(&layers), "{layers} layers");
+        // three around the layers, and eleven in each
+        let known = second || m.tensors.len() == 3 + 11 * layers;
+        ensure!(known, "a drafter with {} tensors is neither a DFlash nor a DFlash2", m.tensors.len());
         let window = m.u64(&key("attention.sliding_window")).unwrap_or(0) as usize;
         let list = |s: &str| m.get(&key(s)).and_then(Value::as_arr);
         let pattern = list("attention.sliding_window_pattern").map(|all| all.iter().map(|v| *v == Value::Bool(true)));
@@ -91,6 +95,7 @@ impl Config {
         let mask = m.u64("tokenizer.ggml.mask_token_id")? as u32;
         ensure!((mask as usize) < model.vocab, "its mask is not a token of the model");
         Ok(Self {
+            second,
             width,
             vocab: model.vocab,
             n_ff,
@@ -131,7 +136,7 @@ impl Config {
 
     /// Weights of the convolutions of a row.
     fn conv(&self) -> usize {
-        WEIGHTS * self.width / GROUP
+        if self.second { WEIGHTS * self.width / GROUP } else { 0 }
     }
 }
 
@@ -143,7 +148,7 @@ pub fn shape(path: &Path, model: &Shape, kv: KvFormats, pass: f32) -> Result<Dra
     let kv_values = c.heads.kv * c.heads.size;
     let rows = |window: usize| [kv.keys, kv.values].map(|f| (c.heads.kv * f.row_bytes(c.heads.size), window));
     let rows = c.windows.iter().flat_map(|&window| rows(window));
-    let own = c.block * (c.vocab + c.conv()) * F32 + Selector::bytes(c.block);
+    let own = c.block * (c.vocab + c.conv()) * F32 + if c.second { Selector::bytes(c.block) } else { 0 };
     Ok(DrafterShape {
         vram: room(file.tensors.iter()) + own + c.room(8).bytes(c.block),
         memory: rows.map(|(bytes, window)| Memory::Rows { bytes, window }).collect(),
@@ -173,7 +178,7 @@ pub struct DFlash {
     join: Matrix,
     join_norm: DevBuf,
     norm: DevBuf,
-    selector: Selector,
+    selector: Option<Selector>,
     /// For blocks. Its tokens: the last one, then mask tokens.
     b: Scratch,
     /// The weights of the convolutions that depend on the row.
@@ -186,10 +191,10 @@ pub struct DFlash {
 struct Layer {
     norm: DevBuf,
     attention: Attention,
-    attention_conv: Convolution,
+    attention_conv: Option<Convolution>,
     norm_ff: DevBuf,
     ff: FeedForward,
-    ff_conv: Convolution,
+    ff_conv: Option<Convolution>,
 }
 
 struct Convolution {
@@ -229,24 +234,26 @@ impl DFlash {
         let loader = Loader::new(gpu, file);
         let layer = |l: usize| {
             let name = |s: &str| format!("blk.{l}.{s}");
+            let conv = |s: &str| c.second.then(|| Convolution::load(&loader, &c, &name(s))).transpose();
             anyhow::Ok(Layer {
                 norm: loader.vector(&name("attn_norm.weight"), c.width)?,
                 attention: loader.attention(l, c.width, c.heads)?,
-                attention_conv: Convolution::load(&loader, &c, &name("attn_conv"))?,
+                attention_conv: conv("attn_conv")?,
                 norm_ff: loader.vector(&name("ffn_norm.weight"), c.width)?,
                 ff: loader.feed_forward(l, c.width, c.n_ff)?,
-                ff_conv: Convolution::load(&loader, &c, &name("ffn_conv"))?,
+                ff_conv: conv("ffn_conv")?,
             })
         };
         let layers = (0..c.windows.len()).map(layer).collect::<Result<_>>()?;
         let join = loader.quantized("fc.weight", c.width, c.taps.len() * c.width)?;
         check(&join, c.width, c.taps.len() * c.width, "fc.weight")?;
-        let selector = {
+        let selector = || {
             let gate = bf16(file, "selector_hidden.weight", RANK, c.width)?;
             let before = bf16(file, "selector_predecessor.weight", c.vocab, RANK)?;
             let after = bf16(file, "selector_successor.weight", c.vocab, RANK)?;
-            Selector::new(gpu, &gate, &before, &after, c.block)?
+            Selector::new(gpu, &gate, &before, &after, c.block)
         };
+        let selector = c.second.then(selector).transpose()?;
         let b = Scratch::with(gpu, c.room(attention::chunks(gpu, c.heads.kv, c.block)), c.block)?;
         gpu.write(b.tokens.ptr, &vec![c.mask; c.block])?;
         let rows = |values: usize| gpu.alloc(c.block * values * F32);
@@ -257,7 +264,7 @@ impl DFlash {
             norm: loader.vector("output_norm.weight", c.width)?,
             selector,
             b,
-            weights: rows(c.conv())?,
+            weights: rows(c.conv().max(1))?,
             logits: rows(c.vocab)?,
             tokens: rows(1)?,
             cfg: c,
@@ -301,13 +308,16 @@ impl DFlash {
             let (cells, ring) = e.state().rooms.cells(window);
             p.step().block_spans(b.position.ptr, window, cells, ring, b.spans(window))?;
         }
-        // before a part of a layer, over its input, and after it
+        // before a part of a layer, over its input, and after it, if there are convolutions
         let q = b.q8.q8();
-        let enter = |conv: &Convolution| {
+        let enter = |conv: &Option<Convolution>| {
+            let Some(conv) = conv else { return Ok(()) };
             p.step().products(b.x.ptr, &[(&conv.weights, self.weights.ptr)])?;
             self.convolve(gpu, conv, 0, b.x.ptr, t, [q.values, q.scales])
         };
-        let leave = |conv: &Convolution| self.convolve(gpu, conv, 1, b.y.ptr, t, [0, 0]);
+        let leave = |conv: &Option<Convolution>| {
+            conv.iter().try_for_each(|conv| self.convolve(gpu, conv, 1, b.y.ptr, t, [0, 0]))
+        };
         let rope = e.state().ropes.len() - 1;
         for (l, layer) in self.layers.iter().enumerate() {
             p.norm(&layer.norm, 0, t, if l == 0 { After::Nothing } else { After::Add })?;
@@ -322,6 +332,10 @@ impl DFlash {
         p.norm(&self.norm, 0, t, After::Add)?;
         // the first row is the last token's own
         Step { q8: q.at(c.width), t: n, ..p.step() }.product(&trunk.output, self.logits.ptr)?;
+        let Some(selector) = &self.selector else {
+            let logits = Rows { ptr: self.logits.ptr, stride: c.vocab };
+            return e.sampler().greedy_rows(gpu, logits, c.vocab, n, e.drafts_at(0));
+        };
         gpu.copy(self.tokens.ptr, b.tokens.ptr, 4)?;
         let guesses = Guesses {
             logits: Rows { ptr: self.logits.ptr, stride: c.vocab },
@@ -331,7 +345,7 @@ impl DFlash {
             hidden: b.x.at(c.width * F32),
             count: n,
         };
-        self.selector.choose(gpu, guesses, self.tokens.ptr)?;
+        selector.choose(gpu, guesses, self.tokens.ptr)?;
         gpu.copy(e.drafts_at(0), self.tokens.at(4), n * 4)
     }
 

@@ -241,28 +241,38 @@ LoRA adapters: with a random one for all 186 matrices of the 0.8B, of rank 16 an
 most likely token is the same as in llama.cpp with the same adapter after 39 of 40, and in the last case the two best are
 0.004 apart. The difference is as large as without the adapter.
 
-## Muse Glimmer 1.5, against llama.cpp
+## Muse Glimmer, against llama.cpp
 
-Compared in the same way: the 30B at UD-Q4_K_XL, greedy, December 2026, with the DFlash2 drafter at Q4_K_M in both.
+Compared in the same way: both 30B models at UD-Q4_K_XL, greedy, December 2026, each with its drafter from the same
+repository in both programs, a DFlash2 at Q4_K_M for 1.5 and a DFlash for 1.0.
 
-| | llama.cpp | Monopoly |
+| Muse Glimmer 1.5 | llama.cpp | Monopoly |
 |---|---|---|
-| Prompt of 2048 tokens | 1280 tok/s | 1348 tok/s |
-| Writing after it, without drafts | | 43.1 tok/s |
-| Code, with drafts | 147 tok/s (7 per pass), 170 (15) | 147 tok/s |
-| An explanation, with drafts | 80 tok/s (7), 75 (15) | 78 tok/s |
-| A story, with drafts | 60 tok/s (7), 55 (15) | 57 tok/s |
-| Mathematics, with drafts | 155 tok/s (7), 191 (15) | 133 tok/s |
+| Prompt of 2048 tokens | 1280 tok/s | 1324 tok/s |
+| Writing after it, without drafts | | 43.9 tok/s |
+| Code in Python, with drafts | 146 tok/s (7 per pass), 171 (15) | 160 tok/s |
+| Code in Rust | 154 tok/s (7), 166 (15) | 174 tok/s |
+| An explanation | 80 tok/s (7), 75 (15) | 83 tok/s |
+| A story | 59 tok/s (7), 55 (15) | 68 tok/s |
+| Mathematics | 155 tok/s (7), 187 (15) | 150 tok/s |
+| Mean of eight such prompts | 120 tok/s (7), 123 (15) | 120 tok/s |
 
-Monopoly chooses between 7 and 15 drafts by itself; the numbers for llama.cpp are with one or the other set by hand. On
-texts that are easy to guess it is still up to 30% behind the better of the two.
+| Muse Glimmer 1.0 | llama.cpp | Monopoly |
+|---|---|---|
+| Writing without drafts | 42.7 tok/s | 46.0 tok/s |
+| Mean of the eight prompts, with drafts | 109 tok/s (7), 112 (15) | 103 tok/s |
+
+Monopoly chooses between 7 and 15 drafts by itself; the numbers for llama.cpp are with one or the other set by hand. The
+texts are not the same in both, and how much of them can be guessed differs: a pass with 15 drafts takes 41.5 ms in
+Monopoly and 40.6 in llama.cpp.
 
 - **Logits:** the most likely token is the same after all 24 tokens that were compared, also after 2700 tokens, where the
-  windows of most layers have moved on.
+  windows of most layers have moved on. With 1.0 it is after all 40, with a KL divergence of 0.0012 on average.
 - **Images:** prompts have the same number of tokens, and the answers are the same for the first 150 to 290 characters. An
   invoice's number and total are read right. A picture and 300 tokens take 4.1 s, and 8.5 s in llama.cpp, which had no
-  drafter in that comparison.
-- **Prompts:** 18 conversations are written as the template in the file writes them.
+  drafter in that comparison. With 1.0 it is 4.9 s and 8.6 s.
+- **Prompts:** 18 conversations are written as the template in the file writes them. The template of 1.0 leaves out what the
+  model wrote before a call; Monopoly keeps it.
 - **Adapters:** one for all 416 matrices of the layers, of rank 16, makes prompts 6% and writing 5% slower.
 
 The automatic context has 786432 tokens with the drafter, and 143360 with the image encoder in VRAM too. For more, the

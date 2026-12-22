@@ -12,26 +12,39 @@
 //!
 //! without the line breaks. A turn ends with `<|eot|>`, and a message that is not the last of its turn with `<|eom|>`.
 //! The prompt ends with `<|start|>assistant`, and the model writes the rest.
+//!
+//! This is the format of 1.5. In 1.0 the system message differs (`first.rs`), and nothing is written to `commentary`.
 
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
-use monopoly_core::Tokenizer;
+use monopoly_core::{Header, Tokenizer};
 use monopoly_core::chat::{Effort, Event, Message, Prompt, Role, ToolCall, Utf8Stream, in_call_order, python_json};
 use monopoly_runtime::{AnswerParser, Block, ChatFormat, ImageReader, Markers, ParameterTypes};
 use monopoly_vision::Reader;
 use monopoly_runtime::{parameter_types, parse_value};
 use serde_json::{Map, Value};
 
+use crate::first;
+
 /// Stands for an image's tokens, whose embeddings come from the image encoder.
 pub const IMAGE_TOKEN: &str = "<|patch|>";
 /// An image in a prompt. The template has only the token, and the code around the original model adds the rest.
-const IMAGE: &str = "<|image_start|><|patch|><|image_end|>";
+pub(crate) const IMAGE: &str = "<|image_start|><|patch|><|image_end|>";
 const END: &str = "<|eom|>";
-const END_TURN: &str = "<|eot|>";
+pub(crate) const END_TURN: &str = "<|eot|>";
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Version {
+    /// 1.0.
+    First,
+    /// 1.5.
+    Second,
+}
 
 pub struct Chat {
+    version: Version,
     tokenizer: Arc<Tokenizer>,
     markers: Markers,
     ids: Ids,
@@ -48,7 +61,10 @@ struct Ids {
 }
 
 impl Chat {
-    pub fn new(tokenizer: Arc<Tokenizer>, images: Option<Reader>) -> Result<Self> {
+    pub fn new(model: &Header, tokenizer: Arc<Tokenizer>, images: Option<Reader>) -> Result<Self> {
+        let template = model.str("tokenizer.chat_template").unwrap_or_default();
+        let old = template.contains("Valid recipients") && !template.contains("commentary");
+        let version = if old { Version::First } else { Version::Second };
         let id = |s: &str| tokenizer.id(s).with_context(|| format!("the tokenizer has no {s}"));
         let ids = Ids {
             start: id("<|start|>")?,
@@ -70,7 +86,7 @@ impl Chat {
             before_call: Vec::new(),
             ends: vec![ids.end_turn, ids.end_text],
         };
-        Ok(Self { tokenizer, markers, ids, images })
+        Ok(Self { version, tokenizer, markers, ids, images })
     }
 }
 
@@ -80,17 +96,20 @@ impl ChatFormat for Chat {
     }
 
     fn default_effort(&self) -> Effort {
-        Effort::Xhigh
+        if self.version == Version::First { Effort::High } else { Effort::Xhigh }
     }
 
     fn prompt(&self, messages: &[Message], tools: &[Value], effort: Effort) -> Result<Prompt> {
-        prompt(messages, tools, effort, &today())
+        match self.version {
+            Version::First => first::prompt(messages, tools, effort, &today()),
+            Version::Second => prompt(messages, tools, effort, &today()),
+        }
     }
 
     fn next_turn(&self, messages: &[Message], _: Effort, _: bool) -> Prompt {
         let mut p = Prompt::default();
         p.format(END_TURN);
-        write_messages(&mut p, messages);
+        write_messages(&mut p, self.version, messages, &write_system);
         p.format("<|start|>assistant");
         p
     }
@@ -146,7 +165,7 @@ fn date(days: u64) -> (u64, u64, u64) {
     (era * 400 + year + next, month, day)
 }
 
-fn function(tool: &Value) -> &Value {
+pub(crate) fn function(tool: &Value) -> &Value {
     tool.get("function").unwrap_or(tool)
 }
 
@@ -188,12 +207,12 @@ pub fn prompt(messages: &[Message], tools: &[Value], effort: Effort, date: &str)
     }
     write_recipients(&mut p, tools);
     p.format(END_TURN);
-    write_messages(&mut p, rest);
+    write_messages(&mut p, Version::Second, rest, &write_system);
     p.format("<|start|>assistant");
     Ok(p)
 }
 
-const CALLS: &str = r#"In this environment you have access to a set of tools you can use to answer the user's question.
+pub(crate) const CALLS: &str = r#"In this environment you have access to a set of tools you can use to answer the user's question.
 
 You can invoke a function by writing a "<atem:function_calls>" block like the following:
 <atem:function_calls>
@@ -204,7 +223,7 @@ You can invoke a function by writing a "<atem:function_calls>" block like the fo
 </atem:function_calls>
 
 String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that "#;
-const CALLS_REST: &str = "spaces for string values are not stripped. The output is not expected to be valid XML and is \
+pub(crate) const CALLS_REST: &str = "spaces for string values are not stripped. The output is not expected to be valid XML and is \
                           parsed with regular expressions.\n\
                           Here are the functions available in JSONSchema format:\n";
 const EXAMPLES: &str = r#"
@@ -290,30 +309,39 @@ fn write_recipients(p: &mut Prompt, tools: &[Value]) {
     p.format("\"user\".");
 }
 
-fn write_messages(p: &mut Prompt, messages: &[Message]) {
+fn write_system(p: &mut Prompt, m: &Message) {
+    p.format("<|start|>system<|message|>");
+    p.content(m, IMAGE);
+    p.format(END_TURN);
+}
+
+/// `system` writes a system message.
+pub(crate) fn write_messages(p: &mut Prompt, v: Version, messages: &[Message], system: &dyn Fn(&mut Prompt, &Message)) {
     let messages = in_call_order(messages);
     for (i, m) in messages.iter().enumerate() {
         let start = p.text.len();
         match m.role {
-            Role::System | Role::User => {
-                p.format(if m.role == Role::User { "<|start|>user<|message|>" } else { "<|start|>system<|message|>" });
+            Role::System => system(p, m),
+            Role::User => {
+                p.format("<|start|>user<|message|>");
                 p.content(m, IMAGE);
                 p.format(END_TURN);
             }
             Role::Tool => {
                 let mut calls = messages[..i].iter().rev().flat_map(|m| &m.calls);
                 let call = calls.find(|c| m.call_id.is_some() && c.id == m.call_id);
-                let name = call.map_or("", |c| &c.name);
+                let id = m.call_id.as_deref().filter(|_| v == Version::First).unwrap_or_default();
+                let name = call.map_or(id, |c| &c.name);
                 p.format("<|start|>tool ");
                 p.words(name);
                 p.format("<|message|><tool_output name=\"");
-                p.words(&attribute(name));
+                p.words(&attribute(v, name));
                 p.format("\">\n");
                 p.content(m, IMAGE);
                 p.format("\n</tool_output><|eot|>");
             }
             Role::Assistant => {
-                write_answer(p, m, messages.get(i + 1).is_some_and(|next| next.role == Role::Assistant));
+                write_answer(p, v, m, messages.get(i + 1).is_some_and(|next| next.role == Role::Assistant));
                 p.answers.push(start..p.text.len());
             }
         }
@@ -321,35 +349,29 @@ fn write_messages(p: &mut Prompt, messages: &[Message]) {
 }
 
 /// `goes_on`: another message of the model follows.
-fn write_answer(p: &mut Prompt, m: &Message, goes_on: bool) {
+fn write_answer(p: &mut Prompt, v: Version, m: &Message, goes_on: bool) {
     if !m.reasoning.is_empty() {
         p.format("<|start|>assistant to=self<|message|>");
         p.words(&m.reasoning);
         p.format(END);
     }
-    let empty = m.text.is_empty() && m.images.is_empty();
-    if m.calls.is_empty() {
-        if !empty || m.reasoning.is_empty() {
-            p.format("<|start|>assistant to=user<|message|>");
-            p.content(m, IMAGE);
-            p.format(END_TURN);
-        }
-        return;
-    }
-    if !empty {
-        p.format("<|start|>assistant to=commentary<|message|>");
+    let last = m.calls.is_empty();
+    // 1.0 has an empty text too. Its template leaves out the text that comes with a call, but the model has written it.
+    if !m.text.is_empty() || !m.images.is_empty() || last && (v == Version::First || m.reasoning.is_empty()) {
+        let to = if last || v == Version::First { "user" } else { "commentary" };
+        p.format(&format!("<|start|>assistant to={to}<|message|>"));
         p.content(m, IMAGE);
-        p.format(END);
+        p.format(if last { END_TURN } else { END });
     }
     for (i, call) in m.calls.iter().enumerate() {
         p.format("<|start|>assistant to=");
         p.words(&call.name);
         p.format("<|message|><atem:function_calls>\n<atem:invoke name=\"");
-        p.words(&attribute(&call.name));
+        p.words(&attribute(v, &call.name));
         p.format("\">\n");
         for (key, value) in &call.arguments {
             p.format("<atem:parameter name=\"");
-            p.words(&attribute(key));
+            p.words(&attribute(v, key));
             p.format("\">");
             p.words(&value.as_str().map_or_else(|| python_json(value), str::to_owned));
             p.format("</atem:parameter>\n");
@@ -361,7 +383,11 @@ fn write_answer(p: &mut Prompt, m: &Message, goes_on: bool) {
 
 const ESCAPES: [(&str, &str); 5] = [("&", "&amp;"), ("\"", "&quot;"), ("'", "&#39;"), ("<", "&lt;"), (">", "&gt;")];
 
-fn attribute(s: &str) -> String {
+/// As the value of an attribute, which 1.0 does not write in any special way.
+fn attribute(v: Version, s: &str) -> String {
+    if v == Version::First {
+        return s.to_owned();
+    }
     ESCAPES.iter().fold(s.replace(['\r', '\n'], " "), |s, (from, to)| s.replace(from, to))
 }
 

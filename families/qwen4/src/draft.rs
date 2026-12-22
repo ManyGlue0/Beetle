@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
 use monopoly_core::sampling::sample_allowed;
+use monopoly_cuda::ops::Rows;
 use monopoly_cuda::{DevBuf, Gpu, HostBuf, args};
 use monopoly_runtime::Row;
 
@@ -226,9 +227,7 @@ impl Engine {
     /// The best token for each of `t` rows of the short passes' logits.
     pub(crate) fn best_of_rows(&self, t: usize) -> Result<()> {
         let (short, n) = (&self.short, self.cfg.n_vocab);
-        (0..t).try_for_each(|i| {
-            self.sampler.greedy(&self.gpu, short.logits.at(i * n * 4), n, short.next.at(i * 4), None)
-        })
+        self.sampler.greedy_rows(&self.gpu, Rows { ptr: short.logits.ptr, stride: n }, n, t, short.next.ptr)
     }
 
     /// Finish the pass and compare: how many drafts are right, and the token after them.

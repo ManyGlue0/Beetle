@@ -144,11 +144,12 @@ pub enum Cells {
 pub const SPAN: usize = 16;
 
 /// Which positions the tokens of a chunk attend to: from the last one of so many before each (0: from the first) to the
-/// token itself. `end`: the position after the last token's.
+/// token itself. `end`: the position after the last token's, if it is known: not if the pass is recorded, to be replayed at
+/// any position.
 #[derive(Clone, Copy)]
 pub struct Prefix {
     pub position: u64,
-    pub end: usize,
+    pub end: Option<usize>,
     pub window: usize,
 }
 
@@ -266,10 +267,16 @@ impl Step<'_> {
     pub fn attend_prefix(&self, w: &Attention, h: Heads, cache: Cache, p: Prefix, m: &Scratch, y: u64) -> Result<()> {
         let (gpu, t, hd, group) = (self.gpu, self.t, h.size, h.group());
         let (kf, vf) = (cache.formats.keys as i32, cache.formats.values as i32);
-        let first = if p.window == 0 { 0 } else { (p.end - t + 1).saturating_sub(p.window) };
-        let cells = p.end - first;
-        let width = cells.div_ceil(m.chunks).next_multiple_of(16).max(128);
-        let grid = (t.div_ceil(64 / group), h.kv, cells.div_ceil(width));
+        let (width, chunks) = match p.end {
+            Some(end) => {
+                let first = if p.window == 0 { 0 } else { (end - t + 1).saturating_sub(p.window) };
+                let cells = end - first;
+                let width = cells.div_ceil(m.chunks).next_multiple_of(16).max(128);
+                (width, cells.div_ceil(width))
+            }
+            None => (0, m.chunks),
+        };
+        let grid = (t.div_ceil(64 / group), h.kv, chunks);
         let window = p.window as i32;
         gpu.launch(&format!("mp_attn_prefix_{hd}_{group}"), grid, 128, args![
             m.q, cache.k.of(self.stream()), cache.v.of(self.stream()), kf, vf, p.position, m.partial, m.partial_sums,

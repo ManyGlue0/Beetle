@@ -44,6 +44,9 @@ pub enum Seen {
     Listed { list: DevBuf, count: DevBuf },
 }
 
+/// From how many drafts and the token before them on that is faster than each token's own attention.
+const TOGETHER: usize = 2;
+
 /// Which tokens a pass is over.
 #[derive(Clone, Copy)]
 pub enum Tokens<'a> {
@@ -80,10 +83,13 @@ impl<N: Network> Pass<'_, N> {
         Step { gpu: self.gpu, q8: self.b.q8.q8(), parts: &self.b.parts, t: self.t, single: self.b.cap == 1, tokens }
     }
 
-    /// The cell after the last token's, if the tensor cores can do the attention of this pass.
-    pub fn prefix(&self) -> Option<usize> {
+    /// Whether the tokens' attention over what is before each is done for all of them at once, on the tensor cores, and
+    /// then the position after the last one, if it is known.
+    pub fn prefix(&self) -> Option<Option<usize>> {
         match self.rows {
-            Tokens::Next { first: Some(first), .. } if self.step().has_prefix() => Some(first + self.t),
+            _ if !self.step().has_prefix() => None,
+            Tokens::Next { first: Some(first), .. } => Some(Some(first + self.t)),
+            Tokens::Next { slots: Some(_), .. } if self.t >= TOGETHER => Some(None),
             _ => None,
         }
     }

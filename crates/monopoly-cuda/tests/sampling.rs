@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use monopoly_core::sampling::{Sampling, distribution};
+use monopoly_cuda::ops::Rows;
 use monopoly_cuda::sampler::Sampler;
 use monopoly_cuda::{Gpu, Limits, args};
 
@@ -138,6 +139,16 @@ fn greedy_takes_the_first_of_equal_logits_and_can_be_recorded() {
     let step = || sampler.greedy(&gpu, x.ptr, n, out.ptr, Some((out.at(4), out.at(8))));
     step().unwrap();
     assert_eq!(gpu.read::<i32>(out.ptr, 3).unwrap(), [150_007, 150_007, 42]);
+
+    // several rows at once, of which the second has its best values at its ends
+    let mut rows = [logits.clone(), logits.clone()].concat();
+    rows[n] = 9.5;
+    rows[2 * n - 1] = 9.5;
+    let (rows, best) = (gpu.upload(&rows).unwrap(), gpu.alloc(3 * 4).unwrap());
+    for (n, want) in [(n, [150_007, 0]), (150_007, [999, 0])] {
+        sampler.greedy_rows(&gpu, Rows { ptr: rows.ptr, stride: logits.len() }, n, 2, best.ptr).unwrap();
+        assert_eq!(gpu.read::<i32>(best.ptr, 2).unwrap(), want);
+    }
 
     let graph = gpu.record(step).unwrap();
     assert_eq!(gpu.read::<i32>(out.at(8), 1).unwrap(), [42], "recording runs nothing");
