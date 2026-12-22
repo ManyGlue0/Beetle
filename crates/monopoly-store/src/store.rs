@@ -5,8 +5,8 @@
 //! experts without anything being copied back.
 //!
 //! Three things may still be going on with a slot when it is given to another expert. A read: such a slot is never
-//! taken. A copy out of a RAM slot: every slot remembers its last one. Launches that use a VRAM slot: it remembers those
-//! as well, and the next copy into it waits for them.
+//! taken. A copy out of a RAM slot: every slot remembers its last one. Launches that use a VRAM slot: it remembers
+//! those as well, and the next copy into it waits for them.
 
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
@@ -416,8 +416,8 @@ impl Store {
         Ok(Some(id))
     }
 
-    /// Note finished reads until an expert is complete, and return the id of its reads. Without `wait`, None if there is
-    /// none yet.
+    /// Note finished reads until an expert is complete, and return the id of its reads. Without `wait`, None if
+    /// there is none yet.
     fn finish_read(&mut self, wait: bool) -> Result<Option<u64>> {
         loop {
             let start = wait.then(Instant::now);
@@ -528,8 +528,8 @@ impl Store {
         Ok(())
     }
 
-    /// Up to `most` experts of a fetch, with their gate, up and down matrices, for launches from now on. It waits only if
-    /// there is none yet; none at all means that the fetch is done. Call `done` when their launches are queued.
+    /// Up to `most` experts of a fetch, with their gate, up and down matrices, for launches from now on. It waits only
+    /// if there is none yet; none at all means that the fetch is done. Call `done` when their launches are queued.
     pub fn next(&mut self, gpu: &Gpu, f: &mut Fetch, most: usize) -> Result<Vec<(u16, [u64; 3])>> {
         let mut out = Vec::new();
         while out.len() < most
@@ -601,8 +601,8 @@ impl Store {
         Ok(())
     }
 
-    /// Fill the slots with the experts that earlier runs used most, calling `progress` with how many are in and how many
-    /// there will be.
+    /// Fill the slots with the experts that earlier runs used most, calling `progress` with how many are in and how
+    /// many there will be.
     pub fn preload(&mut self, gpu: &Gpu, mut progress: impl FnMut(usize, usize)) -> Result<()> {
         let mut best: Vec<(u64, Key)> = self.profile().uses.into_iter().map(|(k, n)| (n, k)).collect();
         best.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));

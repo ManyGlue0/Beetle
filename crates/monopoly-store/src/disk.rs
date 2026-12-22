@@ -34,7 +34,8 @@ pub fn open_direct(path: &Path, write: bool) -> Result<File> {
     options.open(path).with_context(|| format!("opening {}", path.display()))
 }
 
-/// Fill the buffer from `offset` on, in a file opened with `open_direct`; fewer bytes than its length mean that the file ends there.
+/// Fill the buffer from `offset` on, in a file opened with `open_direct`. Fewer bytes than its length mean
+/// that the file ends there.
 pub fn read_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
     let mut got = 0;
     while got < buf.len() {

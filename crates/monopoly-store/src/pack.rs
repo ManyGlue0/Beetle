@@ -3,8 +3,8 @@
 //!
 //! The format is GLM-SSD's: a header, then every layer's experts as the store lays them out. The header is filled up to
 //! a page and little-endian: `GLMSSDX1`, version (u32), layers (u32), 8 bytes that GLM-SSD fills with a hash of the
-//! model's files, experts per layer (u64); then per layer its index (u32), experts (u32), offset (u64), bytes per expert
-//! (u64) and bytes of the three matrices (u64 each).
+//! model's files, experts per layer (u64); then per layer its index (u32), experts (u32), offset (u64), bytes per
+//! expert (u64) and bytes of the three matrices (u64 each).
 //!
 //! Whether a file belongs to a model is decided by the layout and by the first page of every tensor.
 
