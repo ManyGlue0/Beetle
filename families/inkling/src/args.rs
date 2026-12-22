@@ -67,6 +67,47 @@ kernel_args! {
         n: i32,
         width: i32,
     }
+    /// A Q8_0 matrix times several rows of vectors. The rows of the output are `stride` values apart.
+    struct ProductQ8Rows {
+        weights: u64,
+        weight_scales: u64,
+        values: u64,
+        scales: u64,
+        out: u64,
+        rows: i32,
+        stride: i32,
+    }
+    /// For a few vectors.
+    struct ProductsQ8Few {
+        products: [ProductQ8Rows; 4],
+        n: i32,
+        width: i32,
+        vectors: i32,
+    }
+    struct ProductsQ8Rows {
+        products: [ProductQ8Rows; 4],
+        n: i32,
+        vectors: i32,
+        width: i32,
+    }
+    /// A matrix of any format times several rows of vectors.
+    struct ProductRows {
+        weights: u64,
+        weight_scales: u64,
+        values: u64,
+        scales: u64,
+        out: u64,
+        rows: i32,
+        stride: i32,
+        format: i32,
+        unused: i32,
+    }
+    struct ProductsRows {
+        products: [ProductRows; 8],
+        n: i32,
+        vectors: i32,
+        width: i32,
+    }
     /// A product with a small matrix, BF16 or F32.
     struct ProductFloat {
         weights: u64,

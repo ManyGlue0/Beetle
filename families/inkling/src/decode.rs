@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, ensure};
 use monopoly_core::codecs::Q8_0;
 use monopoly_cuda::ops::Q8;
-use monopoly_cuda::{Gpu, args};
+use monopoly_cuda::{DevBuf, Gpu, args};
 
 use crate::args::*;
 use crate::config::{CHOSEN, Config, EXPERT, HEADS, HEADS_KV, QUERIES, RELATIVE, TAPS, Visit, WIDTH};
@@ -13,7 +13,7 @@ use crate::state::{Scratch, State};
 use crate::weights::{Experts, Layer, Loop, Scale, Table, Weights};
 
 /// Bytes of the stream.
-const ROW: usize = WIDTH * size_of::<f32>();
+pub(crate) const ROW: usize = WIDTH * size_of::<f32>();
 
 #[derive(Clone, Copy)]
 pub struct Step<'a> {
@@ -29,14 +29,56 @@ pub struct Step<'a> {
 
 /// Where the starts of the blocks before a layer are.
 #[derive(Default)]
-struct Blocks {
-    seen: Vec<u64>,
+pub(crate) struct Blocks {
+    pub seen: Vec<u64>,
     /// `seen` when the loop started.
     before_loop: usize,
     /// Those of the last pass.
-    last_pass: Vec<u64>,
+    pub last_pass: Vec<u64>,
     /// How many have been kept in all.
     kept: usize,
+}
+
+/// Buffers of the bookkeeping: the stream, itself at the start of the loop and at the end of the last pass, and at the
+/// starts of blocks, `bytes` each.
+pub(crate) struct Kept<'a> {
+    pub x: u64,
+    pub before_loop: u64,
+    pub last_pass: u64,
+    pub blocks: &'a DevBuf,
+    pub bytes: usize,
+}
+
+impl Blocks {
+    /// Before a visit: keep the stream (`copy` from, to) where something later needs it. If the layer starts a block,
+    /// where its start is now. It counts as seen after the layer's attention.
+    pub fn enter(
+        &mut self,
+        c: &Config,
+        visit: Visit,
+        at: &Kept,
+        copy: impl Fn(u64, u64) -> Result<()>,
+    ) -> Result<Option<u64>> {
+        if visit.layer == c.looped.start {
+            if visit.pass == 0 {
+                copy(at.x, at.before_loop)?;
+                self.before_loop = self.seen.len();
+            } else {
+                // each pass starts from the same stream. What the last one made is in its blocks and its end
+                self.last_pass = self.seen.split_off(self.before_loop).split_off(1);
+                copy(at.x, at.last_pass)?;
+                copy(at.before_loop, at.x)?;
+            }
+        }
+        if !visit.layer.is_multiple_of(c.block) {
+            return Ok(None);
+        }
+        let start = at.blocks.at(self.kept * at.bytes);
+        ensure!(start + at.bytes as u64 <= at.blocks.at(at.blocks.bytes), "more blocks than there is room for");
+        self.kept += 1;
+        copy(at.x, start)?;
+        Ok(Some(start))
+    }
 }
 
 impl Step<'_> {
@@ -62,35 +104,19 @@ impl Step<'_> {
 
     fn layer(&self, visit: Visit, blocks: &mut Blocks) -> Result<()> {
         let (b, w) = (self.b, &self.weights.layers[visit.layer]);
-        if visit.layer == self.cfg.looped.start {
-            if visit.pass == 0 {
-                self.copy(b.x.ptr, b.before_loop.ptr)?;
-                blocks.before_loop = blocks.seen.len();
-            } else {
-                // each pass starts from the same stream. What the last one made is in its blocks and its end
-                blocks.last_pass = blocks.seen.split_off(blocks.before_loop).split_off(1);
-                self.copy(b.x.ptr, b.last_pass.ptr)?;
-                self.copy(b.before_loop.ptr, b.x.ptr)?;
-            }
-        }
+        let (before_loop, last_pass) = (b.before_loop.ptr, b.last_pass.ptr);
+        let kept = Kept { x: b.x.ptr, before_loop, last_pass, blocks: &b.blocks, bytes: ROW };
+        let start = blocks.enter(self.cfg, visit, &kept, |from, to| self.copy(from, to))?;
         let looped = if visit.pass > 0 { Some(w.looped.as_ref().context("no weights for a second pass")?) } else { None };
         if let Some(l) = looped {
-            self.mix(&blocks.last_pass, b.last_pass.ptr, l.query.ptr, 4, b.messages.ptr, None)?;
-        }
-        let starts_block = visit.layer.is_multiple_of(self.cfg.block);
-        let start = b.blocks.at(blocks.kept * ROW);
-        if starts_block {
-            self.copy(b.x.ptr, start)?;
-            blocks.kept += 1;
+            self.mix(&blocks.last_pass, last_pass, l.query.ptr, 4, b.messages.ptr, None)?;
         }
         self.attention(visit, w, looped, &blocks.seen)?;
         // the attention's output is added to the stream, or starts a new one
-        if starts_block {
-            blocks.seen.push(start);
-        }
+        blocks.seen.extend(start);
         let convs = self.state.caches[visit.slot].convs(self.stream);
         let out = b.attention_out.ptr;
-        self.convolve(b.projected.ptr, w.attention_conv.ptr, convs.attention, out, !starts_block)?;
+        self.convolve(b.projected.ptr, w.attention_conv.ptr, convs.attention, out, start.is_none())?;
         self.experts(w, looped, &blocks.seen, convs.experts)
     }
 
@@ -99,7 +125,7 @@ impl Step<'_> {
         let (b, c, cache) = (self.b, self.cfg, &self.state.caches[visit.slot]);
         let sliding = c.sliding[visit.layer];
         let row = |j: usize| (j * ROW) as u64;
-        let ptr = |norm: &Option<monopoly_cuda::DevBuf>| norm.as_ref().map(|n| n.ptr).context("a norm is missing");
+        let ptr = |norm: &Option<DevBuf>| norm.as_ref().map(|n| n.ptr).context("a norm is missing");
         let norms = if sliding { [ptr(&w.norms.all)?; 3] } else { [ptr(&w.norms.q)?, ptr(&w.norms.k)?, ptr(&w.norms.v)?] };
         // the inputs of queries, keys and values, which differ only without a window or in the loop
         let inputs = if sliding { 1 } else { 3 };
@@ -240,43 +266,21 @@ impl Step<'_> {
         out: u64,
         normed: Option<(&[u64], u64, Q8)>,
     ) -> Result<()> {
-        ensure!(blocks.len() < 6, "{} blocks are more than the kernels mix", blocks.len());
-        let kernel = match rows {
-            1 => "ink_mix6_1",
-            3 => "ink_mix6_3",
-            _ => "ink_mix6_4",
-        };
-        let mut a = Mix { query, out, rows: rows as i32, width: WIDTH as i32, eps: self.cfg.rms_eps, ..Mix::default() };
-        a.states[..blocks.len()].copy_from_slice(blocks);
-        a.states[blocks.len()] = x;
-        a.n_states = blocks.len() as i32 + 1;
-        if let Some((norms, out, q)) = normed {
-            a.norms[..norms.len()].copy_from_slice(norms);
-            a.normed = out;
-            a.quantized(q);
-        }
+        let (kernel, a) = mix(self.cfg, blocks, x, query, rows, out, normed)?;
         self.gpu.launch(kernel, 1, 768, args![a])
     }
 
     /// Normalize vectors and quantize the results: input, weights, output, its quantized copy.
     fn normalize(&self, vectors: &[(u64, u64, u64, Q8)]) -> Result<()> {
-        let mut a = Normalize::default();
-        for (j, &(x, weights, out, q)) in vectors.iter().enumerate() {
-            (a.x[j], a.weights[j], a.out[j]) = (x, weights, out);
-            (a.values[j], a.scales[j]) = (q.values, q.scales);
-        }
+        let a = normalize(vectors);
         self.gpu.launch("ink_rmsnorm_q2", vectors.len(), 768, args![a, WIDTH as i32, self.cfg.rms_eps])
     }
 
     /// Let the messages of the earlier passes into inputs of a looped layer: which of its four, input, output.
     fn gate(&self, w: &Loop, inputs: &[(usize, u64, u64)]) -> Result<()> {
         let rank = self.cfg.gate_rank;
-        let mut a = Controls { n: inputs.len() as i32, ..Controls::default() };
-        for (j, &(which, x, out)) in inputs.iter().enumerate() {
-            (a.x[j], a.message[j], a.out[j]) = (x, self.b.messages.at(which * ROW), out);
-            (a.down[j], a.gain[j], a.forget[j]) = (w.down[which].ptr, w.gain[which].ptr, w.forget[which].ptr);
-            a.scratch[j] = self.b.gates.at(j * rank * 4);
-        }
+        let b = self.b;
+        let a = controls(w, inputs, |which| b.messages.at(which * ROW), |j| b.gates.at(j * rank * 4));
         let args = args![a, WIDTH as i32, rank as i32];
         self.gpu.launch("ink_ctrl_down2", (rank, inputs.len()), 192, args)?;
         self.gpu.launch("ink_ctrl_up_h", (WIDTH / 8, inputs.len()), 256, args)
@@ -307,10 +311,7 @@ impl Step<'_> {
 
     /// Small float matrices times streams: matrix, input, output, rows.
     fn small_products(&self, all: &[(u64, u64, u64, usize)], f32_weights: bool) -> Result<()> {
-        let mut a = ProductsFloat { n: all.len() as i32, width: WIDTH as i32, ..ProductsFloat::default() };
-        for (p, &(weights, x, out, rows)) in a.products.iter_mut().zip(all) {
-            *p = ProductFloat { weights, x, out, rows: rows as i32, f32_weights: f32_weights.into() };
-        }
+        let a = floats(all, f32_weights);
         self.gpu.launch("ink_mv_bf16", all.iter().map(|p| p.3).sum::<usize>(), 288, args![a])
     }
 
@@ -322,7 +323,67 @@ impl Step<'_> {
     }
 }
 
-fn expert_weights(table: &Table, scale: &Option<Scale>) -> ExpertWeights {
+/// The kernel and the arguments of attention over the starts of earlier blocks: see `Step::mix`.
+pub(crate) fn mix(
+    c: &Config,
+    blocks: &[u64],
+    x: u64,
+    query: u64,
+    rows: usize,
+    out: u64,
+    normed: Option<(&[u64], u64, Q8)>,
+) -> Result<(&'static str, Mix)> {
+    ensure!(blocks.len() < 6, "{} blocks are more than the kernels mix", blocks.len());
+    let kernel = match rows {
+        1 => "ink_mix6_1",
+        3 => "ink_mix6_3",
+        _ => "ink_mix6_4",
+    };
+    let mut a = Mix { query, out, rows: rows as i32, width: WIDTH as i32, eps: c.rms_eps, ..Mix::default() };
+    a.states[..blocks.len()].copy_from_slice(blocks);
+    a.states[blocks.len()] = x;
+    a.n_states = blocks.len() as i32 + 1;
+    if let Some((norms, out, q)) = normed {
+        a.norms[..norms.len()].copy_from_slice(norms);
+        a.normed = out;
+        a.quantized(q);
+    }
+    Ok((kernel, a))
+}
+
+pub(crate) fn normalize(vectors: &[(u64, u64, u64, Q8)]) -> Normalize {
+    let mut a = Normalize::default();
+    for (j, &(x, weights, out, q)) in vectors.iter().enumerate() {
+        (a.x[j], a.weights[j], a.out[j]) = (x, weights, out);
+        (a.values[j], a.scales[j]) = (q.values, q.scales);
+    }
+    a
+}
+
+/// `scratch`: where the values between the two halves of an input's gate go.
+pub(crate) fn controls(
+    w: &Loop,
+    inputs: &[(usize, u64, u64)],
+    message: impl Fn(usize) -> u64,
+    scratch: impl Fn(usize) -> u64,
+) -> Controls {
+    let mut a = Controls { n: inputs.len() as i32, ..Controls::default() };
+    for (j, &(which, x, out)) in inputs.iter().enumerate() {
+        (a.x[j], a.message[j], a.out[j], a.scratch[j]) = (x, message(which), out, scratch(j));
+        (a.down[j], a.gain[j], a.forget[j]) = (w.down[which].ptr, w.gain[which].ptr, w.forget[which].ptr);
+    }
+    a
+}
+
+pub(crate) fn floats(all: &[(u64, u64, u64, usize)], f32_weights: bool) -> ProductsFloat {
+    let mut a = ProductsFloat { n: all.len() as i32, width: WIDTH as i32, ..ProductsFloat::default() };
+    for (p, &(weights, x, out, rows)) in a.products.iter_mut().zip(all) {
+        *p = ProductFloat { weights, x, out, rows: rows as i32, f32_weights: f32_weights.into() };
+    }
+    a
+}
+
+pub(crate) fn expert_weights(table: &Table, scale: &Option<Scale>) -> ExpertWeights {
     ExpertWeights {
         values: table.values(),
         scales: table.scales(),

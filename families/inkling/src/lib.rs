@@ -2,6 +2,7 @@
 //! attention over the outputs of earlier blocks.
 
 mod args;
+pub mod chunk;
 pub mod config;
 pub mod decode;
 mod format;
