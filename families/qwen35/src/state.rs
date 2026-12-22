@@ -5,10 +5,13 @@ use monopoly_cuda::gated::{AttentionScratch, DeltaScratch, rope_table};
 use monopoly_cuda::kv::KvFormats;
 use monopoly_cuda::ops::Q8Buf;
 use monopoly_cuda::{DevBuf, Gpu, PerStream};
+use monopoly_runtime::Span;
 
 use crate::config::Config;
 
 const F32: usize = size_of::<f32>();
+/// Numbers that say where in an image a position is.
+const PLACE: usize = 3;
 
 pub enum LayerState {
     /// The last inputs of the causal conv, and the recurrent state of each head.
@@ -22,7 +25,7 @@ pub struct State {
     pub layers: Vec<LayerState>,
     /// The drafting head's layer, and the trunk's normed output at the last token, which the head reads with the next.
     pub head: Option<(LayerState, PerStream)>,
-    /// The rope table (`rope_table`).
+    /// The rope table (`rope_table`), followed by room for a (t, h, w) position per cell for images.
     pub rope: PerStream,
     pub kv: KvFormats,
     /// Positions of each stream.
@@ -43,12 +46,18 @@ impl State {
                 },
             })
         };
-        let table = rope_table(c.rope_base, c.heads.n_rot, c.rope_sections)?;
+        let mut table = rope_table(c.rope_base, c.heads.n_rot, c.rope_sections)?;
+        table.resize(table.len() + PLACE * positions, 0.0);
         let rope = part(table.len() * F32)?;
         (0..streams).try_for_each(|s| gpu.write(rope.of(s), &table))?;
         let layers = c.is_recurrent.iter().map(|&recurrent| layer(recurrent)).collect::<Result<_>>()?;
         let head = if head { Some((layer(false)?, part(c.n_embd * F32)?)) } else { None };
         Ok(Self { layers, head, rope, kv, positions })
+    }
+
+    /// Say where the images of a stream are, of which some were known already if there are any.
+    pub fn place_images(&self, gpu: &Gpu, c: &Config, stream: usize, images: &[Span]) -> Result<()> {
+        monopoly_vision::place_images(gpu, self.rope.of(stream), c.heads.n_rot, images)
     }
 
     /// The pieces of a stream's state that every token changes, as (address, bytes). The rest is per position, and
@@ -63,7 +72,7 @@ impl State {
 
     /// VRAM per position of a stream, with or without the drafting head.
     pub fn bytes_per_position(c: &Config, kv: KvFormats, head: bool) -> usize {
-        (c.attention_layers() + usize::from(head)) * c.heads.kv * kv.row_bytes()
+        (c.attention_layers() + usize::from(head)) * c.heads.kv * kv.row_bytes() + PLACE * F32
     }
 
     /// Bytes of a stream's recurrent state.

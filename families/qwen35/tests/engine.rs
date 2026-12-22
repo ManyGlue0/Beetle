@@ -2,7 +2,7 @@
 //! same. And the family's own kernels against plain arithmetic.
 
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use half::f16;
 use monopoly_core::sampling::Rng;
@@ -10,7 +10,7 @@ use monopoly_core::{Gguf, Header, Sampling, Value, Writer, codecs};
 use monopoly_cuda::ops::Q8Buf;
 use monopoly_cuda::{Limits, args};
 use monopoly_qwen35::{Engine, Options, Qwen35};
-use monopoly_runtime::{Family, Free, Input, Model, Row};
+use monopoly_runtime::{Family, Free, Image, ImageReader, Input, Model, Placed, Row};
 
 const D: usize = 384;
 const HEADS: usize = 4;
@@ -21,6 +21,9 @@ const FF: usize = 640;
 /// The fourth has attention. The drafting head comes after them.
 const LAYERS: usize = 5;
 const VOCAB: usize = 288;
+/// Tokens that are not in the random texts.
+const THINK: usize = 286;
+const IMAGE: usize = 287;
 
 struct Build {
     file: Writer,
@@ -93,6 +96,8 @@ fn write(mixed: bool) -> PathBuf {
     let mut other = 255u32;
     let mut token = |i: usize| match i {
         33..=126 | 161..=172 | 174..=255 => char::from_u32(i as u32).unwrap().to_string(),
+        THINK => "<think>".into(),
+        IMAGE => "<|image_pad|>".into(),
         256.. => format!("<{i}>"),
         _ => {
             other += 1;
@@ -164,7 +169,7 @@ fn load(mixed: bool, options: Options) -> Engine {
 
 fn text(n: usize, seed: u64) -> Vec<u32> {
     let mut rng = Rng::new(seed);
-    (0..n).map(|_| (rng.uniform() * VOCAB as f64) as u32).collect()
+    (0..n).map(|_| (rng.uniform() * VOCAB as f64) as u32 % THINK as u32).collect()
 }
 
 fn input(tokens: &[u32]) -> Input {
@@ -323,6 +328,97 @@ fn prompts_go_on_from_what_is_known() {
     assert!(small.begin(GREEDY, &input(&other), true, &mut |n| n < 32).unwrap().is_none());
     assert_eq!(small.tokens(0), &other[..32]);
     assert_eq!(begin(&mut small, 0, &other).0, 32);
+}
+
+/// A prompt ends with the start of the reasoning, which the next one need not have: it goes on from before that.
+#[test]
+fn conversations_go_on_without_the_reasoning() {
+    let _alone = alone();
+    for drafts in [0, 2] {
+        let mut e = load(false, Options { chunk: Some(16), drafts: Some(drafts), ..Options::default() });
+        let (question, more) = (text(40, 11), text(20, 12));
+        let first = [&question[..], &[THINK as u32, 10]].concat();
+        let second = [&question[..], &more, &[THINK as u32, 10]].concat();
+        begin(&mut e, 0, &second);
+        let (fresh, after) = (e.logits().unwrap(), go_on(&mut e, 0, 10));
+        begin(&mut e, 0, &[1]);
+
+        assert_eq!(begin(&mut e, 0, &first).0, 0);
+        go_on(&mut e, 0, 10);
+        // the prompt again, and the next one
+        assert_eq!(begin(&mut e, 0, &first).0, 40);
+        go_on(&mut e, 0, 10);
+        assert_eq!(begin(&mut e, 0, &second).0, 40);
+        assert!(apart(&fresh, &e.logits().unwrap()) < ROUNDING);
+        assert_eq!(go_on(&mut e, 0, 10), after);
+        // the copy is now further on, with all of the question
+        assert_eq!(e.reusable(0, &input(&[&second[..60], &[3, 4]].concat())), 60);
+    }
+}
+
+fn picture(width: usize, height: usize, seed: u64) -> Image {
+    let mut rng = Rng::new(seed);
+    Image { width, height, rgb: (0..3 * width * height).map(|_| (rng.uniform() * 256.0) as u8).collect() }
+}
+
+/// Images over several chunks, in several streams, kept for the next prompt, and forgotten.
+#[test]
+fn images_in_prompts() {
+    let _alone = alone();
+    let encoder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("small-qwen35-vision.gguf");
+    monopoly_vision::tiny::write(&encoder, D).unwrap();
+    let load = |chunk, streams, drafts| {
+        let images = Some(encoder.clone());
+        load(false, Options { images, chunk: Some(chunk), streams, drafts: Some(drafts), ..Options::default() })
+    };
+    let mut e = load(64, 1, 0);
+    let words = text(60, 13);
+    let (one, other) = (picture(160, 96, 1), picture(160, 96, 2));
+    let reader = e.images().unwrap().clone();
+    let around = |before: &[u32], image: &Image, after: &[u32]| {
+        let image = Arc::new(reader.prepare(image));
+        let tokens = [before, &vec![IMAGE as u32; image.tokens()], after].concat();
+        Input { tokens, images: vec![Placed { first: before.len(), image }] }
+    };
+    let ask = |e: &mut Engine, stream: usize, input: &Input| {
+        let begun = e.begin(Row { stream, ..GREEDY }, input, true, &mut |_| true).unwrap().unwrap();
+        (begun.reused, begun.token, e.logits().unwrap())
+    };
+    let first = around(&words[..30], &one, &words[30..]);
+    assert_eq!(first.len(), 75);
+    let (_, token, want) = ask(&mut e, 0, &first);
+    let written = [vec![token], go_on(&mut e, 0, 12)].concat();
+    for chunk in [7, 33] {
+        assert!(apart(&want, &ask(&mut load(chunk, 1, 0), 0, &first).2) < ROUNDING, "chunks of {chunk}");
+    }
+    // the next prompt has another image
+    let mut longer = first.clone();
+    longer.extend(written[..12].to_vec().into());
+    longer.extend(around(&words[..3], &other, &words[..9]));
+    let (reused, _, after) = ask(&mut e, 0, &longer);
+    assert_eq!(reused, 75 + 12);
+    assert!(apart(&after, &ask(&mut load(64, 1, 0), 0, &longer).2) < ROUNDING);
+    // another image in the same place
+    let changed = around(&words[..30], &other, &words[30..]);
+    assert_eq!(e.reusable(0, &changed), 0);
+    let near = [&one, &other].map(|image| ask(&mut e, 0, &around(&words[..30], image, &words[..1])).2);
+    assert!(apart(&near[0], &near[1]) > 2.0 * ROUNDING);
+    // text alone, as if there had never been an image
+    let alone = ask(&mut load(64, 1, 0), 0, &input(&words)).2;
+    assert_eq!(ask(&mut e, 0, &input(&words)).2, alone);
+
+    // drafts, and streams with images of their own
+    let mut drafting = load(64, 2, 2);
+    ask(&mut drafting, 0, &first);
+    ask(&mut drafting, 1, &changed);
+    assert_eq!(go_on(&mut drafting, 0, 12), written[1..]);
+    ask(&mut e, 0, &changed);
+    let other_text = go_on(&mut e, 0, 12);
+    assert_eq!(go_on(&mut drafting, 1, 12), other_text);
+
+    let mut wrong = first.clone();
+    wrong.images[0].first += 1;
+    assert!(e.begin(GREEDY, &wrong, true, &mut |_| true).is_err());
 }
 
 /// The text a prompt leads to without drafts: `n` tokens.

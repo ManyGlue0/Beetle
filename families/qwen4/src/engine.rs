@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
@@ -14,6 +14,7 @@ use monopoly_cuda::sampler::Sampler;
 use monopoly_cuda::{DevBuf, Gpu, Graph, Limits};
 use monopoly_runtime::{Footprint, Free, ImageRows, Place, Placed, Plan, Wishes};
 use monopoly_store::Profile;
+use monopoly_vision::{Reader, Vision};
 
 use crate::chat::Chat;
 use crate::config::Config;
@@ -23,7 +24,6 @@ use crate::offload::{self, CPU_TOKENS, Offload};
 use crate::pass::{Pass, Tokens};
 use crate::state::{Scratch, Shape, State};
 use crate::stream::Stream;
-use crate::vision::{Reader, Vision};
 use crate::weights::{EMBEDDINGS, ENGRAM_TABLE, EXPERTS, Weights, expert_bytes, vram_bytes};
 
 const MIB: usize = 1 << 20;
@@ -221,11 +221,18 @@ fn footprint<'a>(model: &'a Header, cfg: &'a Config, options: &Options) -> Resul
 /// How a model is loaded with so much free memory.
 pub(crate) fn plan(model: &Header, cfg: &Config, options: &Options, free: Free) -> Result<Plan> {
     let images = match &options.images {
-        Some(path) => Header::read(path)?.tensors.iter().map(|t| t.n_bytes as usize).sum(),
+        Some(path) => monopoly_vision::vram_bytes(path)?,
         None => 0,
     };
     let vram = free.vram.min(options.vram.unwrap_or(usize::MAX)).saturating_sub(images);
     footprint(model, cfg, options)?.plan(&options.wishes(cfg), Free { vram, ..free })
+}
+
+/// The image encoder in a file, for a model.
+pub(crate) fn encoder(gpu: &Gpu, path: &Path, cfg: &Config) -> Result<Vision> {
+    let placeholder = cfg.engram.as_ref().map_or(0, |e| e.image_token);
+    ensure!(placeholder != 0, "the model does not say which token stands for an image");
+    Vision::load(gpu, path, placeholder, cfg.n_embd)
 }
 
 impl Engine {
@@ -239,7 +246,7 @@ impl Engine {
         let gpu = crate::gpu(limits)?;
         // On Windows an allocation past the VRAM does not fail but moves memory to RAM, and everything gets slow.
         let free = || Ok::<_, anyhow::Error>(gpu.free_vram()?.min(gpu.vram().remaining()));
-        let vision = options.images.as_ref().map(|path| Vision::load(&gpu, path, &cfg)).transpose()?;
+        let vision = options.images.as_ref().map(|path| encoder(&gpu, path, &cfg)).transpose()?;
         gpu.sync()?;
         let footprint = footprint(&model, &cfg, options)?;
         let free_now = Free { vram: free()?, ram: monopoly_cpu::free_ram() };
@@ -614,16 +621,14 @@ impl Engine {
 
     /// The embeddings of the images of a prompt that are not wholly within its first `known` tokens.
     pub(crate) fn encode_images(&mut self, images: &[Placed], known: usize) -> Result<Vec<ImageRows>> {
-        let new = images.iter().filter(|p| p.first + p.image.tokens() > known);
-        if new.clone().next().is_none() {
+        if images.iter().all(|p| p.first + p.image.tokens() <= known) {
             return Ok(Vec::new());
         }
         let vision = self.vision.as_ref().context("the model was loaded without its image encoder")?;
         // the encoder's scratch takes the place of the one for chunks
         self.batch = None;
         self.gpu.sync()?;
-        let encode = |p: &Placed| Ok(ImageRows { first: p.first, values: vision.encode(&self.gpu, &p.image)? });
-        let rows = new.map(encode).collect::<Result<_>>()?;
+        let rows = vision.encode_new(&self.gpu, images, known)?;
         self.gpu.sync()?;
         Ok(rows)
     }

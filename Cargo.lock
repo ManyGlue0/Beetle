@@ -1168,6 +1168,7 @@ dependencies = [
  "monopoly-cuda",
  "monopoly-nvcc",
  "monopoly-runtime",
+ "monopoly-vision",
  "serde_json",
 ]
 
@@ -1182,6 +1183,7 @@ dependencies = [
  "monopoly-nvcc",
  "monopoly-runtime",
  "monopoly-store",
+ "monopoly-vision",
  "serde_json",
 ]
 
@@ -1232,6 +1234,17 @@ dependencies = [
  "monopoly-runtime",
  "parquet",
  "serde_json",
+]
+
+[[package]]
+name = "monopoly-vision"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "monopoly-core",
+ "monopoly-cuda",
+ "monopoly-nvcc",
+ "monopoly-runtime",
 ]
 
 [[package]]

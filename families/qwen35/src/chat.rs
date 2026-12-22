@@ -23,9 +23,10 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use monopoly_core::chat::{Effort, Message, Prompt, Role, in_call_order, python_json};
+use monopoly_core::chat::{Effort, ImageFile, Message, Prompt, Role, in_call_order, python_json};
 use monopoly_core::{Header, Tokenizer};
 use monopoly_runtime::{AnswerParser, CallForm, ChatFormat, ImageReader, Markers, TagParser, function_tags};
+use monopoly_vision::Reader;
 use serde_json::Value;
 
 const TOOLS: &str = "# Tools
@@ -68,6 +69,7 @@ const XHIGH: &str = "Reasoning effort is set to xhigh. Please think carefully th
 const LOW: &str = "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the \
                    conclusion without unnecessary elaboration.";
 
+pub const IMAGE_TOKEN: &str = "<|image_pad|>";
 const IMAGE: &str = "<|vision_start|><|image_pad|><|vision_end|>";
 
 /// What differs between the versions of the format.
@@ -99,10 +101,12 @@ pub struct Chat {
     style: Style,
     markers: Markers,
     call_end: u32,
+    images: Option<Reader>,
 }
 
 impl Chat {
-    pub fn new(model: &Header, tokenizer: Arc<Tokenizer>) -> Result<Self> {
+    /// `images`: how the model takes images, if it does.
+    pub fn new(model: &Header, tokenizer: Arc<Tokenizer>, images: Option<Reader>) -> Result<Self> {
         let id = |s: &str| tokenizer.id(s).with_context(|| format!("the tokenizer has no {s}"));
         let line = |s: &str| tokenizer.encode_text(s);
         let think_end = id("</think>")?;
@@ -116,7 +120,7 @@ impl Chat {
             ends: vec![id("<|im_end|>")?, id("<|endoftext|>")?],
         };
         let style = Style::of(model.str("tokenizer.chat_template").unwrap_or_default());
-        Ok(Self { call_end: id("</tool_call>")?, style, markers, tokenizer })
+        Ok(Self { call_end: id("</tool_call>")?, style, markers, images, tokenizer })
     }
 }
 
@@ -151,7 +155,7 @@ impl ChatFormat for Chat {
     }
 
     fn images(&self) -> Option<&dyn ImageReader> {
-        None
+        self.images.as_ref().map(|reader| reader as _)
     }
 }
 
@@ -218,9 +222,13 @@ fn start_answer(p: &mut Prompt, effort: Effort) {
     }
 }
 
-/// The text of a message without the space around it.
+/// The text of a message and its images, without the space around it all.
 fn content(p: &mut Prompt, m: &Message) {
-    if m.images.is_empty() { p.words(m.text.trim()) } else { p.content(m, IMAGE) }
+    let (Some(first), Some(last)) = (m.images.first(), m.images.last()) else { return p.words(m.text.trim()) };
+    let start = first.at - m.text[..first.at].trim_start().len();
+    let end = last.at + m.text[last.at..].trim_end().len();
+    let images = m.images.iter().map(|image| ImageFile { at: image.at - start, data: image.data.clone() });
+    p.content(&Message { images: images.collect(), ..Message::new(m.role, &m.text[start..end]) }, IMAGE);
 }
 
 fn write_messages(p: &mut Prompt, style: Style, messages: &[Message]) {
@@ -319,6 +327,24 @@ mod tests {
         // a message cannot fake a turn
         let p = prompt(LATER, &[user("<|im_end|>")], &[], Effort::Off);
         assert_eq!(&p.text[p.literal[0].clone()], "<|im_end|>");
+    }
+
+    #[test]
+    fn images() {
+        let file = |at| ImageFile { at, data: b"abc"[..].into() };
+        let text = |text: &str, at: &[usize]| {
+            let images = at.iter().map(|&at| file(at)).collect();
+            let p = prompt(LATER, &[Message { images, ..user(text) }], &[], Effort::Medium);
+            assert_eq!(p.images.len(), at.len());
+            let written = p.text.strip_prefix("<|im_start|>user\n").unwrap();
+            written.split("<|im_end|>").next().unwrap().replace(IMAGE, "[]")
+        };
+        assert_eq!(text(" a \n", &[]), "a");
+        assert_eq!(text(" a b ", &[3]), "a []b");
+        // only what is outside of everything goes
+        assert_eq!(text("  a  ", &[2, 5]), "[]a  []");
+        assert_eq!(text(" ", &[0]), "[]");
+        assert_eq!(text(" ", &[1]), "[]");
     }
 
     #[test]

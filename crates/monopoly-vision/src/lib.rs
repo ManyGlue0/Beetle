@@ -1,4 +1,4 @@
-//! The image encoder: a vision transformer (Qwen3-VL's) in a GGUF file of its own, the "mmproj".
+//! The image encoder of the Qwen families: a vision transformer (Qwen3-VL's) in a GGUF file of its own, the "mmproj".
 //!
 //! An image is cut into patches of 16 x 16 pixels. Each becomes a row of values, which gets a learned embedding of its
 //! place and goes through blocks of attention over all patches and an MLP. In the end every 2 x 2 patches are joined
@@ -8,12 +8,21 @@ use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use monopoly_core::codecs::{self, F32};
-use monopoly_core::{Gguf, Value};
+use monopoly_core::{Gguf, Header, Value};
 use monopoly_cuda::ops::{self, Matrix, Rows};
 use monopoly_cuda::{DevBuf, Gpu, args, as_bytes};
-use monopoly_runtime::{Image, ImageReader, Prepared, Span};
+use monopoly_runtime::{Image, ImageEncoder, ImageReader, ImageRows, Placed, Prepared, Span};
 
-use crate::config::Config;
+#[doc(hidden)]
+pub mod tiny;
+
+// KERNELS
+include!(concat!(env!("OUT_DIR"), "/kernels.rs"));
+
+/// The kernels a family that uses the encoder opens its `Gpu` with, besides its own.
+pub fn kernels() -> &'static [&'static [&'static [u8]]] {
+    KERNELS
+}
 
 /// Patches along each side of a token.
 const MERGE: usize = 2;
@@ -122,7 +131,7 @@ pub struct Vision {
     pub reader: Reader,
 }
 
-/// What `qw_vit_bias` applies after it added the bias.
+/// What `vit_bias` applies after it added the bias.
 #[derive(Clone, Copy)]
 enum Activation {
     None = 0,
@@ -168,14 +177,20 @@ impl Loader<'_> {
     }
 }
 
+/// VRAM for the weights of the encoder in a file.
+pub fn vram_bytes(path: &Path) -> Result<usize> {
+    Ok(Header::read(path)?.tensors.iter().map(|t| t.n_bytes as usize).sum())
+}
+
 impl Vision {
-    /// Load the encoder for a text model.
-    pub fn load(gpu: &Gpu, path: &Path, text: &Config) -> Result<Self> {
+    /// Load the encoder for a text model with embeddings of `width` values, where the token `placeholder` stands for a
+    /// part of an image.
+    pub fn load(gpu: &Gpu, path: &Path, placeholder: u32, width: usize) -> Result<Self> {
         let model = Gguf::open(path)?;
         let file = path.display();
         ensure!(model.arch()? == "clip", "{file} is not an image encoder");
         let kind = model.str("clip.projector_type")?;
-        ensure!(kind == "qwen3vl_merger", "{file}: an image encoder of type `{kind}`, which Qwen4 does not have");
+        ensure!(kind == "qwen3vl_merger", "{file}: an image encoder of type `{kind}` and not `qwen3vl_merger`");
         let u = |key: &str| model.u64(&format!("clip.vision.{key}")).map(|v| v as usize);
         let layers = model.get("clip.vision.is_deepstack_layers").and_then(Value::as_arr).unwrap_or(&[]);
         ensure!(layers.iter().all(|v| v.as_u64() == Some(0)), "{file}: an encoder with outputs from inner layers");
@@ -187,8 +202,6 @@ impl Vision {
         ensure!([64, 72].contains(&head), "{file}: heads of {head} values, and there are kernels for 64 and 72");
         let hidden = u("feed_forward_length")?;
         let hidden_row = hidden.next_multiple_of(32);
-        let placeholder = text.engram.as_ref().map_or(0, |e| e.image_token);
-        ensure!(placeholder != 0, "the model does not say which token stands for an image");
 
         let three = |key: &str| -> Result<[f32; 3]> {
             let values = model.arr(&format!("clip.vision.{key}"))?.iter();
@@ -233,7 +246,7 @@ impl Vision {
             grid,
             blocks: (0..u("block_count")?).map(block).collect::<Result<_>>()?,
             norm: load.norm("v.post_ln", d)?,
-            merge: [load.linear("mm.0", joined, joined, joined)?, load.linear("mm.2", joined, joined, text.n_embd)?],
+            merge: [load.linear("mm.0", joined, joined, joined)?, load.linear("mm.2", joined, joined, width)?],
             frequencies: gpu.upload(&frequencies)?,
             patch_side,
             d,
@@ -243,6 +256,12 @@ impl Vision {
             epsilon: model.f64("clip.vision.attention.layer_norm_epsilon").unwrap_or(1e-6) as f32,
             reader,
         })
+    }
+
+    /// The embeddings of the images of a prompt that are not wholly within its first `known` tokens.
+    pub fn encode_new(&self, gpu: &Gpu, images: &[Placed], known: usize) -> Result<Vec<ImageRows>> {
+        let new = images.iter().filter(|p| p.first + p.image.tokens() > known);
+        new.map(|p| Ok(ImageRows { first: p.first, values: self.encode(gpu, &p.image)? })).collect()
     }
 
     /// The embeddings of an image's tokens, one after the other.
@@ -258,12 +277,12 @@ impl Vision {
         let product = |l: &Linear, x: Rows, y: Rows, t: usize| ops::matmul_float(gpu, &l.w, x, y, t, None);
         // out = f(y + bias) + add
         let bias = |l: &Linear, n: usize, t: usize, y: Rows, f: Activation, add: u64, out: u64| {
-            gpu.launch("qw_vit_bias", (n.div_ceil(256), t), 256, args![
+            gpu.launch("vit_bias", (n.div_ceil(256), t), 256, args![
                 y.ptr, y.stride as i32, n as i32, l.bias.ptr, f as i32, add, out,
             ])
         };
         let norm = |norm: &Norm, x: &DevBuf, y: &DevBuf| {
-            gpu.launch("qw_vit_norm", n, 256, args![
+            gpu.launch("vit_norm", n, 256, args![
                 x.ptr, norm.w.ptr, norm.bias.ptr, y.ptr, d as i32, self.epsilon,
             ])
         };
@@ -271,12 +290,12 @@ impl Vision {
         let x = alloc(n * d)?;
         {
             let (pixels, patches) = (gpu.upload(&image.pixels)?, alloc(n * self.patch.w.k)?);
-            gpu.launch("qw_vit_patch", n, 256, args![
+            gpu.launch("vit_patch", n, 256, args![
                 pixels.ptr, image.width as i32, image.height as i32, side as i32, patches.ptr,
             ])?;
             product(&self.patch, row(&patches, self.patch.w.k), row(&x, d), n)?;
         }
-        gpu.launch("qw_vit_pos", n, 256, args![
+        gpu.launch("vit_pos", n, 256, args![
             x.ptr, self.patch.bias.ptr, self.places.ptr, self.grid as i32, rows as i32, columns as i32, d as i32,
         ])?;
 
@@ -285,11 +304,11 @@ impl Vision {
             let (qkv, out) = (alloc(n * 3 * d)?, alloc(n * d)?);
             let hidden = alloc(MLP_ROWS.min(n) * self.hidden_row)?;
             let head = d / self.heads;
-            let attention = format!("qw_vit_attn_{head}");
+            let attention = format!("vit_attn_{head}");
             for b in &self.blocks {
                 norm(&b.norm_attention, &x, &y)?;
                 product(&b.qkv, row(&y, d), row(&qkv, 3 * d), n)?;
-                gpu.launch("qw_vit_qkv", n, 256, args![
+                gpu.launch("vit_qkv", n, 256, args![
                     qkv.ptr, b.qkv.bias.ptr, d as i32, head as i32, columns as i32, self.frequencies.ptr,
                 ])?;
                 gpu.launch(&attention, (n.div_ceil(128), self.heads), 128, args![
@@ -324,10 +343,32 @@ impl Vision {
     }
 }
 
-/// The part of the rope table that depends on the images, as `mrope_pos` in `kernels/rope.cuh` reads it: a header, and
+/// An encoder alone on the GPU.
+pub struct Encoder {
+    pub vision: Vision,
+    pub gpu: Gpu,
+}
+
+impl ImageEncoder for Encoder {
+    fn reader(&self) -> &dyn ImageReader {
+        &self.vision.reader
+    }
+
+    fn encode(&self, image: &Prepared) -> Result<Vec<f32>> {
+        self.vision.encode(&self.gpu, image)
+    }
+}
+
+/// Say where the images of a stream are, of which some were known already if there are any. `table` is the stream's
+/// `rope_table` for `n_rot` values, followed by room for 3 more per position.
+pub fn place_images(gpu: &Gpu, table: u64, n_rot: usize, images: &[Span]) -> Result<()> {
+    gpu.write(table + (n_rot * 4) as u64, &rope_places(images))
+}
+
+/// The part of the rope table that depends on the images, as the shared kernels' `mrope_pos` reads it: a header, and
 /// a (time, height, width) for each position up to the end of the last image. In an image the time stands still, and
 /// the text after it goes on as if it had been as long as its longer side.
-pub fn rope_places(images: &[Span]) -> Vec<i32> {
+fn rope_places(images: &[Span]) -> Vec<i32> {
     let (mut places, mut skipped) = (Vec::new(), 0);
     for image in images {
         let next = places.len() / 3;

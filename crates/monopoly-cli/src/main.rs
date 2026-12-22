@@ -222,8 +222,8 @@ struct Special {
     /// Qwen4, Inkling: layers whose experts stay in RAM, for the CPU to compute; as few as needed if not given
     #[arg(long)]
     cpu_layers: Option<usize>,
-    /// Qwen4, Inkling: take images too, with the encoder in this file (mmproj-*.gguf); the one beside the model if none
-    /// is named
+    /// Qwen4, Qwen3.5, Inkling: take images too, with the encoder in this file (mmproj-*.gguf); the one beside the model
+    /// if none is named
     #[arg(long, value_name = "FILE", num_args = 0..=1, require_equals = true)]
     images: Option<Option<PathBuf>>,
     /// Inkling: the model that guesses tokens, a DSpark file (dspark-*.gguf) or the folder of a DFlash2; the one beside

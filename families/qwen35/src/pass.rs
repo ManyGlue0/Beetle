@@ -9,6 +9,7 @@ use anyhow::Result;
 use monopoly_cuda::gated::{self, Attention, Cache, Cells, DeltaState, Places, Step};
 use monopoly_cuda::ops;
 use monopoly_cuda::{DevBuf, Gpu, args};
+use monopoly_runtime::ImageRows;
 
 use crate::config::Config;
 use crate::engine::SHORT;
@@ -25,6 +26,8 @@ pub struct Pass<'a> {
     /// Tokens.
     pub t: usize,
     pub rows: Tokens<'a>,
+    /// The images of the stream; only those among the tokens matter.
+    pub images: &'a [ImageRows],
 }
 
 /// Which tokens a pass is over.
@@ -60,10 +63,18 @@ impl Pass<'_> {
         }
     }
 
+    /// The embeddings of `b.tokens`, in `b.h`.
+    fn embed(&self) -> Result<()> {
+        let (b, d) = (self.b, self.cfg.n_embd);
+        ops::gather_rows(self.gpu, self.weights.embeddings(), b.tokens.ptr, self.t, b.h.ptr)?;
+        let Tokens::Next { first: Some(start), .. } = self.rows else { return Ok(()) };
+        let mut images = self.images.iter().filter_map(|image| image.within(start, self.t, d));
+        images.try_for_each(|(row, values)| self.gpu.write(at(&b.h, row * d), values))
+    }
+
     /// The tokens in `b.tokens` through all layers. The last output is then pending.
     pub fn layers(&self) -> Result<()> {
-        let b = self.b;
-        ops::gather_rows(self.gpu, self.weights.embeddings(), b.tokens.ptr, self.t, b.h.ptr)?;
+        self.embed()?;
         self.spans()?;
         let mut slots = match self.rows {
             Tokens::Next { slots: Some(slots), .. } if self.t > 1 => slots.pieces.chunks(2),
@@ -89,7 +100,7 @@ impl Pass<'_> {
     pub fn head(&self, head: &Head, before: u64, states: u64) -> Result<()> {
         let (b, d) = (self.b, self.cfg.n_embd);
         let (state, _) = self.state.head.as_ref().expect("no state for the drafting head");
-        ops::gather_rows(self.gpu, self.weights.embeddings(), b.tokens.ptr, self.t, b.h.ptr)?;
+        self.embed()?;
         let q = b.q8.q8();
         self.gpu.launch("q35_head_input", (2, self.t), 1024, args![
             b.h.ptr, before, states, head.norm_embedding.ptr, head.norm_state.ptr, q.values, q.scales, d as i32,

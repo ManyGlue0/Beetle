@@ -1,21 +1,27 @@
 //! What the streams do: read a prompt, reusing what they know of it, and write on, alone or together.
 //!
 //! Most of a stream's state is per position, and a prefix of it stays valid. The recurrent part cannot be rewound, so a
-//! copy of it is kept after each prompt. A later prompt goes on from the last token, if it starts with everything read
-//! so far, or from that copy: in a chat the last answer often comes back a little different from how it was written.
+//! copy of it is kept for each prompt. A later prompt goes on from the last token, if it starts with everything read so
+//! far, or from that copy. In a chat the last answer often comes back without its reasoning, or a little different from
+//! how it was written, so the copy is of the state before the reasoning starts, at the end of the prompt.
 
 use anyhow::{Context, Result, ensure};
 use monopoly_core::sampling::sample_allowed;
 use monopoly_cuda::DevBuf;
-use monopoly_runtime::{Begun, Drafted, Input, Model, Pace, Rarity, Row};
+use monopoly_runtime::{Begun, Drafted, Input, Model, Pace, Rarity, Row, Span};
 
 use crate::engine::{Engine, Work};
 use crate::pass::Tokens;
+
+/// How far from the end of a prompt the reasoning can start: what an answer without any begins with is longer.
+const START: usize = 8;
 
 #[derive(Default)]
 pub struct Stream {
     /// The tokens read.
     pub tokens: Vec<u32>,
+    /// The images among them. When reading was stopped, some can be past the last token.
+    images: Vec<Span>,
     /// The token given last, which is not read yet.
     pub next: Option<u32>,
     /// The pass over that one and so many drafts after it has been started; 0: none.
@@ -35,6 +41,9 @@ impl Engine {
         let state = &mut self.streams[stream];
         state.tokens.clear();
         (state.next, state.copied) = (None, 0);
+        if !std::mem::take(&mut state.images).is_empty() {
+            self.state.place_images(&self.gpu, &self.cfg, stream, &[])?;
+        }
         self.leave_step();
         // positions not written yet are never read, so only the recurrent state is cleared
         self.changing(stream).into_iter().try_for_each(|(piece, bytes)| self.gpu.clear_at(piece, bytes))
@@ -90,7 +99,8 @@ impl Engine {
 
     /// Whether the first `n` tokens of a stream, of which there are some, are the first ones of `prompt`.
     fn agrees(&self, stream: usize, n: usize, prompt: &Input) -> bool {
-        n > 0 && prompt.tokens.starts_with(&self.streams[stream].tokens[..n])
+        let Stream { tokens, images, .. } = &self.streams[stream];
+        n > 0 && prompt.starts_with(&tokens[..n], images)
     }
 
     /// Whether a stream can go on from its last token to `prompt`.
@@ -98,6 +108,14 @@ impl Engine {
         let n = self.streams[stream].tokens.len();
         // with nothing left to read, the logits must be there
         self.agrees(stream, n, prompt) && (n < prompt.len() || self.logits_of == Some((stream, n)))
+    }
+
+    /// How many tokens of a prompt the ones that go on from it will have too.
+    fn stays(&self, prompt: &Input) -> usize {
+        let tokens = &prompt.tokens;
+        let from = tokens.len().saturating_sub(START).max(1);
+        let think = (from..tokens.len()).rfind(|&i| Some(tokens[i]) == self.think);
+        think.unwrap_or(tokens.len())
     }
 
     /// Bring a stream to a prefix of `prompt`, the longest it still knows. Returns its length.
@@ -123,11 +141,26 @@ impl Engine {
     ) -> Result<Option<Begun>> {
         let s = row.stream;
         let reused = self.rewind(s, prompt)?;
-        if reused < prompt.len() && !self.prefill(s, &prompt.tokens[reused..], &mut |n| reading(reused + n))? {
-            return Ok(None);
+        let images: Vec<Span> = prompt.spans().collect();
+        if self.streams[s].images != images {
+            self.state.place_images(&self.gpu, &self.cfg, s, &images)?;
+            self.streams[s].images = images;
         }
-        if keep && self.streams[s].copied != prompt.len() {
-            self.save(s)?;
+        if reused < prompt.len() {
+            let rows = self.encode_images(&prompt.images, reused)?;
+            let stays = if keep { self.stays(prompt) } else { prompt.len() };
+            for part in [reused..stays, reused.max(stays)..prompt.len()] {
+                let first = part.start;
+                if part.is_empty() {
+                    continue;
+                }
+                if !self.prefill_with(s, &prompt.tokens[part], &rows, &mut |n| reading(first + n))? {
+                    return Ok(None);
+                }
+                if keep && self.streams[s].tokens.len() == stays {
+                    self.save(s)?;
+                }
+            }
         }
         let token = self.choose(s, row.sampling, row.allowed)?;
         let stream = &mut self.streams[s];
@@ -222,9 +255,9 @@ impl Model for Engine {
         let s = row.stream;
         ensure!(s < self.streams.len(), "there is no stream {s}");
         ensure!(!prompt.is_empty(), "an empty prompt");
-        ensure!(prompt.images.is_empty(), "this model was loaded without images");
         let context = self.state.positions;
         ensure!(prompt.len() <= context, "the prompt has {} tokens and the context {context}", prompt.len());
+        prompt.check_images(self.images().map(|reader| reader as _))?;
         self.settle(s)?;
         self.streams[s].next = None;
         self.try_begin(row, prompt, keep, reading)

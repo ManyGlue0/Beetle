@@ -1,11 +1,13 @@
 //! The family as the programs see it.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
 use monopoly_core::{Gguf, Header, Tokenizer};
-use monopoly_cuda::Gpu;
-use monopoly_runtime::{ChatFormat, Family, Free, Plan};
+use monopoly_cuda::{Gpu, Limits};
+use monopoly_runtime::{ChatFormat, Family, Free, ImageEncoder, Plan};
+use monopoly_vision::Encoder;
 
 use crate::chat::Chat;
 use crate::config::{ARCHITECTURE, Config};
@@ -23,7 +25,7 @@ impl Family for Qwen35 {
     }
 
     fn options(&self) -> &[&str] {
-        &["kv", "no-record"]
+        &["kv", "images", "no-record"]
     }
 
     fn plan(&self, model: &Header, options: &monopoly_runtime::Options, free: Free) -> Result<Plan> {
@@ -40,7 +42,14 @@ impl Family for Qwen35 {
     }
 
     fn chat(&self, model: &Header, tokenizer: Arc<Tokenizer>) -> Result<Arc<dyn ChatFormat>> {
-        Ok(Arc::new(Chat::new(model, tokenizer)?))
+        Ok(Arc::new(Chat::new(model, tokenizer, None)?))
+    }
+
+    fn image_encoder(&self, model: &Header, encoder: &Path) -> Result<Box<dyn ImageEncoder>> {
+        let (cfg, tokenizer) = (Config::from_gguf(model)?, Tokenizer::from_gguf(model)?);
+        let gpu = crate::gpu(Limits::default())?;
+        let vision = crate::engine::encoder(&gpu, encoder, &cfg, &tokenizer)?;
+        Ok(Box::new(Encoder { vision, gpu }))
     }
 }
 
@@ -52,6 +61,7 @@ fn from(options: &monopoly_runtime::Options) -> Result<Options> {
         streams: options.streams,
         chunk: options.chunk,
         drafts: options.draft,
+        images: options.images.clone(),
         vram: options.vram,
         record: !options.no_record,
     })
@@ -79,7 +89,8 @@ impl monopoly_runtime::Engine for Engine {
     }
 
     fn summary(&self) -> String {
-        format!("{} KV cache", self.state.kv)
+        let images = if self.images().is_some() { ", takes images" } else { "" };
+        format!("{} KV cache{images}", self.state.kv)
     }
 
     fn reset(&mut self, stream: usize) -> Result<()> {

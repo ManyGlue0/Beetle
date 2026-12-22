@@ -12,7 +12,7 @@ __device__ __forceinline__ void vit_yx(int r, int wp, int& y, int& x) {
 
 // pix [3][H][W] (normalized) -> rows of 3 * ps * ps values (channel, ky, kx; kx fastest: the conv weight's layout).
 // Grid N patches, 256 threads.
-MP_KERNEL void qw_vit_patch(const float* __restrict__ pix, int W, int H, int ps, float* __restrict__ out) {
+MP_KERNEL void vit_patch(const float* __restrict__ pix, int W, int H, int ps, float* __restrict__ out) {
     const int r = blockIdx.x, kk = ps * ps, n = 3 * kk;
     int py, px;
     vit_yx(r, W / ps, py, px);
@@ -24,7 +24,7 @@ MP_KERNEL void qw_vit_patch(const float* __restrict__ pix, int W, int H, int ps,
 
 // x[r] += bias + the learned position embedding (side x side rows of D, row y * side + x) bilinearly resampled to
 // hp x wp patches with aligned corners. Grid N, 256 threads.
-MP_KERNEL void qw_vit_pos(float* __restrict__ x, const float* __restrict__ bias, const float* __restrict__ pe, int side, int hp, int wp, int D) {
+MP_KERNEL void vit_pos(float* __restrict__ x, const float* __restrict__ bias, const float* __restrict__ pe, int side, int hp, int wp, int D) {
     const int r = blockIdx.x;
     int py, px;
     vit_yx(r, wp, py, px);
@@ -41,7 +41,7 @@ MP_KERNEL void qw_vit_pos(float* __restrict__ x, const float* __restrict__ bias,
 }
 
 // y[r] = LayerNorm(x[r]) * w + b over D values. Grid N, 256 threads.
-MP_KERNEL void qw_vit_norm(const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ b, float* __restrict__ y, int D, float eps) {
+MP_KERNEL void vit_norm(const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ b, float* __restrict__ y, int D, float eps) {
     const float* xr = x + (size_t)blockIdx.x * D;
     float s = 0.0f;
     for (int i = threadIdx.x; i < D; i += blockDim.x) s += xr[i];
@@ -62,7 +62,7 @@ __device__ __forceinline__ float gelu_erf(float x) { return 0.5f * x * (1.0f + e
 
 // out[t][c] = act(y[t][c] + b[c]) (+ res[t][c]) for c < n: act 0 none, 1 GELU (tanh), 2 GELU (erf). Rows ld apart
 // (y, res and out alike; out may be y or res). Grid (ceil(n / 256), T), 256 threads.
-MP_KERNEL void qw_vit_bias(const float* y, int ld, int n, const float* __restrict__ b, int act, const float* res, float* out) {
+MP_KERNEL void vit_bias(const float* y, int ld, int n, const float* __restrict__ b, int act, const float* res, float* out) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= n) return;
     const size_t o = (size_t)blockIdx.y * ld + c;
@@ -75,7 +75,7 @@ MP_KERNEL void qw_vit_bias(const float* y, int ld, int n, const float* __restric
 
 // qkv [N][3 D] += bias, then the 2D rope on q and k (heads of hd values; pairs (i, i + hd / 2); the first hd / 4
 // frequencies turn with the patch row, the rest with the column; freq[p] = base^(-4p / hd)). Grid N, 256 threads.
-MP_KERNEL void qw_vit_qkv(float* __restrict__ qkv, const float* __restrict__ b, int D, int hd, int wp, const float* __restrict__ freq) {
+MP_KERNEL void vit_qkv(float* __restrict__ qkv, const float* __restrict__ b, int D, int hd, int wp, const float* __restrict__ freq) {
     const int r = blockIdx.x, half = hd / 2, q4 = hd / 4, np = 2 * (D / hd) * half;
     float* row = qkv + (size_t)r * 3 * D;
     int py, px;
@@ -165,9 +165,9 @@ __device__ __forceinline__ void vit_attn(const float* __restrict__ qkv, float* _
     for (int d = 0; d < HD; ++d) orow[d] = o[d] * inv;
 }
 
-MP_KERNEL void __launch_bounds__(128) qw_vit_attn_72(const float* __restrict__ qkv, float* __restrict__ out, int N, int D, float scale) {
+MP_KERNEL void __launch_bounds__(128) vit_attn_72(const float* __restrict__ qkv, float* __restrict__ out, int N, int D, float scale) {
     vit_attn<72>(qkv, out, N, D, scale);
 }
-MP_KERNEL void __launch_bounds__(128) qw_vit_attn_64(const float* __restrict__ qkv, float* __restrict__ out, int N, int D, float scale) {
+MP_KERNEL void __launch_bounds__(128) vit_attn_64(const float* __restrict__ qkv, float* __restrict__ out, int N, int D, float scale) {
     vit_attn<64>(qkv, out, N, D, scale);
 }

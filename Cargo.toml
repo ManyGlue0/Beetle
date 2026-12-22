@@ -18,6 +18,7 @@ monopoly-hub = { path = "crates/monopoly-hub" }
 monopoly-runtime = { path = "crates/monopoly-runtime" }
 monopoly-store = { path = "crates/monopoly-store" }
 monopoly-train = { path = "crates/monopoly-train" }
+monopoly-vision = { path = "crates/monopoly-vision" }
 monopoly-server = { path = "crates/monopoly-server" }
 monopoly-families = { path = "crates/monopoly-families" }
 monopoly-deepseek = { path = "families/deepseek" }

@@ -28,7 +28,6 @@ enum Value<'a> {
     F32(f32),
     Str(&'a str),
     U32s(&'a [u32]),
-    F32s(&'a [f32]),
     Strs(&'a [String]),
 }
 
@@ -63,12 +62,6 @@ impl Writer {
             }
             Value::U32s(v) => {
                 let mut bytes = 4u32.to_le_bytes().to_vec();
-                bytes.extend((v.len() as u64).to_le_bytes());
-                v.iter().for_each(|x| bytes.extend(x.to_le_bytes()));
-                put(9, &bytes);
-            }
-            Value::F32s(v) => {
-                let mut bytes = 6u32.to_le_bytes().to_vec();
                 bytes.extend((v.len() as u64).to_le_bytes());
                 v.iter().for_each(|x| bytes.extend(x.to_le_bytes()));
                 put(9, &bytes);
@@ -267,79 +260,33 @@ fn write(f: Formats) -> Vec<u8> {
     w.file()
 }
 
-/// Values and heads of the tiny image encoder, and the values between the matrices of its MLPs.
-pub const VISION: (usize, usize, usize) = (128, 2, 200);
-/// Places along a side of its grid.
-pub const GRID: usize = 5;
 pub const IMAGE_TOKEN: u32 = 511;
-
-fn write_vision() -> Vec<u8> {
-    let mut w = Writer { kv: vec![], n_kv: 0, infos: vec![], n_tensors: 0, data: vec![] };
-    let (d, heads, hidden) = VISION;
-    w.kv("general.architecture", Value::Str("clip"));
-    w.kv("clip.projector_type", Value::Str("qwen3vl_merger"));
-    let numbers = [
-        ("embedding_length", d),
-        ("attention.head_count", heads),
-        ("feed_forward_length", hidden),
-        ("block_count", 2),
-        ("patch_size", 16),
-        ("spatial_merge_size", 2),
-        ("image_min_pixels", 4 * 32 * 32),
-        ("image_max_pixels", 64 * 32 * 32),
-    ];
-    for (key, value) in numbers {
-        w.kv(&format!("clip.vision.{key}"), Value::U32(value as u32));
-    }
-    w.kv("clip.vision.attention.layer_norm_epsilon", Value::F32(1e-6));
-    w.kv("clip.vision.image_mean", Value::F32s(&[0.5, 0.4, 0.3]));
-    w.kv("clip.vision.image_std", Value::F32s(&[0.5, 0.6, 0.7]));
-
-    let mut linear = |name: &str, fmt: u32, k: usize, n: usize| {
-        w.random(&format!("{name}.weight"), fmt, k, n);
-        w.vector(&format!("{name}.bias"), n, 0.0);
-    };
-    linear("v.patch_embd", F32, 3 * 16 * 16, d);
-    for l in 0..2 {
-        linear(&format!("v.blk.{l}.attn_qkv"), BF16, d, 3 * d);
-        linear(&format!("v.blk.{l}.attn_out"), BF16, d, d);
-        linear(&format!("v.blk.{l}.ffn_up"), BF16, d, hidden);
-        linear(&format!("v.blk.{l}.ffn_down"), BF16, hidden, d);
-    }
-    linear("mm.0", BF16, 4 * d, 4 * d);
-    linear("mm.2", F32, 4 * d, D);
-    w.random("v.patch_embd.weight.1", F32, 3 * 16 * 16, d);
-    w.random("v.position_embd.weight", F32, d, GRID * GRID);
-    for norm in ["v.blk.0.ln1", "v.blk.0.ln2", "v.blk.1.ln1", "v.blk.1.ln2", "v.post_ln"] {
-        w.vector(&format!("{norm}.weight"), d, 1.0);
-        w.vector(&format!("{norm}.bias"), d, 0.0);
-    }
-    w.file()
-}
 
 /// The file of a tiny model, deleted when dropped (after the engine that maps it).
 pub struct TinyFile(PathBuf);
 
 impl TinyFile {
     pub fn new(formats: Formats) -> Self {
-        Self::with(&write(formats))
+        let file = Self::unwritten();
+        std::fs::write(&file.0, write(formats)).unwrap();
+        file
     }
 
     /// An image encoder for the tiny models.
     pub fn vision() -> Self {
-        Self::with(&write_vision())
+        let file = Self::unwritten();
+        monopoly_vision::tiny::write(&file.0, D).unwrap();
+        file
     }
 
     pub fn path(&self) -> &std::path::Path {
         &self.0
     }
 
-    fn with(file: &[u8]) -> Self {
+    fn unwritten() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("monopoly-tiny-qwen4-{}-{n}.gguf", std::process::id()));
-        std::fs::write(&path, file).unwrap();
-        Self(path)
+        Self(std::env::temp_dir().join(format!("monopoly-tiny-qwen4-{}-{n}.gguf", std::process::id())))
     }
 
     pub fn open(&self) -> Gguf {

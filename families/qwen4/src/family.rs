@@ -6,10 +6,10 @@ use std::sync::Arc;
 use anyhow::Result;
 use monopoly_core::{Gguf, Header, Tokenizer, gib};
 use monopoly_cuda::{Gpu, Limits};
-use monopoly_runtime::{ChatFormat, Family, Free, ImageEncoder, ImageReader, Plan, Prepared};
+use monopoly_runtime::{ChatFormat, Family, Free, ImageEncoder, Plan};
+use monopoly_vision::Encoder;
 
 use crate::chat::Chat;
-use crate::vision::Vision;
 use crate::weights::EXPERTS;
 use crate::{ARCHITECTURE, Config, Engine, Options};
 
@@ -55,7 +55,7 @@ impl Family for Qwen4 {
 
     fn image_encoder(&self, model: &Header, encoder: &Path) -> Result<Box<dyn ImageEncoder>> {
         let gpu = crate::gpu(Limits::default())?;
-        let vision = Vision::load(&gpu, encoder, &Config::from_gguf(model)?)?;
+        let vision = crate::engine::encoder(&gpu, encoder, &Config::from_gguf(model)?)?;
         Ok(Box::new(Encoder { vision, gpu }))
     }
 }
@@ -78,21 +78,6 @@ fn from(model: &Header, options: &monopoly_runtime::Options) -> Result<Options> 
         learn: !options.forget,
         ..Options::default()
     })
-}
-
-struct Encoder {
-    vision: Vision,
-    gpu: Gpu,
-}
-
-impl ImageEncoder for Encoder {
-    fn reader(&self) -> &dyn ImageReader {
-        &self.vision.reader
-    }
-
-    fn encode(&self, image: &Prepared) -> Result<Vec<f32>> {
-        self.vision.encode(&self.gpu, image)
-    }
 }
 
 impl monopoly_runtime::Engine for Engine {

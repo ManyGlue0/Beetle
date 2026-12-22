@@ -21,9 +21,8 @@ use anyhow::{Context, Result, bail};
 use monopoly_core::Tokenizer;
 use monopoly_core::chat::{Effort, Message, Prompt, Role, in_call_order, python_json};
 use monopoly_runtime::{AnswerParser, CallForm, ChatFormat, ImageReader, Markers, TagParser, function_tags};
+use monopoly_vision::Reader;
 use serde_json::{Value, json};
-
-use crate::vision::Reader;
 
 const TOOLS: &str = "
 
