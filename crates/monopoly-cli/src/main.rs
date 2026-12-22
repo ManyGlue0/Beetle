@@ -398,7 +398,7 @@ fn main() -> Result<()> {
                 tokenizer: &tokenizer,
                 read: Input::default(),
                 images: Vec::new(),
-                thinking: false,
+                open: false,
             }
             .run()
         }

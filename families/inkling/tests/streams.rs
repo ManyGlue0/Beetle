@@ -1,0 +1,78 @@
+//! Several streams at once, and coming back to an earlier prompt:
+//!
+//! `INKLING_MODEL=model.gguf cargo test --release -p monopoly-inkling --test streams -- --ignored --nocapture`
+
+use std::path::Path;
+
+use monopoly_core::{Gguf, Sampling};
+use monopoly_inkling::{Engine, Options};
+use monopoly_runtime::{Input, Model, Row};
+
+const N: usize = 64;
+
+fn row(sampling: &Sampling, stream: usize) -> Row<'_> {
+    Row { stream, sampling, allowed: None, most: usize::MAX }
+}
+
+fn same(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b).take_while(|(a, b)| a == b).count()
+}
+
+#[test]
+#[ignore = "needs a model and a GPU"]
+fn streams_do_not_disturb_each_other() {
+    let path = std::env::var("INKLING_MODEL").expect("INKLING_MODEL names a GGUF file");
+    let model = Gguf::open(Path::new(&path)).unwrap();
+    let options = Options { context: Some(16384), streams: 3, ..Options::default() };
+    let mut engine = Engine::load(model, &options, &mut |_, _| {}).unwrap();
+    let greedy = Sampling::GREEDY;
+
+    // the second one is longer than the caches of the layers with a window
+    let long = (0..700).map(|i| format!("{i}. The number {i} comes after {}.\n", i - 1)).collect::<String>();
+    let texts = ["The three largest moons of Jupiter are", &long, "Bread is made from flour, water and"];
+    let prompts = texts.map(|t| Input::from(engine.tokenizer().encode_prompt(t, &[]).unwrap()));
+    println!("prompts of {:?} tokens", prompts.each_ref().map(|p| p.len()));
+
+    let mut write = |stream: usize, prompt: &Input, keep: bool| {
+        let begun = engine.begin(row(&greedy, stream), prompt, keep, &mut |_| true).unwrap().unwrap();
+        let mut out = vec![begun.token];
+        for _ in 1..N {
+            engine.decode(&[row(&greedy, stream)], &mut |_, t| { out.push(t); true }).unwrap();
+        }
+        (begun.reused, out)
+    };
+    let alone = [0, 1, 2].map(|i| write(i, &prompts[i], true).1);
+
+    // back to the prompt, on another way, and back again
+    for i in 0..3 {
+        let mut other = prompts[i].clone();
+        other.extend(vec![100, 200, 300].into());
+        let (reused, _) = write(i, &other, false);
+        assert_eq!(reused, prompts[i].len());
+        let (reused, again) = write(i, &prompts[i], true);
+        assert_eq!(reused, prompts[i].len());
+        assert_eq!(again, alone[i]);
+    }
+
+    let rows = [2, 0, 1].map(|s| row(&greedy, s));
+    let mut together = [0, 1, 2].map(|i| {
+        vec![engine.begin(row(&greedy, i), &prompts[i], true, &mut |_| true).unwrap().unwrap().token]
+    });
+    for _ in 1..N {
+        engine.decode(&rows, &mut |i, t| { together[rows[i].stream].push(t); true }).unwrap();
+    }
+    for i in 0..3 {
+        let n = same(&alone[i], &together[i]);
+        println!("stream {i}: the same for {n} of {N} tokens");
+        println!("  {:?}", engine.tokenizer().decode(&together[i]));
+        if n < N {
+            // sums in another order may tip a close call, but only that
+            let before = [&prompts[i].tokens, &alone[i][..n]].concat();
+            engine.begin(row(&greedy, i), &before.into(), false, &mut |_| true).unwrap();
+            let logits = engine.logits().unwrap();
+            let [a, b] = [alone[i][n], together[i][n]].map(|t| logits[t as usize]);
+            println!("  then {a} against {b}");
+            assert!((a - b).abs() < 0.5);
+        }
+    }
+}

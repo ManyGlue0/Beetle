@@ -46,6 +46,8 @@ impl Chat {
         let markers = Markers {
             think: id("<think>")?,
             think_end: id("</think>")?,
+            close: vec![id("</think>")?],
+            text: None,
             call: id("<tool_call>")?,
             ends: vec![id("<|user|>")?, id("<|observation|>")?, id("<|endoftext|>")?],
         };

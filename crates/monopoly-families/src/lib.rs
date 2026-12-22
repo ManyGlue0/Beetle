@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use monopoly_core::{Gguf, Header};
 use monopoly_runtime::{Engine, Family, Options};
 
-pub const FAMILIES: &[&dyn Family] = &[&monopoly_qwen4::Qwen4, &monopoly_glm::Glm];
+pub const FAMILIES: &[&dyn Family] = &[&monopoly_qwen4::Qwen4, &monopoly_glm::Glm, &monopoly_inkling::Inkling];
 
 /// The family that runs a model.
 pub fn of(model: &Header) -> Result<&'static dyn Family> {

@@ -11,12 +11,24 @@ use crate::ImageReader;
 pub struct Markers {
     /// Opens the reasoning.
     pub think: u32,
-    /// Closes it; the answer follows.
+    /// Closes it.
     pub think_end: u32,
+    /// What to write to end the reasoning early, so that the answer follows: `think_end`, and what opens the answer.
+    pub close: Vec<u32>,
+    /// Around the text of an answer, in formats where the model opens each part itself. In the others the prompt opens
+    /// the reasoning or the answer, and the answer follows the reasoning.
+    pub text: Option<Block>,
     /// Opens a tool call.
     pub call: u32,
     /// End a turn; the first is the one the format writes.
     pub ends: Vec<u32>,
+}
+
+/// The tokens that open and close a part of an answer.
+#[derive(Clone, Copy, Debug)]
+pub struct Block {
+    pub open: u32,
+    pub close: u32,
 }
 
 /// A family's chat format. Tools are function schemas as the OpenAI API writes them.
@@ -40,8 +52,8 @@ pub trait ChatFormat: Send + Sync {
     fn prompt(&self, messages: &[Message], tools: &[Value], effort: Effort) -> Result<Prompt>;
 
     /// The prompt that goes on after an answer the model has just written, up to but without its end token.
-    /// `thinking`: it was stopped before it finished thinking.
-    fn next_turn(&self, messages: &[Message], effort: Effort, thinking: bool) -> Prompt;
+    /// `open`: it was stopped in a part that has to be closed, as `AnswerParser::open` tells.
+    fn next_turn(&self, messages: &[Message], effort: Effort, open: bool) -> Prompt;
 
     /// Reads the answer to a prompt with these tools and this effort.
     fn parser(&self, tools: &[Value], effort: Effort) -> Box<dyn AnswerParser>;
@@ -61,4 +73,9 @@ pub trait AnswerParser: Send {
     fn finish(&mut self) -> Vec<Event>;
 
     fn thinking(&self) -> bool;
+
+    /// Whether the answer so far is in a part that has to be closed before the next turn.
+    fn open(&self) -> bool {
+        self.thinking()
+    }
 }

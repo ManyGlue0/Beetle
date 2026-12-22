@@ -2,15 +2,21 @@
 //! attention over the outputs of earlier blocks.
 
 mod args;
+pub mod chat;
 pub mod chunk;
 pub mod config;
 pub mod decode;
+mod engine;
+mod family;
 mod format;
 pub mod kv;
 pub mod state;
+mod stream;
 pub mod weights;
 
 pub use config::{ARCHITECTURES, Config};
+pub use engine::{Engine, Options};
+pub use family::Inkling;
 pub use weights::Weights;
 
 /// The first GPU, with the kernels of this family.

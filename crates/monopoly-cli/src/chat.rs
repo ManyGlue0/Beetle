@@ -28,8 +28,8 @@ pub struct Chat<'a> {
     pub read: Input,
     /// The images for the next message.
     pub images: Vec<ImageFile>,
-    /// The last answer was stopped while the model was thinking.
-    pub thinking: bool,
+    /// The last answer was stopped in a part that has to be closed.
+    pub open: bool,
 }
 
 impl Chat<'_> {
@@ -94,7 +94,7 @@ impl Chat<'_> {
             let messages: Vec<Message> = self.system.iter().cloned().chain([user]).collect();
             self.format.prompt(&messages, &[], self.effort)?
         } else {
-            self.format.next_turn(&[user], self.effort, self.thinking)
+            self.format.next_turn(&[user], self.effort, self.open)
         };
         let next = Input::read(&next, self.tokenizer, self.format.images())?;
         let left = self.model.context().saturating_sub(self.read.len());
@@ -132,7 +132,7 @@ impl Chat<'_> {
             Ok(!ended)
         })?;
         self.read.extend(answer.into());
-        self.thinking = parser.thinking();
+        self.open = parser.open();
         for event in parser.finish() {
             printer.print(event)?;
         }

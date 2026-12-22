@@ -27,6 +27,11 @@ pub struct Step<'a> {
     pub token: u64,
 }
 
+/// Bend the logits of a token towards the limit they never pass.
+pub(crate) fn soft_cap(gpu: &Gpu, c: &Config, logits: u64) -> Result<()> {
+    gpu.launch("ink_softcap", c.n_tokens.div_ceil(256), 256, args![logits, c.n_tokens as i32, c.soft_cap])
+}
+
 /// Where the starts of the blocks before a layer are.
 #[derive(Default)]
 pub(crate) struct Blocks {
@@ -247,8 +252,7 @@ impl Step<'_> {
         let normed = (&[w.output_norm.ptr][..], b.experts_in.ptr, x);
         self.mix(&blocks.seen, b.x.ptr, w.output_query.ptr, 1, b.experts_mixed.ptr, Some(normed))?;
         self.products(&[(&w.output, x, b.logits.ptr)], WIDTH)?;
-        let args = args![b.logits.ptr, c.n_tokens as i32, c.soft_cap];
-        self.gpu.launch("ink_softcap", c.n_tokens.div_ceil(256), 256, args)
+        soft_cap(self.gpu, c, b.logits.ptr)
     }
 
     fn copy(&self, from: u64, to: u64) -> Result<()> {

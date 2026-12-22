@@ -1050,6 +1050,7 @@ dependencies = [
  "anyhow",
  "monopoly-core",
  "monopoly-glm",
+ "monopoly-inkling",
  "monopoly-qwen4",
  "monopoly-runtime",
 ]

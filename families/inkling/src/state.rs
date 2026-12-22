@@ -13,6 +13,9 @@ pub const CHUNK: usize = 2048;
 /// Most parts the attention of a decoded token is cut into, per KV head.
 const SPLITS: usize = 64;
 
+/// Bytes of the inputs that the convolutions of a visit keep.
+const CONVS: usize = (TAPS - 1) * 2 * (KV + WIDTH) * F32;
+
 /// What one visit of a layer remembers.
 pub struct Cache {
     pub k: PerStream,
@@ -52,20 +55,39 @@ impl State {
         let mut visits = c.visits();
         visits.sort_by_key(|v| v.slot);
         let cache = |layer: usize| -> Result<Cache> {
-            // a chunk is written before its tokens look back
-            let ring = positions.min(c.window + CHUNK);
-            let (positions, kv) = if c.sliding[layer] { (ring, KvFormats::F16) } else { (positions, kv) };
+            let (positions, kv) = shape(c, layer, kv, positions);
             let part = |bytes| PerStream::new(gpu, streams, bytes);
             Ok(Cache {
                 k: part(positions * HEADS_KV * kv.keys.row_bytes())?,
                 v: part(positions * HEADS_KV * kv.values.row_bytes())?,
-                convs: part((TAPS - 1) * 2 * (KV + WIDTH) * F32)?,
+                convs: part(CONVS)?,
                 positions,
                 kv,
             })
         };
         Ok(Self { caches: visits.iter().map(|v| cache(v.layer)).collect::<Result<_>>()?, streams, positions })
     }
+
+    /// Bytes of a stream, with the copy of its convolutions' inputs.
+    pub fn bytes_per_stream(c: &Config, kv: KvFormats, positions: usize) -> usize {
+        let of = |layer: usize| {
+            let (positions, kv) = shape(c, layer, kv, positions);
+            positions * HEADS_KV * kv.row_bytes() + 2 * CONVS
+        };
+        c.visits().iter().map(|v| of(v.layer)).sum()
+    }
+
+    /// How many tokens can be read after one before something it looks back at is overwritten.
+    pub fn stays(&self, c: &Config) -> usize {
+        let ring = self.caches.iter().map(|cache| cache.positions).min().unwrap_or(0);
+        if ring < self.positions { ring - c.window } else { self.positions }
+    }
+}
+
+/// The positions and formats of a layer's cache.
+fn shape(c: &Config, layer: usize, kv: KvFormats, positions: usize) -> (usize, KvFormats) {
+    // a chunk is written before its tokens look back
+    if c.sliding[layer] { (positions.min(c.window + CHUNK), KvFormats::F16) } else { (positions, kv) }
 }
 
 /// Room for one token on its way through the layers. F32 unless said otherwise.

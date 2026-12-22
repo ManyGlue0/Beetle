@@ -11,5 +11,6 @@ publish.workspace = true
 anyhow.workspace = true
 monopoly-core.workspace = true
 monopoly-glm.workspace = true
+monopoly-inkling.workspace = true
 monopoly-qwen4.workspace = true
 monopoly-runtime.workspace = true

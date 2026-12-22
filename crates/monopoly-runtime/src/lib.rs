@@ -7,7 +7,7 @@ mod model;
 mod plan;
 mod tags;
 
-pub use chat::{AnswerParser, ChatFormat, Markers};
+pub use chat::{AnswerParser, Block, ChatFormat, Markers};
 pub use family::{Engine, Family, ImageEncoder, Options};
 pub use image::{Image, ImageReader, Input, Placed, Prepared};
 pub use model::{Begun, Drafted, Model, Row};

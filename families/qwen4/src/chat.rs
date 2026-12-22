@@ -64,6 +64,8 @@ impl Chat {
         let markers = Markers {
             think: id("<think>")?,
             think_end: id("</think>")?,
+            close: vec![id("</think>")?],
+            text: None,
             call: id("<tool_call>")?,
             ends: vec![id("<|im_end|>")?, id("<|endoftext|>")?],
         };
@@ -84,8 +86,8 @@ impl ChatFormat for Chat {
         prompt(messages, tools, effort)
     }
 
-    fn next_turn(&self, messages: &[Message], effort: Effort, thinking: bool) -> Prompt {
-        next_turn(messages, effort, thinking)
+    fn next_turn(&self, messages: &[Message], effort: Effort, open: bool) -> Prompt {
+        next_turn(messages, effort, open)
     }
 
     fn parser(&self, tools: &[Value], effort: Effort) -> Box<dyn AnswerParser> {
