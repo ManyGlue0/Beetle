@@ -17,6 +17,9 @@ pub const BATCH_TOKENS: usize = 2;
 
 /// The latent size the attention kernel is written for, its heads per block, and its keys per tile.
 pub const LATENT: usize = 512;
+/// Hyper-connection streams, and the values per token of the mix that `hyper_pre` prepares for `hyper_post`.
+pub const HYPER: usize = 4;
+pub const MIX: usize = 2 * HYPER + HYPER * HYPER;
 const HEADS_PER_BLOCK: usize = 16;
 const KEYS: usize = 32;
 
