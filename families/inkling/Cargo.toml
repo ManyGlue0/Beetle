@@ -12,6 +12,7 @@ monopoly-nvcc.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+half.workspace = true
 monopoly-core.workspace = true
 monopoly-cpu.workspace = true
 monopoly-cuda.workspace = true

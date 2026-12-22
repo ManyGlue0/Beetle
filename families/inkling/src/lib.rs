@@ -2,8 +2,11 @@
 //! attention over the outputs of earlier blocks.
 
 pub mod config;
+mod format;
+pub mod weights;
 
 pub use config::{ARCHITECTURES, Config};
+pub use weights::Weights;
 
 /// The first GPU, with the kernels of this family.
 pub fn gpu(limits: monopoly_cuda::Limits) -> anyhow::Result<monopoly_cuda::Gpu> {
