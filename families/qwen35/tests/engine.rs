@@ -18,7 +18,7 @@ const KV_HEADS: usize = 2;
 const K_HEADS: usize = 2;
 const V_HEADS: usize = 4;
 const FF: usize = 640;
-/// The fourth has attention.
+/// The fourth has attention. The drafting head comes after them.
 const LAYERS: usize = 5;
 const VOCAB: usize = 288;
 
@@ -68,7 +68,8 @@ fn write(mixed: bool) -> PathBuf {
     let mut b = Build { file: Writer::default(), rng: Rng::new(5) };
     b.file.kv("general.architecture", Value::Str("qwen35".into()));
     let ints = [
-        ("block_count", LAYERS),
+        ("block_count", LAYERS + 1),
+        ("nextn_predict_layers", 1),
         ("embedding_length", D),
         ("context_length", 4096),
         ("feed_forward_length", FF),
@@ -109,11 +110,19 @@ fn write(mixed: bool) -> PathBuf {
         b.matrix("output.weight", D, VOCAB, false);
     }
     let (qkv, values, heads) = ((2 * K_HEADS + V_HEADS) * 128, V_HEADS * 128, HEADS * 256);
-    for l in 0..LAYERS {
+    for l in 0..=LAYERS {
         let name = |s: &str| format!("blk.{l}.{s}");
         b.values(&name("attn_norm.weight"), &[D], 1.0, 0.1);
         b.values(&name("post_attention_norm.weight"), &[D], 1.0, 0.1);
-        if l == 3 {
+        if l == LAYERS {
+            b.values(&name("nextn.enorm.weight"), &[D], 1.0, 0.1);
+            b.values(&name("nextn.hnorm.weight"), &[D], 1.0, 0.1);
+            b.matrix(&name("nextn.eh_proj.weight"), 2 * D, D, false);
+            if mixed {
+                b.values(&name("nextn.shared_head_norm.weight"), &[D], 1.0, 0.1);
+            }
+        }
+        if l == 3 || l == LAYERS {
             b.matrix(&name("attn_q.weight"), D, 2 * heads, false);
             b.matrix(&name("attn_k.weight"), D, KV_HEADS * 256, mixed);
             b.matrix(&name("attn_v.weight"), D, KV_HEADS * 256, false);
@@ -146,8 +155,10 @@ fn alone() -> MutexGuard<'static, ()> {
     ONE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Without drafts if `options` does not say how many.
 fn load(mixed: bool, options: Options) -> Engine {
-    let small = Options { context: options.context.or(Some(512)), ..options };
+    let (context, drafts) = (options.context.or(Some(512)), options.drafts.or(Some(0)));
+    let small = Options { context, drafts, ..options };
     Engine::load(Gguf::open(model(mixed)).unwrap(), &small, &mut |_, _| {}).unwrap()
 }
 
@@ -314,6 +325,115 @@ fn prompts_go_on_from_what_is_known() {
     assert_eq!(begin(&mut small, 0, &other).0, 32);
 }
 
+/// The text a prompt leads to without drafts: `n` tokens.
+fn plain(mixed: bool, prompt: &[u32], n: usize) -> Vec<u32> {
+    let mut e = load(mixed, Options::default());
+    let first = begin(&mut e, 0, prompt).1;
+    [vec![first], go_on(&mut e, 0, n - 1)].concat()
+}
+
+/// A pass over a token and drafts, of which any number can be right, leaves the state of reading the right ones.
+#[test]
+fn wrong_drafts_leave_no_trace() {
+    let _alone = alone();
+    let n = 4;
+    for mixed in [false, true] {
+        let mut e = load(mixed, Options { drafts: Some(n), ..Options::default() });
+        let mut never = load(mixed, Options::default());
+        for length in [1, 5, 40] {
+            let start = text(length, 12);
+            let right = plain(mixed, &start, n + 2);
+            for accepted in 0..=n {
+                assert_eq!(begin(&mut e, 0, &start).1, right[0]);
+                let mut drafts = right[1..=n].to_vec();
+                drafts[accepted..].iter_mut().for_each(|t| *t ^= 1);
+                e.check_these(0, &drafts).unwrap();
+                let mut got = Vec::new();
+                e.decode(&[Row { most: n + 1, ..GREEDY }], &mut |_, token| {
+                    got.push(token);
+                    got.len() <= accepted
+                })
+                .unwrap();
+                let what = format!("{accepted} right drafts after {length} tokens, mixed {mixed}");
+                assert_eq!(got, right[1..accepted + 2], "{what}");
+                assert_eq!(e.tokens(0), [&start[..], &right[..=accepted]].concat(), "{what}");
+                // the next logits, against a state that never saw a draft
+                let all = [e.tokens(0), &got[accepted..]].concat();
+                e.step(0, got[accepted]).unwrap();
+                never.reset(0).unwrap();
+                never.prefill(0, &all, &mut |_| true).unwrap();
+                let apart = apart(&e.logits().unwrap(), &never.logits().unwrap());
+                assert!(apart < ROUNDING, "{what}: {apart}");
+            }
+        }
+    }
+}
+
+/// Drafts change the speed and not the text, however many there are and however tokens are chosen.
+#[test]
+fn drafting_does_not_change_the_text() {
+    let _alone = alone();
+    let prompt = text(30, 13);
+    // the same as the best token
+    let first = Sampling { temperature: 0.7, top_k: 1, ..Sampling::GREEDY };
+    for mixed in [false, true] {
+        let want = plain(mixed, &prompt, 60);
+        let head = Header::read(model(mixed)).unwrap();
+        assert!(head.tensor("blk.5.nextn.eh_proj.weight").is_some());
+        for (drafts, record) in [(1, true), (3, false), (3, true), (7, true)] {
+            let mut e = load(mixed, Options { drafts: Some(drafts), record, ..Options::default() });
+            for sampling in [&Sampling::GREEDY, &first] {
+                e.reset(0).unwrap();
+                let mut out = vec![begin(&mut e, 0, &prompt).1];
+                while out.len() < 60 {
+                    let row = Row { sampling, most: 60 - out.len(), ..GREEDY };
+                    e.decode(&[row], &mut |_, token| {
+                        out.push(token);
+                        true
+                    })
+                    .unwrap();
+                }
+                assert_eq!(out, want, "{drafts} drafts, recorded {record}, mixed {mixed}");
+                let drafted = e.drafted(0);
+                assert!(drafted.passes > 0 && drafted.drafts == drafts * drafted.passes, "{drafted:?}");
+            }
+        }
+    }
+}
+
+/// Streams come and go while passes with drafts are on their way.
+#[test]
+fn drafts_among_streams() {
+    let _alone = alone();
+    let prompts = [text(40, 5), text(3, 6)];
+    let want = [0, 1].map(|s| plain(false, &prompts[s], 40));
+    // as many drafts as pay
+    let small = Options { context: Some(512), streams: 2, ..Options::default() };
+    let mut e = Engine::load(Gguf::open(model(false)).unwrap(), &small, &mut |_, _| {}).unwrap();
+    assert_eq!(e.drafts(), 5);
+    for _ in 0..2 {
+        let mut out = [vec![begin(&mut e, 0, &prompts[0]).1], Vec::new()];
+        let decode = |e: &mut Engine, streams: &[usize], out: &mut [Vec<u32>; 2]| {
+            let rows: Vec<Row> = streams.iter().map(|&stream| Row { stream, ..GREEDY }).collect();
+            e.decode(&rows, &mut |i, token| {
+                out[streams[i]].push(token);
+                true
+            })
+            .unwrap();
+        };
+        (0..3).for_each(|_| decode(&mut e, &[0], &mut out));
+        // the first one's next pass has been started
+        out[1].push(begin(&mut e, 1, &prompts[1]).1);
+        (0..5).for_each(|_| decode(&mut e, &[1, 0], &mut out));
+        (0..3).for_each(|_| decode(&mut e, &[1], &mut out));
+        for (out, want) in out.iter().zip(&want) {
+            assert_eq!(out, &want[..out.len()]);
+        }
+        // from the start again, with a pass still on its way
+        e.reset(0).unwrap();
+    }
+}
+
 #[test]
 fn limits() {
     let _alone = alone();
@@ -349,6 +469,16 @@ fn check(what: &str, got: &[f32], quantized: (&[i8], &[f32]), want: &[f32]) {
     }
 }
 
+/// Rows of values, each divided by its root mean square, times `w`.
+fn normed(rows: &[f32], w: &[f32]) -> Vec<f32> {
+    let d = w.len();
+    let row = |row: &[f32]| {
+        let rms = (row.iter().map(|v| (v * v) as f64).sum::<f64>() / d as f64 + 1e-6).sqrt() as f32;
+        row.iter().zip(w).map(|(v, w)| v / rms * w).collect::<Vec<_>>()
+    };
+    rows.chunks(d).flat_map(row).collect()
+}
+
 #[test]
 fn norms_and_activations() {
     let _alone = alone();
@@ -359,26 +489,43 @@ fn norms_and_activations() {
         let (h, y, w) = (noise(t * d, 1), noise(t * d, 2), noise(d, 3));
         let q = Q8Buf::new(&gpu, t * d).unwrap();
         let (weights, out) = (gpu.upload(&w).unwrap(), gpu.alloc(t * d * 4).unwrap());
-        for pending in [false, true] {
+        for (pending, few) in [(false, false), (true, false), (false, true), (true, true)] {
             let (hb, yb) = (gpu.upload(&h).unwrap(), gpu.upload(&y).unwrap());
             let sums: Vec<f32> = h.iter().zip(&y).map(|(h, y)| if pending { h + y } else { *h }).collect();
-            let q8 = q.q8();
-            gpu.launch("q35_norm", t, 1024, args![
-                hb.ptr, if pending { yb.ptr } else { 0 }, weights.ptr, out.ptr, q8.values, q8.scales, d as i32, 1e-6f32,
-            ])
-            .unwrap();
-            let want: Vec<f32> = sums
-                .chunks(d)
-                .flat_map(|row| {
-                    let rms = (row.iter().map(|v| (v * v) as f64).sum::<f64>() / d as f64 + 1e-6).sqrt() as f32;
-                    row.iter().zip(&w).map(move |(v, w)| v / rms * w)
-                })
-                .collect();
+            let (q8, yb) = (q.q8(), if pending { yb.ptr } else { 0 });
+            if few {
+                let (grid, parts) = ((d.div_ceil(256), t), gpu.alloc(t * d).unwrap());
+                gpu.launch("q35_norm_sum", grid, 256, args![hb.ptr, yb, parts.ptr, d as i32]).unwrap();
+                gpu.launch("q35_norm_scale", grid, 256, args![
+                    hb.ptr, parts.ptr, weights.ptr, out.ptr, q8.values, q8.scales, d as i32, 1e-6f32,
+                ])
+                .unwrap();
+            } else {
+                gpu.launch("q35_norm", t, 1024, args![
+                    hb.ptr, yb, weights.ptr, out.ptr, q8.values, q8.scales, d as i32, 1e-6f32,
+                ])
+                .unwrap();
+            }
+            let want = normed(&sums, &w);
             let values: Vec<i8> = gpu.read(q8.values, t * d).unwrap();
             let scales: Vec<f32> = gpu.read(q8.scales, t * d / 32).unwrap();
             check("norm", &gpu.read(out.ptr, t * d).unwrap(), (&values, &scales), &want);
             assert_eq!(gpu.read::<f32>(hb.ptr, t * d).unwrap(), sums);
         }
+
+        // the drafting head's input: the embeddings, and the states before them
+        let (states, second) = (noise(t * d, 6), noise(d, 7));
+        let [e, s, w2] = [&h, &states, &second].map(|v| gpu.upload(v).unwrap());
+        let q = Q8Buf::new(&gpu, 2 * t * d).unwrap();
+        gpu.launch("q35_head_input", (2, t), 1024, args![
+            e.ptr, s.ptr, s.at(d * 4), weights.ptr, w2.ptr, q.q8().values, q.q8().scales, d as i32, 1e-6f32,
+        ])
+        .unwrap();
+        let (e, s) = (normed(&h, &w), normed(&states, &second));
+        let rows = e.chunks(d).zip(s.chunks(d)).flat_map(|(e, s)| [e, s].concat()).collect::<Vec<_>>();
+        let values: Vec<i8> = gpu.read(q.q8().values, 2 * t * d).unwrap();
+        let scales: Vec<f32> = gpu.read(q.q8().scales, 2 * t * d / 32).unwrap();
+        check("input of the head", &rows, (&values, &scales), &rows);
     }
 
     let n = 640;

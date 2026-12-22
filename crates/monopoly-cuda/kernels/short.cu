@@ -203,3 +203,93 @@ MP_KERNEL void __launch_bounds__(256) mp_mv_ft(const uint8_t* __restrict__ W, in
     MP_MV_FT(4)
     MP_MV_FT(8)
 }
+
+// mp_mv_qr_<format>: dense products of T token rows (2 to 8) like mp_mv_qt_<format>'s with 32 threads per row, and equal
+// to them bit by bit, but a thread takes four rows of W, for which it loads and sums the activations once: with more than
+// one token those loads take longer than those of W. A block per 32 rows, so that a small product does not fill the GPU.
+template <int FM, int T>
+__device__ __forceinline__ void mvqr_rows(const uint8_t* __restrict__ W, int N, int K, const int8_t* __restrict__ xq, const float* __restrict__ xd,
+                                          float* __restrict__ y, int ldy) {
+    constexpr int R = 4;
+    const int t = threadIdx.x & 31, first = (blockIdx.x * 8 + (threadIdx.x >> 5)) * R, G = K / 32;
+    const size_t bytes = cdc::row_bytes(FM, K);
+    const uint8_t* w = W + first * bytes;
+    const int rows = min(R, N - first);
+    const cdc::Tabs TB = cdc::global_tabs(FM);
+    float acc[R][T] = {};
+    for (int g = t; g < G; g += 32) {
+        int x[T][8], lo[T], hi[T];
+        float s[T];
+#pragma unroll
+        for (int j = 0; j < T; ++j) {
+            const int8_t* xg = xq + (size_t)j * K + 32 * g;
+            const int4 a = *reinterpret_cast<const int4*>(xg), b = *reinterpret_cast<const int4*>(xg + 16);
+            x[j][0] = a.x, x[j][1] = a.y, x[j][2] = a.z, x[j][3] = a.w;
+            x[j][4] = b.x, x[j][5] = b.y, x[j][6] = b.z, x[j][7] = b.w;
+            s[j] = xd[(size_t)j * G + g];
+            lo[j] = hi[j] = 0;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                lo[j] = __dp4a(0x01010101, x[j][i], lo[j]);
+                hi[j] = __dp4a(0x01010101, x[j][i + 4], hi[j]);
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (r >= rows) break;
+            const cdc::G32 q = cdc::g32t(FM, w + r * bytes, g, TB);
+#pragma unroll
+            for (int j = 0; j < T; ++j) {
+                int a = 0, b = 0;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    a = __dp4a(q.q[i], x[j][i], a);
+                    b = __dp4a(q.q[i + 4], x[j][i + 4], b);
+                }
+                acc[r][j] += cdc::g32_fin(a, b, lo[j], hi[j], q, s[j], s[j]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int j = 0; j < T; ++j) {
+            const float v = warp_sum(acc[r][j]);
+            if (t == 0 && r < rows) y[(size_t)j * ldy + first + r] = v;
+        }
+}
+
+// Not for Q2_K (10) and Q3_K (11), which it makes slower.
+#define MP_MV_QR(FM) \
+    MP_KERNEL void __launch_bounds__(256) \
+        mp_mv_qr_##FM(const uint8_t* __restrict__ W, int N, int K, const int8_t* __restrict__ xq, const float* __restrict__ xd, \
+                      float* __restrict__ y, int ldy, int T) { \
+        switch (T) { \
+            case 2: mvqr_rows<FM, 2>(W, N, K, xq, xd, y, ldy); break; \
+            case 3: mvqr_rows<FM, 3>(W, N, K, xq, xd, y, ldy); break; \
+            case 4: mvqr_rows<FM, 4>(W, N, K, xq, xd, y, ldy); break; \
+            case 5: mvqr_rows<FM, 5>(W, N, K, xq, xd, y, ldy); break; \
+            case 6: mvqr_rows<FM, 6>(W, N, K, xq, xd, y, ldy); break; \
+            case 7: mvqr_rows<FM, 7>(W, N, K, xq, xd, y, ldy); break; \
+            case 8: mvqr_rows<FM, 8>(W, N, K, xq, xd, y, ldy); break; \
+        } \
+    }
+MP_MV_QR(2)
+MP_MV_QR(6)
+MP_MV_QR(7)
+MP_MV_QR(8)
+MP_MV_QR(12)
+MP_MV_QR(13)
+MP_MV_QR(14)
+MP_MV_QR(16)
+MP_MV_QR(17)
+MP_MV_QR(18)
+MP_MV_QR(19)
+MP_MV_QR(20)
+MP_MV_QR(21)
+MP_MV_QR(22)
+MP_MV_QR(23)
+MP_MV_QR(29)
+MP_MV_QR(39)
+MP_MV_QR(42)
+MP_MV_QR(108)

@@ -30,6 +30,61 @@ MP_KERNEL void q35_norm(float* __restrict__ h, const float* __restrict__ y, cons
     }
 }
 
+// The same for few tokens, where one block of threads per token leaves the GPU idle: spread over grid (D / 256, T), 256
+// threads each, in two launches. The first does h += y and leaves the sum of squares of each piece in `parts`,
+// [T][D / 256]; the second does the rest.
+MP_KERNEL void q35_norm_sum(float* __restrict__ h, const float* __restrict__ y, float* __restrict__ parts, int D) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t at = (size_t)blockIdx.y * D + i;
+    float v = 0.0f;
+    if (i < D) {
+        v = h[at];
+        if (y) {
+            v += y[at];
+            h[at] = v;
+        }
+    }
+    const float ss = block_sum(v * v);
+    if (threadIdx.x == 0) parts[blockIdx.y * gridDim.x + blockIdx.x] = ss;
+}
+
+MP_KERNEL void q35_norm_scale(const float* __restrict__ h, const float* __restrict__ parts, const float* __restrict__ w,
+                              float* __restrict__ x, int8_t* __restrict__ xq, float* __restrict__ xd, int D, float eps) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t at = (size_t)blockIdx.y * D + i;
+    const int p = threadIdx.x < gridDim.x ? threadIdx.x : -1;
+    const float ss = block_sum(p >= 0 ? parts[blockIdx.y * gridDim.x + p] : 0.0f);
+    if (i >= D) return;  // not before the sum, which needs every thread
+    const float v = h[at] * (1.0f / sqrtf(ss / D + eps)) * w[i];
+    const float amax = warp_max(fabsf(v));
+    const float d = amax / 127.0f;
+    x[at] = v;
+    xq[at] = amax == 0.0f ? 0 : (int8_t)roundf(v / d);
+    if ((threadIdx.x & 31) == 0) xd[at >> 5] = d;
+}
+
+// The input of the drafting head, grid (2, T), 1024 threads: row t is [rms(e[t]) * we ; rms(s) * ws], quantized, e the
+// token's embedding and s the trunk's normed output at the token before it: `before` for the first token, and then the
+// rows of `states`. D: a multiple of 32.
+MP_KERNEL void q35_head_input(const float* __restrict__ e, const float* __restrict__ before, const float* __restrict__ states,
+                              const float* __restrict__ we, const float* __restrict__ ws, int8_t* __restrict__ xq,
+                              float* __restrict__ xd, int D, float eps) {
+    const size_t t = blockIdx.y, out = (2 * t + blockIdx.x) * D;
+    const bool second = blockIdx.x == 1;
+    const float* v = !second ? e + t * D : t == 0 ? before : states + (t - 1) * D;
+    const float* w = second ? ws : we;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) ss += v[i] * v[i];
+    const float inv = 1.0f / sqrtf(block_sum(ss) / D + eps);
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        const float x = v[i] * inv * w[i];
+        const float amax = warp_max(fabsf(x));
+        const float d = amax / 127.0f;
+        xq[out + i] = amax == 0.0f ? 0 : (int8_t)roundf(x / d);
+        if ((threadIdx.x & 31) == 0) xd[(out + i) >> 5] = d;
+    }
+}
+
 // Between the products of a feed-forward block, grid (N / 256, T): z = silu(gate) * up, [T][N], also quantized. The rows
 // of gate and up are `stride` values apart. N: a multiple of 32.
 MP_KERNEL void q35_swiglu(const float* __restrict__ gate, const float* __restrict__ up, int stride, float* __restrict__ z,

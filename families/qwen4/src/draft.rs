@@ -18,14 +18,6 @@ use crate::engine::{Engine, Work};
 use crate::pass::{Pass, Tokens};
 use crate::state::{LayerState, Slots, State};
 
-/// The drafts are chosen among the first tokens of the vocabulary, which are the common ones in English and in code:
-/// with all of them the output matrix takes a fifth of the time of a checking pass.
-const COMMON: usize = 100_000;
-/// But not in a text where more than this share of the last tokens are others: each of those is a draft lost.
-const RARE: f32 = 0.03;
-/// Tokens that share looks back at, roughly.
-const MEMORY: f32 = 64.0;
-
 /// The values the GPU leaves for the CPU: the drafts, and a flag after them.
 const LANDING: usize = 16;
 
@@ -50,31 +42,6 @@ impl Drafting {
             ring: gpu.alloc(c.idx_block * c.idx_head_dim * 4)?,
             landing: gpu.alloc_pinned(LANDING * 4)?,
         })
-    }
-}
-
-/// How common the tokens of a text are.
-#[derive(Clone, Copy)]
-pub struct Rarity(f32);
-
-impl Rarity {
-    /// Of the end of a prompt. Special tokens say nothing about its text.
-    pub fn of(tokens: &[u32], n_vocab: usize) -> Self {
-        let mut rarity = Self(RARE);
-        let text = |t: &&u32| (**t as usize) < n_vocab.saturating_sub(1024);
-        tokens[tokens.len().saturating_sub(256)..].iter().filter(text).for_each(|&t| rarity.add(t));
-        rarity
-    }
-
-    pub fn add(&mut self, token: u32) {
-        let rare = if token as usize >= COMMON { 1.0 } else { 0.0 };
-        self.0 += (rare - self.0) / MEMORY;
-    }
-}
-
-impl Default for Rarity {
-    fn default() -> Self {
-        Self(RARE)
     }
 }
 
@@ -169,8 +136,7 @@ impl Engine {
         // SAFETY: the buffer has room for LANDING values, and the GPU is done with the last drafts
         unsafe { landing.add(LANDING - 1).write_volatile(0) };
 
-        let common = self.streams[s].rarity.0 < RARE;
-        let vocabulary = if common { COMMON.min(self.cfg.n_vocab) } else { self.cfg.n_vocab };
+        let vocabulary = self.streams[s].rarity.vocabulary(self.cfg.n_vocab);
         let choose = |pass: Pass, i: usize, position: u64| {
             pass.head_logits(head, vocabulary, d.logits.ptr)?;
             let input = Some((one.tokens.ptr, position));

@@ -7,9 +7,8 @@
 use anyhow::{Context, Result, ensure};
 use monopoly_core::sampling::sample_allowed;
 use monopoly_cuda::DevBuf;
-use monopoly_runtime::{Begun, Drafted, Input, Model, Row, Span};
+use monopoly_runtime::{Begun, Drafted, Input, Model, Rarity, Row, Span};
 
-use crate::draft::Rarity;
 use crate::engine::{Engine, Work};
 use crate::pass::Tokens;
 

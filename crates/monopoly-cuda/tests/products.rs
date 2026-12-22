@@ -216,3 +216,57 @@ fn pinned_matrices_are_read_from_ram() {
     });
     assert!(rows[0] == rows[1] && rows[0].iter().any(|&v| v != 0.0));
 }
+
+/// A few rows against a matrix that is large enough for the kernels that take several of its rows per thread.
+#[test]
+fn large_products_of_a_few_rows_equal_single_ones() {
+    // no whole number of blocks, and groups that 32 threads do not share evenly
+    let (gpu, n, k) = (Gpu::new(0, &[], Limits::default()).unwrap(), 2150, 1280);
+    let q = Q8Buf::new(&gpu, 8 * k).unwrap();
+    q.q8().quantize(&gpu, gpu.upload(&noise(8 * k, 1)).unwrap().ptr, 8 * k).unwrap();
+    let (y, one) = (gpu.alloc(8 * n * 4).unwrap(), gpu.alloc(n * 4).unwrap());
+    for &fmt in QUANTIZED {
+        let w = Matrix::upload(&gpu, fmt, k, &codecs::random_rows(fmt, k, n, fmt as u64)).unwrap();
+        for t in 1..=8 {
+            gpu.write(y.ptr, &vec![f32::NAN; 8 * n]).unwrap();
+            ops::matmul(&gpu, &w, q.q8(), Rows { ptr: y.ptr, stride: n }, t, None).unwrap();
+            for row in 0..t {
+                ops::matvec(&gpu, &w, 0, q.q8().at(row * k), one.ptr, false).unwrap();
+                let (got, want) = (gpu.read(y.at(row * n * 4), n), gpu.read(one.ptr, n));
+                let (got, want): (Vec<f32>, Vec<f32>) = (got.unwrap(), want.unwrap());
+                assert!(got == want, "format {fmt}, row {row} of {t}: {}", error(&got, &want));
+            }
+        }
+    }
+}
+
+/// Prints how the time of a product grows with the number of tokens: `cargo test --release -p monopoly-cuda --test
+/// products -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement"]
+fn speed_of_short_products() {
+    let gpu = Gpu::new(0, &[], Limits::default()).unwrap();
+    for (n, k) in [(17408, 5120), (5120, 17408), (1024, 2048)] {
+        let q = Q8Buf::new(&gpu, 9 * k).unwrap();
+        q.q8().quantize(&gpu, gpu.upload(&noise(9 * k, 1)).unwrap().ptr, 9 * k).unwrap();
+        let y = gpu.alloc(9 * n * 4).unwrap();
+        for fmt in [11, 12, 13, 14, 23, 108] {
+            let w = Matrix::upload(&gpu, fmt, k, &codecs::random_rows(fmt, k, n, 1)).unwrap();
+            let time = |t: usize| {
+                let rounds = 200;
+                let go = || match t {
+                    0 => ops::matvec(&gpu, &w, 0, q.q8(), y.ptr, false).unwrap(),
+                    _ => ops::matmul(&gpu, &w, q.q8(), Rows { ptr: y.ptr, stride: n }, t, None).unwrap(),
+                };
+                (0..20).for_each(|_| go());
+                gpu.sync().unwrap();
+                let start = std::time::Instant::now();
+                (0..rounds).for_each(|_| go());
+                gpu.sync().unwrap();
+                start.elapsed().as_secs_f64() * 1e6 / rounds as f64
+            };
+            let times: Vec<String> = (0..=9).map(|t| format!("{:>6.1}", time(t))).collect();
+            println!("{n:>5} x {k:>5}, format {fmt:>3}: matvec {} us, then 1 to 9 tokens {}", times[0], times[1..].join(" "));
+        }
+    }
+}

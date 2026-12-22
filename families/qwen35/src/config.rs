@@ -15,6 +15,8 @@ pub struct Config {
     pub n_layer: usize,
     /// Layers of the drafting head, which come after the others in the file.
     pub n_layer_mtp: usize,
+    /// The drafting head is there, and of the kind that is known here: one layer that shares the trunk's vocabulary.
+    pub has_head: bool,
     pub n_ff: usize,
     pub rms_eps: f32,
     pub context_length: usize,
@@ -37,6 +39,8 @@ impl Config {
         let n_layer_mtp = g.get(&key("nextn_predict_layers")).and_then(Value::as_u64).unwrap_or(0) as usize;
         ensure!((1..=1024).contains(&all) && n_layer_mtp < all, "{all} layers, {n_layer_mtp} of them for drafting");
         let n_layer = all - n_layer_mtp;
+        let of_head = |s: &str| g.tensor(&format!("blk.{n_layer}.nextn.{s}.weight")).is_some();
+        let own_vocabulary = of_head("embed_tokens") || of_head("shared_head_head");
         let is_recurrent = match g.get(&key("attention.recurrent_layers")).and_then(Value::as_arr) {
             Some(list) => list.iter().map(|v| v.as_u64() == Some(1)).collect(),
             None => {
@@ -65,6 +69,7 @@ impl Config {
             n_vocab: g.tensor("token_embd.weight").context("there is no token_embd.weight")?.n_rows(),
             n_layer,
             n_layer_mtp,
+            has_head: n_layer_mtp == 1 && of_head("eh_proj") && !own_vocabulary,
             n_ff: int("feed_forward_length")?,
             rms_eps,
             context_length: int("context_length")?,

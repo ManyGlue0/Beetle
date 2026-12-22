@@ -3,6 +3,7 @@
 
 pub mod chat;
 pub mod config;
+mod draft;
 pub mod engine;
 mod family;
 pub mod pass;

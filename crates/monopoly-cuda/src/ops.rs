@@ -318,6 +318,16 @@ fn has_matmul(w: &Weights) -> bool {
     w.k % 128 == 0 && !codecs::is_float(w.fmt) && w.fmt != 10
 }
 
+/// From how many tokens on the kernel whose threads take several rows of a large matrix is the faster one (measured on
+/// an RTX 3090): the sooner, the less work it is to decode a format.
+fn shared_from(fmt: u32) -> usize {
+    match fmt {
+        2 | 6 | 7 | 8 | 12 | 13 | 14 | 23 | 108 => 2,
+        10 | 11 => usize::MAX,
+        _ => 5,
+    }
+}
+
 /// Y = X W^T for `t` tokens: row i of `y` is W times the `w.k` activations from `q.at(i * w.k)`. With `scratch`, a
 /// product too small to fill the GPU is split along K and its parts are summed.
 pub fn matmul(gpu: &Gpu, w: &Weights, q: Q8, y: Rows, t: usize, scratch: Option<&DevBuf>) -> Result<()> {
@@ -326,6 +336,10 @@ pub fn matmul(gpu: &Gpu, w: &Weights, q: Q8, y: Rows, t: usize, scratch: Option<
         return (0..t).try_for_each(|i| {
             matvec(gpu, w, 0, q.at(i * w.k), y.ptr + (i * y.stride * 4) as u64, false)
         });
+    }
+    if t <= SHORT && t >= shared_from(w.fmt) && threads_per_row(gpu, w.n, w.k, 1) == 32 {
+        let args = args![w.ptr, w.n as i32, w.k as i32, q.values, q.scales, y.ptr, y.stride as i32, t as i32];
+        return gpu.launch(&format!("mp_mv_qr_{}", w.fmt), w.n.div_ceil(32), 256, args);
     }
     if t <= SHORT {
         return short(gpu, w, w.n, q, y, t, None);

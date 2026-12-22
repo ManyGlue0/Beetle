@@ -133,7 +133,7 @@ pub trait Engine: Model {
 
     fn gpu(&self) -> &Gpu;
 
-    /// Tokens guessed per pass.
+    /// Most tokens guessed per pass.
     fn drafts(&self) -> usize;
 
     /// What was chosen for the options left open, and where the weights are, in a few words.

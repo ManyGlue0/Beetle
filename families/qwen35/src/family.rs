@@ -46,12 +46,12 @@ impl Family for Qwen35 {
 
 /// The options in this family's terms.
 fn from(options: &monopoly_runtime::Options) -> Result<Options> {
-    anyhow::ensure!(options.draft.is_none_or(|n| n == 0), "drafting is not there yet for Qwen3.5 models");
     Ok(Options {
         context: options.context,
         kv: options.kv.as_deref().map(str::parse).transpose()?.unwrap_or_default(),
         streams: options.streams,
         chunk: options.chunk,
+        drafts: options.draft,
         vram: options.vram,
         record: !options.no_record,
     })
@@ -75,7 +75,7 @@ impl monopoly_runtime::Engine for Engine {
     }
 
     fn drafts(&self) -> usize {
-        0
+        self.drafts()
     }
 
     fn summary(&self) -> String {

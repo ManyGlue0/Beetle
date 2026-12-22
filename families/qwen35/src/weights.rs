@@ -28,24 +28,36 @@ pub struct Layer {
     pub ff: FeedForward,
 }
 
+/// The drafting head: it guesses the token after the next one from the trunk's normed output and the next token.
+pub struct Head {
+    pub norm_embedding: DevBuf,
+    pub norm_state: DevBuf,
+    /// Both side by side to one row.
+    pub project: Matrix,
+    pub layer: Layer,
+    /// Before the output matrix; the trunk's if there is none.
+    pub norm: Option<DevBuf>,
+}
+
 pub struct Weights {
     /// In pinned RAM, as a step reads one row, unless they are the output matrix too.
     pub embeddings: Option<Matrix>,
     pub layers: Vec<Layer>,
     pub norm: DevBuf,
     pub output: Matrix,
+    pub head: Option<Head>,
 }
 
 pub const EMBEDDINGS: &str = "token_embd.weight";
 const OUTPUT: &str = "output.weight";
 const MIB: usize = 1 << 20;
 
-/// Bytes of the tensors that go to VRAM.
-pub fn vram_bytes(model: &Header, cfg: &Config) -> usize {
+/// Bytes of the tensors that go to VRAM, with or without the drafting head.
+pub fn vram_bytes(model: &Header, cfg: &Config, head: bool) -> usize {
     let tied = model.tensor(OUTPUT).is_none();
     let drafting: Vec<String> = (cfg.n_layer..cfg.n_layer + cfg.n_layer_mtp).map(|l| format!("blk.{l}.")).collect();
     let on_gpu = |t: &&TensorInfo| {
-        (t.name != EMBEDDINGS || tied) && !drafting.iter().any(|layer| t.name.starts_with(layer))
+        (t.name != EMBEDDINGS || tied) && (head || !drafting.iter().any(|layer| t.name.starts_with(layer)))
     };
     // CUDA rounds large buffers up
     let room = |n: usize| if n < MIB { n } else { n + 2 * MIB / 5 };
@@ -59,8 +71,14 @@ pub fn ram_bytes(model: &Header) -> usize {
 }
 
 impl Weights {
-    /// `progress` is called with the number of layers done.
-    pub fn load(gpu: &Gpu, model: &Gguf, cfg: &Config, progress: &mut dyn FnMut(usize)) -> Result<Self> {
+    /// `head`: with the drafting head. `progress` is called with the number of layers done.
+    pub fn load(
+        gpu: &Gpu,
+        model: &Gguf,
+        cfg: &Config,
+        head: bool,
+        progress: &mut dyn FnMut(usize),
+    ) -> Result<Self> {
         let loader = Loader { gpu, model, cfg, read: RefCell::default() };
         let tied = model.tensor(OUTPUT).is_none();
         let embeddings = if tied { None } else { Some(loader.pinned(EMBEDDINGS)?) };
@@ -70,11 +88,12 @@ impl Weights {
         }
         let norm = loader.vector("output_norm.weight", cfg.n_embd)?;
         let mut layers = Vec::with_capacity(cfg.n_layer);
-        for l in 0..cfg.n_layer {
-            layers.push(loader.layer(l)?);
+        for (l, &recurrent) in cfg.is_recurrent.iter().enumerate() {
+            layers.push(loader.layer(l, recurrent)?);
             progress(l + 1);
         }
-        Ok(Self { embeddings, layers, norm, output })
+        let head = if head { Some(loader.head()?) } else { None };
+        Ok(Self { embeddings, layers, norm, output, head })
     }
 
     pub fn embeddings(&self) -> &Matrix {
@@ -135,10 +154,23 @@ impl Loader<'_> {
         self.gpu.upload(&codecs::dequant_row(t.ty.id(), self.model.data(t), n))
     }
 
-    fn layer(&self, l: usize) -> Result<Layer> {
+    fn head(&self) -> Result<Head> {
+        let (l, d) = (self.cfg.n_layer, self.cfg.n_embd);
+        let name = |s: &str| format!("blk.{l}.nextn.{s}.weight");
+        let norm = name("shared_head_norm");
+        Ok(Head {
+            norm_embedding: self.vector(&name("enorm"), d)?,
+            norm_state: self.vector(&name("hnorm"), d)?,
+            project: self.quantized(&name("eh_proj"), d, 2 * d)?,
+            layer: self.layer(l, false)?,
+            norm: self.model.tensor(&norm).map(|_| self.vector(&norm, d)).transpose()?,
+        })
+    }
+
+    fn layer(&self, l: usize, recurrent: bool) -> Result<Layer> {
         let (c, d) = (self.cfg, self.cfg.n_embd);
         let name = |s: &str| format!("blk.{l}.{s}");
-        let mixer = if c.is_recurrent[l] { self.delta_net(&name)? } else { self.attention(&name)? };
+        let mixer = if recurrent { self.delta_net(&name)? } else { self.attention(&name)? };
         let (gate, up) = (name("ffn_gate.weight"), name("ffn_up.weight"));
         let gate_up = match self.stacked([&gate, &up], [c.n_ff; 2], d)? {
             Some(both) => vec![both],

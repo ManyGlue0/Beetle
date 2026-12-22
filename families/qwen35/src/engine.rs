@@ -14,6 +14,7 @@ use monopoly_runtime::{Footprint, Free, Place, Plan, Wishes};
 
 use crate::chat::Chat;
 use crate::config::Config;
+use crate::draft::Drafting;
 use crate::pass::{Pass, Tokens};
 use crate::state::{Scratch, State};
 use crate::stream::Stream;
@@ -26,8 +27,10 @@ const CHUNK: usize = 1024;
 const SMALL_CHUNK: usize = 512;
 /// Tokens whose logits are computed at once when all are wanted.
 const ALL_LOGITS: usize = 64;
-/// Most streams, a token of each of which goes through a pass.
+/// Most tokens of a short pass: over drafts to check, or over one token of several streams.
 pub const SHORT: usize = 8;
+/// Most tokens to draft per pass, if nothing else is said. Each takes room for a copy of the recurrent state.
+const DRAFTS: usize = 5;
 /// VRAM to leave free: Windows moves memory out to RAM before the last of it is used. The rest is for recorded passes
 /// and the allocator's slack.
 const RESERVE: usize = if cfg!(windows) { 1000 * MIB } else { 300 * MIB };
@@ -40,6 +43,9 @@ pub struct Options {
     pub streams: usize,
     /// Tokens of a prompt that are processed at once. If not given: 1024, or 512 if only then everything fits.
     pub chunk: Option<usize>,
+    /// Tokens to draft per pass, up to 7; 0 leaves the drafting head out. If not given: as many as pay, up to 5, when
+    /// the head fits.
+    pub drafts: Option<usize>,
     /// VRAM to use, in bytes; all that is free if not given.
     pub vram: Option<usize>,
     /// Record the passes that are repeated and replay them. Without, every kernel is launched on its own.
@@ -48,7 +54,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { context: None, kv: KvFormats::default(), streams: 1, chunk: None, vram: None, record: true }
+        Self { context: None, kv: KvFormats::default(), streams: 1, chunk: None, drafts: None, vram: None, record: true }
     }
 }
 
@@ -59,9 +65,17 @@ pub(crate) enum Work {
     Step(usize),
     /// One token of so many streams each.
     Together(usize),
+    /// Guesses among the first tokens of the vocabulary, after so many tokens that the head has not read.
+    Draft { stream: usize, rows: usize, vocabulary: usize },
+    /// The guess after `i` others, from the last of them.
+    DraftMore { stream: usize, i: usize, vocabulary: usize },
+    /// A pass over so many tokens of a stream that can be taken back.
+    Check { stream: usize, t: usize },
+    /// Taking drafts back: only the first `n` tokens of a pass stay.
+    Keep { stream: usize, n: usize },
 }
 
-/// For passes over a token of several streams.
+/// For passes over a few tokens, of one stream or several.
 pub(crate) struct Short {
     pub scratch: Scratch,
     /// The row table of the pass.
@@ -76,7 +90,8 @@ pub struct Engine {
     graphs: RefCell<HashMap<Work, Graph>>,
     batch: Option<Scratch>,
     pub(crate) short: Short,
-    single: Scratch,
+    pub(crate) single: Scratch,
+    pub(crate) drafting: Option<Drafting>,
     pub(crate) sampler: Sampler,
     /// The logits of the last prompt or step, and the token chosen from them.
     pub(crate) logits: DevBuf,
@@ -84,7 +99,7 @@ pub struct Engine {
     /// The stream and the number of tokens they belong to.
     pub(crate) logits_of: Option<(usize, usize)>,
     pub(crate) state: State,
-    weights: Weights,
+    pub(crate) weights: Weights,
     pub(crate) gpu: Gpu,
     pub(crate) cfg: Config,
     model: Gguf,
@@ -99,8 +114,15 @@ pub struct Engine {
 }
 
 impl Options {
-    fn wishes(&self) -> Wishes {
-        Wishes { context: self.context, chunk: self.chunk, head: Some(false), ..Wishes::default() }
+    /// Most drafts per pass, if the head is loaded.
+    fn drafts(&self, cfg: &Config) -> usize {
+        self.drafts.unwrap_or(if cfg.has_head { DRAFTS } else { 0 })
+    }
+
+    fn wishes(&self, cfg: &Config) -> Wishes {
+        let decided = self.drafts.is_some() || !cfg.has_head;
+        let head = decided.then_some(self.drafts(cfg) > 0);
+        Wishes { context: self.context, chunk: self.chunk, head, ..Wishes::default() }
     }
 }
 
@@ -109,17 +131,24 @@ fn footprint<'a>(model: &'a Header, cfg: &'a Config, options: &Options) -> Resul
     let &Options { kv, streams, .. } = options;
     ensure!(options.chunk != Some(0), "chunks of 0 tokens");
     ensure!((1..=SHORT).contains(&streams), "{streams} streams (1 to {SHORT} are supported)");
+    let drafts = options.drafts(cfg);
+    ensure!(drafts < SHORT, "{drafts} drafts per pass (up to {} are supported)", SHORT - 1);
+    ensure!(drafts == 0 || cfg.has_head, "this model has no head for drafting");
     let context = options.context.unwrap_or(1);
     ensure!((1..=cfg.context_length).contains(&context), "the model's context has {} tokens", cfg.context_length);
 
     let scratch = Scratch::bytes(cfg, 1) + Scratch::bytes(cfg, SHORT);
     // a stream has its state and the copy to come back to
     let states = 2 * streams * (State::recurrent_bytes(cfg) + cfg.n_vocab * F32) + SHORT * cfg.n_vocab * F32;
-    let fixed = vram_bytes(model, cfg) + scratch + states + RESERVE;
-    let per_position = streams * State::bytes_per_position(cfg, kv);
+    let fixed = scratch + states + RESERVE;
+    let rest = move |context: usize, chunk, head| {
+        let of_head = if head { drafts * State::recurrent_bytes(cfg) + cfg.n_vocab * F32 } else { 0 };
+        let per_position = streams * State::bytes_per_position(cfg, kv, head);
+        vram_bytes(model, cfg, head) + of_head + fixed + Scratch::bytes(cfg, chunk) + context * per_position
+    };
     Ok(Footprint {
         experts: Vec::new(),
-        rest: Box::new(move |context, chunk, _| fixed + Scratch::bytes(cfg, chunk) + context * per_position),
+        rest: Box::new(rest),
         ram: ram_bytes(model),
         chunks: [CHUNK, SMALL_CHUNK],
         longest: cfg.context_length,
@@ -132,7 +161,7 @@ fn footprint<'a>(model: &'a Header, cfg: &'a Config, options: &Options) -> Resul
 /// How a model is loaded with so much free memory.
 pub(crate) fn plan(model: &Header, cfg: &Config, options: &Options, free: Free) -> Result<Plan> {
     let vram = free.vram.min(options.vram.unwrap_or(usize::MAX));
-    footprint(model, cfg, options)?.plan(&options.wishes(), Free { vram, ..free })
+    footprint(model, cfg, options)?.plan(&options.wishes(cfg), Free { vram, ..free })
 }
 
 impl Engine {
@@ -142,10 +171,12 @@ impl Engine {
         let tokenizer = Arc::new(Tokenizer::from_gguf(&model)?);
         let gpu = crate::gpu(Limits { vram: options.vram.unwrap_or(usize::MAX), ..Limits::default() })?;
         let free = Free { vram: gpu.free_vram()?, ram: monopoly_cpu::free_ram() };
-        let Plan { context, chunk, .. } = plan(&model, &cfg, options, free)?;
+        let Plan { context, chunk, head, .. } = plan(&model, &cfg, options, free)?;
 
-        let weights = Weights::load(&gpu, &model, &cfg, &mut |done| progress(done, cfg.n_layer))?;
-        let state = State::new(&gpu, &cfg, options.kv, context, options.streams)?;
+        let weights = Weights::load(&gpu, &model, &cfg, head, &mut |done| progress(done, cfg.n_layer))?;
+        let state = State::new(&gpu, &cfg, options.kv, context, options.streams, head)?;
+        let drafts = options.drafts(&cfg);
+        let drafting = if head { Some(Drafting::new(&gpu, &cfg, &state, drafts, options.drafts.is_some())?) } else { None };
         let short = Short {
             scratch: Scratch::new(&gpu, &cfg, SHORT)?,
             rows: gpu.alloc(SHORT * 8)?,
@@ -157,6 +188,7 @@ impl Engine {
             batch: None,
             short,
             single: Scratch::new(&gpu, &cfg, 1)?,
+            drafting,
             sampler: Sampler::new(&gpu)?,
             logits: gpu.alloc(cfg.n_vocab * F32)?,
             next: gpu.alloc(4)?,
@@ -191,6 +223,11 @@ impl Engine {
         &self.tokenizer
     }
 
+    /// Most tokens drafted per pass.
+    pub fn drafts(&self) -> usize {
+        self.drafting.as_ref().map_or(0, |d| d.most)
+    }
+
     pub fn chat(&self) -> Result<Chat> {
         Chat::new(&self.model, self.tokenizer.clone())
     }
@@ -212,16 +249,46 @@ impl Engine {
         for chunk in tokens.chunks(chunk) {
             self.streams[stream].tokens.extend_from_slice(chunk);
             done += chunk.len();
-            let pass = self.run_last(stream, chunk.len())?;
-            if done == tokens.len() {
-                pass.last_logits(self.logits.ptr)?;
-                self.sampler.greedy(&self.gpu, self.logits.ptr, self.cfg.n_vocab, self.next.ptr, None)?;
-            } else if !reading(done) {
+            let last = done == tokens.len();
+            self.read_chunk(stream, chunk.len(), last)?;
+            if !last && !reading(done) {
                 return Ok(false);
             }
         }
         self.logits_of = Some((stream, self.streams[stream].tokens.len()));
         Ok(true)
+    }
+
+    /// The last `n` tokens of a stream as a chunk, through the drafting head too. `last`: with logits.
+    fn read_chunk(&self, stream: usize, n: usize, last: bool) -> Result<()> {
+        let pass = self.run_last(stream, n)?;
+        if self.drafting.is_none() && !last {
+            return Ok(());
+        }
+        if let Some(head) = &self.weights.head {
+            pass.finish()?;
+            if last {
+                pass.logits_of(n - 1, self.logits.ptr)?;
+            }
+            // the last output is for the next token, and has to be out of the way before the head's own
+            let (before, size) = self.before(stream);
+            let kept = self.single.x.ptr;
+            self.gpu.copy(kept, pass.b.x.at((n - 1) * size), size)?;
+            pass.head(head, before, pass.b.x.ptr)?;
+            self.gpu.copy(before, kept, size)?;
+        } else {
+            pass.last_logits(self.logits.ptr)?;
+        }
+        if last {
+            self.sampler.greedy(&self.gpu, self.logits.ptr, self.cfg.n_vocab, self.next.ptr, None)?;
+        }
+        Ok(())
+    }
+
+    /// Where the trunk's normed output at a stream's last token is kept for the drafting head, and its size.
+    pub(crate) fn before(&self, stream: usize) -> (u64, usize) {
+        let (_, before) = self.state.head.as_ref().expect("no drafting head");
+        (before.of(stream), before.part)
     }
 
     /// `prefill` of the first stream that returns the logits after every token, one row after the other.
@@ -254,9 +321,13 @@ impl Engine {
         self.logits_of = Some((stream, position + 1));
         self.run(Work::Step(stream), || {
             let b = &self.single;
-            let pass = self.pass(b, 1, Tokens::Next { stream, first: None });
+            let pass = self.pass(b, 1, Tokens::Next { stream, first: None, slots: None });
             pass.layers()?;
             pass.last_logits(self.logits.ptr)?;
+            if self.drafting.is_some() {
+                let (before, size) = self.before(stream);
+                self.gpu.copy(before, b.x.ptr, size)?;
+            }
             // the best token and the position after it become the input of the next step
             let input = Some((b.tokens.ptr, b.position.ptr));
             self.sampler.greedy(&self.gpu, self.logits.ptr, self.cfg.n_vocab, self.next.ptr, input)
@@ -345,7 +416,7 @@ impl Engine {
         let b = self.batch.as_ref().expect("no room for a chunk");
         self.gpu.write(b.tokens.ptr, &tokens[first..])?;
         self.gpu.write(b.position.ptr, &[first as i32])?;
-        let pass = self.pass(b, n, Tokens::Next { stream, first: Some(first) });
+        let pass = self.pass(b, n, Tokens::Next { stream, first: Some(first), slots: None });
         pass.layers()?;
         Ok(pass)
     }

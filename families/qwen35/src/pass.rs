@@ -11,8 +11,9 @@ use monopoly_cuda::ops;
 use monopoly_cuda::{DevBuf, Gpu, args};
 
 use crate::config::Config;
-use crate::state::{LayerState, Scratch, State};
-use crate::weights::{FeedForward, Layer, Mixer, Weights};
+use crate::engine::SHORT;
+use crate::state::{LayerState, Scratch, Slots, State};
+use crate::weights::{FeedForward, Head, Layer, Mixer, Weights};
 
 #[derive(Clone, Copy)]
 pub struct Pass<'a> {
@@ -30,8 +31,8 @@ pub struct Pass<'a> {
 #[derive(Clone, Copy)]
 pub enum Tokens<'a> {
     /// The next ones of a stream. `first`: the first one's position, unless the pass is recorded to be replayed at any
-    /// position.
-    Next { stream: usize, first: Option<usize> },
+    /// position. `slots`: keep the states after each token but the last.
+    Next { stream: usize, first: Option<usize>, slots: Option<&'a Slots> },
     /// The next one of several streams each. On the device, for each: its stream and its position (i32).
     OfStreams(&'a DevBuf),
 }
@@ -63,11 +64,59 @@ impl Pass<'_> {
     pub fn layers(&self) -> Result<()> {
         let b = self.b;
         ops::gather_rows(self.gpu, self.weights.embeddings(), b.tokens.ptr, self.t, b.h.ptr)?;
-        if self.prefix().is_none() {
-            self.step().spans(b.position.ptr, self.state.positions, b.spans.ptr)?;
+        self.spans()?;
+        let mut slots = match self.rows {
+            Tokens::Next { slots: Some(slots), .. } if self.t > 1 => slots.pieces.chunks(2),
+            _ => [].chunks(2),
+        };
+        for (l, (layer, state)) in self.weights.layers.iter().zip(&self.state.layers).enumerate() {
+            let slots = if matches!(state, LayerState::DeltaNet { .. }) { slots.next() } else { None };
+            self.layer(layer, state, l > 0, slots)?;
         }
-        let mut layers = self.weights.layers.iter().zip(&self.state.layers).enumerate();
-        layers.try_for_each(|(l, (layer, state))| self.layer(layer, state, l > 0))
+        Ok(())
+    }
+
+    /// The cells each token attends to, where that is a table.
+    fn spans(&self) -> Result<()> {
+        if self.prefix().is_some() {
+            return Ok(());
+        }
+        self.step().spans(self.b.position.ptr, self.state.positions, self.b.spans.ptr)
+    }
+
+    /// The drafting head over the tokens. It reads each with the trunk's normed output at the token before it: `before`
+    /// for the first, and then the rows of `states`, which can be `b.x`. The output is then pending.
+    pub fn head(&self, head: &Head, before: u64, states: u64) -> Result<()> {
+        let (b, d) = (self.b, self.cfg.n_embd);
+        let (state, _) = self.state.head.as_ref().expect("no state for the drafting head");
+        ops::gather_rows(self.gpu, self.weights.embeddings(), b.tokens.ptr, self.t, b.h.ptr)?;
+        let q = b.q8.q8();
+        self.gpu.launch("q35_head_input", (2, self.t), 1024, args![
+            b.h.ptr, before, states, head.norm_embedding.ptr, head.norm_state.ptr, q.values, q.scales, d as i32,
+            self.cfg.rms_eps,
+        ])?;
+        self.step().product(&head.project, b.h.ptr)?;
+        self.spans()?;
+        self.layer(&head.layer, state, false, None)
+    }
+
+    /// After `head`: the logits of the first `vocabulary` tokens after the last one. The head's own normed output there
+    /// is then the first row of `b.x`.
+    pub fn head_logits(&self, head: &Head, vocabulary: usize, logits: u64) -> Result<()> {
+        self.norm(head.norm.as_ref().unwrap_or(&self.weights.norm), self.t - 1, 1, true)?;
+        let output = self.weights.output.rows(0, vocabulary);
+        ops::matvec(self.gpu, &output, self.b.x.ptr, self.b.q8.q8(), logits, false)
+    }
+
+    /// The trunk's normed output at every token: `b.x`, and `b.q8` is the input of the output matrix.
+    pub fn finish(&self) -> Result<()> {
+        self.norm(&self.weights.norm, 0, self.t, true)
+    }
+
+    /// The logits of token `i` after `finish`.
+    pub fn logits_of(&self, i: usize, logits: u64) -> Result<()> {
+        let (b, d) = (self.b, self.cfg.n_embd);
+        ops::matvec(self.gpu, &self.weights.output, at(&b.x, i * d), b.q8.q8().at(i * d), logits, false)
     }
 
     /// The logits of the last token.
@@ -76,28 +125,36 @@ impl Pass<'_> {
         ops::matvec(self.gpu, &self.weights.output, self.b.x.ptr, self.b.q8.q8(), logits, false)
     }
 
-    /// The logits of every token.
+    /// The logits of every token, and `finish`.
     pub fn all_logits(&self, logits: u64) -> Result<()> {
-        self.norm(&self.weights.norm, 0, self.t, true)?;
+        self.finish()?;
         self.step().product(&self.weights.output, logits)
     }
 
     /// Bring the sums of `n` tokens from token `first` on up to date, and make their norm the input of the next
     /// products: rows 0.. of `b.x` and `b.q8`.
     fn norm(&self, w: &DevBuf, first: usize, n: usize, pending: bool) -> Result<()> {
-        let (b, d) = (self.b, self.cfg.n_embd);
-        let (q, y) = (b.q8.q8(), if pending { at(&b.y, first * d) } else { 0 });
-        self.gpu.launch("q35_norm", n, 1024, args![
-            at(&b.h, first * d), y, w.ptr, b.x.ptr, q.values, q.scales, d as i32, self.cfg.rms_eps,
+        let (b, d, eps) = (self.b, self.cfg.n_embd, self.cfg.rms_eps);
+        let (h, q, y) = (at(&b.h, first * d), b.q8.q8(), if pending { at(&b.y, first * d) } else { 0 });
+        if n > SHORT {
+            return self.gpu.launch("q35_norm", n, 1024, args![
+                h, y, w.ptr, b.x.ptr, q.values, q.scales, d as i32, eps,
+            ]);
+        }
+        let (grid, parts) = ((d.div_ceil(256), n), b.parts.ptr);
+        self.gpu.launch("q35_norm_sum", grid, 256, args![h, y, parts, d as i32])?;
+        self.gpu.launch("q35_norm_scale", grid, 256, args![
+            h, parts, w.ptr, b.x.ptr, q.values, q.scales, d as i32, eps,
         ])
     }
 
-    fn layer(&self, layer: &Layer, state: &LayerState, pending: bool) -> Result<()> {
+    fn layer(&self, layer: &Layer, state: &LayerState, pending: bool, slots: Option<&[DevBuf]>) -> Result<()> {
         let b = self.b;
         self.norm(&layer.norm_mixer, 0, self.t, pending)?;
         match (&layer.mixer, state) {
             (Mixer::DeltaNet(w), LayerState::DeltaNet { conv, heads }) => {
-                let state = DeltaState { conv, heads, slots: None };
+                let slots = slots.map(|pieces| ((pieces[0].ptr, pieces[1].ptr), self.t as i32 - 1));
+                let state = DeltaState { conv, heads, slots };
                 self.step().delta_net(w, self.cfg.delta, state, &b.delta, b.x.ptr, b.y.ptr)?
             }
             (Mixer::Attention(w), LayerState::Attention { k, v }) => {

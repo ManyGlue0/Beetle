@@ -34,7 +34,7 @@ pub fn load(model: &Path, options: &Options) -> Result<Box<dyn Engine>> {
     let drafts = match engine.drafts() {
         0 => String::new(),
         1 => ", 1 draft per pass".to_owned(),
-        n => format!(", {n} drafts per pass"),
+        n => format!(", up to {n} drafts per pass"),
     };
     let (seconds, context) = (start.elapsed().as_secs_f64(), engine.context());
     eprintln!("loaded in {seconds:.1} s, context of {context} tokens, {}{drafts}", engine.summary());
@@ -282,7 +282,7 @@ pub fn replay(engine: &mut dyn Engine, recording: &Recording) -> Result<()> {
     Ok(())
 }
 
-/// Time every kernel of `steps` decode steps after a prompt of `length` tokens, and of that prompt.
+/// Time every kernel of a prompt of `length` tokens, of `steps` decode steps after it, and of as many with drafts.
 pub fn profile(engine: &mut dyn Engine, length: usize, steps: usize) -> Result<()> {
     let prompt = Input::from(long_prompt(engine.tokenizer(), length)?);
     engine.wait_ready()?;
@@ -298,6 +298,15 @@ pub fn profile(engine: &mut dyn Engine, length: usize, steps: usize) -> Result<(
     }
     let times = engine.gpu().profile_stop()?;
     print_profile("a step", &times, steps);
+    if engine.drafts() > 0 {
+        engine.drafted(0);
+        engine.gpu().profile_start();
+        for _ in 0..steps {
+            engine.decode(&[Row { most: usize::MAX, ..ONE }], &mut |_, _| true)?;
+        }
+        let times = engine.gpu().profile_stop()?;
+        print_profile("drafts and the pass that checks them", &times, engine.drafted(0).passes.max(1));
+    }
     Ok(())
 }
 

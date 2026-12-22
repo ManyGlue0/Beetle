@@ -20,6 +20,8 @@ pub enum LayerState {
 /// The state of every stream: a sequence of its own each.
 pub struct State {
     pub layers: Vec<LayerState>,
+    /// The drafting head's layer, and the trunk's normed output at the last token, which the head reads with the next.
+    pub head: Option<(LayerState, PerStream)>,
     /// The rope table (`rope_table`).
     pub rope: PerStream,
     pub kv: KvFormats,
@@ -28,11 +30,11 @@ pub struct State {
 }
 
 impl State {
-    pub fn new(gpu: &Gpu, c: &Config, kv: KvFormats, positions: usize, streams: usize) -> Result<Self> {
+    pub fn new(gpu: &Gpu, c: &Config, kv: KvFormats, positions: usize, streams: usize, head: bool) -> Result<Self> {
         let part = |bytes: usize| PerStream::new(gpu, streams, bytes);
         let (conv, heads) = c.delta.state_bytes();
         let cells = positions * c.heads.kv;
-        let layer = |&recurrent: &bool| -> Result<LayerState> {
+        let layer = |recurrent: bool| -> Result<LayerState> {
             Ok(match recurrent {
                 true => LayerState::DeltaNet { conv: part(conv)?, heads: part(heads)? },
                 false => LayerState::Attention {
@@ -44,7 +46,9 @@ impl State {
         let table = rope_table(c.rope_base, c.heads.n_rot, c.rope_sections)?;
         let rope = part(table.len() * F32)?;
         (0..streams).try_for_each(|s| gpu.write(rope.of(s), &table))?;
-        Ok(Self { layers: c.is_recurrent.iter().map(layer).collect::<Result<_>>()?, rope, kv, positions })
+        let layers = c.is_recurrent.iter().map(|&recurrent| layer(recurrent)).collect::<Result<_>>()?;
+        let head = if head { Some((layer(false)?, part(c.n_embd * F32)?)) } else { None };
+        Ok(Self { layers, head, rope, kv, positions })
     }
 
     /// The pieces of a stream's state that every token changes, as (address, bytes). The rest is per position, and
@@ -57,15 +61,30 @@ impl State {
         pieces.map(|p| (p.of(stream), p.part)).collect()
     }
 
-    /// VRAM per position of a stream.
-    pub fn bytes_per_position(c: &Config, kv: KvFormats) -> usize {
-        c.attention_layers() * c.heads.kv * kv.row_bytes()
+    /// VRAM per position of a stream, with or without the drafting head.
+    pub fn bytes_per_position(c: &Config, kv: KvFormats, head: bool) -> usize {
+        (c.attention_layers() + usize::from(head)) * c.heads.kv * kv.row_bytes()
     }
 
     /// Bytes of a stream's recurrent state.
     pub fn recurrent_bytes(c: &Config) -> usize {
         let (conv, heads) = c.delta.state_bytes();
         (c.n_layer - c.attention_layers()) * (conv + heads)
+    }
+}
+
+/// The recurrent state after each token of a short pass but the last, so that drafts can be taken back.
+pub struct Slots {
+    /// For each piece of `State::recurrent`, its states one after the other.
+    pub pieces: Vec<DevBuf>,
+    pub count: usize,
+}
+
+impl Slots {
+    pub fn new(gpu: &Gpu, state: &State, count: usize) -> Result<Self> {
+        let sizes = state.recurrent(0).into_iter();
+        let pieces = sizes.map(|(_, bytes)| gpu.alloc(count * bytes)).collect::<Result<_>>()?;
+        Ok(Self { pieces, count })
     }
 }
 
@@ -114,7 +133,8 @@ fn total(cap: usize, parts: &[usize]) -> usize {
 /// The widest input of a product.
 fn widest(c: &Config) -> usize {
     let attention = c.heads.queries * monopoly_cuda::gated::ATTENTION_HEAD;
-    c.n_embd.max(c.n_ff).max(attention).max(c.delta.values())
+    let input = if c.has_head { 2 * c.n_embd } else { c.n_embd };
+    input.max(c.n_ff).max(attention).max(c.delta.values())
 }
 
 impl Scratch {
