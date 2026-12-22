@@ -16,7 +16,8 @@ by path, and gets a short name with a line in the catalogue ([step 8](#8-a-name-
 | `families/deepseek` | the plainest engine: no recorded graphs, no drafts, everything in the order of the steps below |
 | `families/glm` | experts from the disk with drafts, kernels compiled and linked in two steps |
 | `families/qwen4` | recorded graphs, experts in all three places, images, drafts, parallel requests |
-| `families/qwen35` | a dense model: recorded graphs, drafts queued on the GPU without waiting, images, parallel requests |
+| `families/muse` | a dense model on the shared engine, with a drafter in a file of its own: the least there is to write |
+| `families/qwen35` | the same with recurrent layers and a head that drafts |
 | `families/inkling` | layers that run several times, separate drafters, LoRA, training |
 
 ## 0. Know the model
@@ -45,7 +46,9 @@ because two families use them:
 |---|---|
 | `monopoly_cuda::gated` | gated DeltaNets and gated attention, with their states and rope |
 | `monopoly_cuda::kv` | formats of a KV cache |
-| `monopoly_vision` | Qwen's image encoder; its `kernels()` open the GPU together with the family's |
+| `monopoly_engine` | everything around the layers of a model that fits in VRAM: [see below](#a-model-that-fits-in-vram) |
+| `monopoly_cuda::attention` | attention with fewer KV heads than queries, windows, norms and a gate, for prompts, single tokens and streams |
+| `monopoly_vision` | image encoders: a new one is usually a new `Kind` in `kinds.rs`, and a small random one in `tiny.rs` for its test |
 | `monopoly_runtime::TagParser`, `function_tags` | answers with `<think>`, and calls as `<function=...>` |
 | `monopoly_runtime::Rarity`, `Pace` | which part of the vocabulary to draft from, and how many drafts pay |
 
@@ -58,6 +61,32 @@ whole. Only byte-level BPE is there (`tokenizer.ggml.model` = `gpt2`).
 
 **A weight format that is not known** has to be added to `codecs.rs` in `monopoly-core` and to `codecs.cuh` in
 `monopoly-cuda`. `cargo test` compares the two.
+
+## A model that fits in VRAM
+
+Dense models need steps 3 to 5 only for their layers: `monopoly-engine` loads and plans, reads prompts in chunks, writes
+for several streams, records passes, checks drafts, places images and adds LoRA adapters. The family says what is
+different, in two traits:
+
+- **`Config`**: `from_gguf` reads and checks the numbers. `shape` tells the engine the sizes, what each layer remembers of a
+  stream (`Memory::Rows` for keys and values, with a window or without; `Memory::Changing` for a state that cannot be
+  taken back) and the rope tables. `scratch` lists the room a layer needs between its kernels.
+- **`Network`**: `load` makes the layers with a `Loader`, which knows the usual names of tensors (`attention`,
+  `feed_forward`, `trunk`). `layer` takes the tokens of a `Pass` through layer `l`, from the sums in `b.h` to an output in
+  `b.y`. The output stays pending: the next norm adds it, as `after` says, because it reads the sums anyway. `Pass` has the
+  parts most layers are made of: `norm`, `attention`, `feed_forward`. Start a layer with `enter` instead of `norm` if a
+  drafter reads the sums between layers.
+
+Then:
+
+- **Images:** the token for a part of an image as `Network::IMAGE`, and `place_images` if positions depend on images.
+- **Drafts:** `drafter_shape` and `drafter`. A head that guesses one token after the other is a `Chain`; a DFlash2 file,
+  which guesses a block at once, is a `DFlash`, and `dflash::beside` finds it next to the model. Anything else
+  implements `Drafter`.
+- **Adapters:** nothing, as long as matrices are loaded by the `Loader` and multiplied by `Step::product` or `products`.
+- **Tests:** `monopoly-testing` writes small models with `Build` and has what all families check, such as `adapters`.
+
+`families/muse/src/model.rs` shows all of it. Steps 1, 2 and 6 to 9 are the same as for any family.
 
 ## 1. The crate
 
@@ -188,7 +217,9 @@ same architecture and different templates; `families/qwen35` tells them apart by
 
 - Build a prompt with `Prompt::format` for the template's text and `Prompt::words` for what people wrote. Only the first
   can contain special tokens, so nobody can write one into a message.
-- `Markers` are the tokens around reasoning and tool calls. The server uses them to limit reasoning and for grammars.
+- `Markers` are the tokens around reasoning, answers and tool calls, several in a row where the format has no single one.
+  The server uses them to limit reasoning and for grammars. `calls` tells how a call can start, if there is more than one
+  way.
 - `next_turn` is what follows an answer the model has just written. Together with the tokens it wrote it must read like
   what the template gives, or the prompt cache has nothing to reuse.
 - `TagParser` in `tags.rs` reads answers with `<think>` and tool calls in XML.

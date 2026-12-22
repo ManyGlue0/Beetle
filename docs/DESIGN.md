@@ -3,8 +3,8 @@
 One inference engine for many model families. It replaces FlashQwen, InklingEngine, GLM-SSD and DeepSeek-SSD, and
 makes adding a family a matter of writing one crate instead of one engine.
 
-Status: milestones 1 to 8 are done. The four ported families are as fast as in their engines, and the fifth, written for
-Monopoly, is measured against llama.cpp ([PORTS.md](PORTS.md)). The first release comes after milestone 17.
+Status: milestones 1 to 8 are done. The four ported families are as fast as in their engines, and those written for
+Monopoly are measured against llama.cpp ([PORTS.md](PORTS.md)). The first release comes after milestone 17.
 Sections marked **open** are not decided yet.
 
 ## Decisions
@@ -58,13 +58,16 @@ crates/
   monopoly-runtime   planner, generation loop, prompt cache, parallel streams, speculative decoding,
                      the traits a family implements.
   monopoly-server    the OpenAI-compatible API, structured output, access rules.
-  monopoly-vision    the image encoder of the Qwen families.
+  monopoly-engine    the engine of families that keep everything in VRAM: loading, streams, prompts, recorded
+                     passes, drafts and adapters. A family brings its sizes and its layers.
+  monopoly-vision    the image encoder of all families, with a description of what sets each apart.
   monopoly-hub       model catalogue, downloads of models and datasets, local model lookup.
   monopoly-train     from data in many forms to examples, and the training loop. The passes are the family's.
   monopoly-families  the list of the families.
+  monopoly-testing   small models with random weights, and what the families' tests share.
   monopoly-cli       the `monopoly` program.
 families/
-  qwen4  glm  inkling  deepseek  qwen35      one crate each: config, weights, forward pass, kernels, chat format.
+  qwen4  glm  inkling  deepseek  qwen35  muse      one crate each: config, weights, forward pass, kernels, chat format.
 ```
 
 A family depends on `core`, `cuda` and `runtime`, never on another family. Code two families need moves down into the
@@ -77,6 +80,19 @@ weights with one row, a few rows or a whole batch, routed experts, and sampling.
 with the shared `.cuh` files on the include path. Every `.cu` file compiles to its own fatbin, side by side with the
 others and only when it or a file it includes has changed. A `Gpu` loads the shared fatbins and the running family's, and
 checks the number and size of the arguments of every launch against the kernel.
+
+**The shared engine.** Qwen4, GLM, Inkling and DeepSeek have engines of their own, as they had before. Dense models differ
+far less from each other: around the layers everything is the same. `monopoly-engine` has that part, generic over a
+`Network`, so Muse Glimmer is a config, a chat format and a hundred lines for its layers. What a layer is made of
+(norms, attention, feed-forward blocks) can come from there too, with the fused kernels, or be the family's own.
+
+**Adapters.** What a LoRA adapter changes belongs to the matrix it is for: any product of the shared engine with such a
+matrix adds it. A family does nothing for it. The changes are not merged into the weights, where most of them would be
+rounded away. Inkling, whose kernels fuse more, has its own code for them.
+
+**Images.** One encoder runs all vision transformers so far. They have the same skeleton, and `kinds.rs` describes the
+rest: how a picture is resized, how places are learned and rotated, which layers see only a window, how patches become
+tokens. It stays in VRAM, or in RAM if the context or the drafter needs the room; a picture then takes a moment longer.
 
 **Weight formats.** `codecs.rs` and `codecs.cuh` decode the same formats, 32 values at a time, and `cargo test` compares
 them on random data; `monopoly dev codecs <model>` does it on a real model. They cover every format of the four engines
@@ -204,7 +220,8 @@ GLM-SSD's benchmark suite, which locks budgets and requires identical tokens bet
 
 Before the first release, each family with text, images, drafts and LoRA adapters:
 
-9. **Muse Glimmer 1.5** and 1.0. Dense, with a sliding window in most layers, and a DFlash2 drafter like Inkling's.
+9. **Muse Glimmer 1.5** and 1.0. Dense, with a sliding window in most layers, and a DFlash2 drafter like Inkling's. 1.5 is
+   done.
 10. **LFM 2 to 3**, and Liquid AI's d1: short convolutions and attention, dense or with experts.
 11. **Dense layers on the CPU**, for all dense families, when a model does not fit in VRAM.
 12. **Gemma 4**, all sizes: dense or with experts, embeddings per layer in the small ones, and drafters in files of their

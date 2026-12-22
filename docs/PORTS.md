@@ -236,3 +236,50 @@ How many drafts pay is learned from how many of the last ones were right, up to 
 two requests, drafting for each in turn is faster than one pass for both; from three on, one pass is.
 
 The automatic context has 135168 tokens on this card, or 102400 with the image encoder. The model has to fit in VRAM.
+
+LoRA adapters: with a random one for all 186 matrices of the 0.8B, of rank 16 and large enough to change 9 of 40 tokens, the
+most likely token is the same as in llama.cpp with the same adapter after 39 of 40, and in the last case the two best are
+0.004 apart. The difference is as large as without the adapter.
+
+## Muse Glimmer 1.5, against llama.cpp
+
+Compared in the same way: the 30B at UD-Q4_K_XL, greedy, December 2026, with the DFlash2 drafter at Q4_K_M in both.
+
+| | llama.cpp | Monopoly |
+|---|---|---|
+| Prompt of 2048 tokens | 1280 tok/s | 1348 tok/s |
+| Writing after it, without drafts | | 43.1 tok/s |
+| Code, with drafts | 147 tok/s (7 per pass), 170 (15) | 147 tok/s |
+| An explanation, with drafts | 80 tok/s (7), 75 (15) | 78 tok/s |
+| A story, with drafts | 60 tok/s (7), 55 (15) | 57 tok/s |
+| Mathematics, with drafts | 155 tok/s (7), 191 (15) | 133 tok/s |
+
+Monopoly chooses between 7 and 15 drafts by itself; the numbers for llama.cpp are with one or the other set by hand. On
+texts that are easy to guess it is still up to 30% behind the better of the two.
+
+- **Logits:** the most likely token is the same after all 24 tokens that were compared, also after 2700 tokens, where the
+  windows of most layers have moved on.
+- **Images:** prompts have the same number of tokens, and the answers are the same for the first 150 to 290 characters. An
+  invoice's number and total are read right. A picture and 300 tokens take 4.1 s, and 8.5 s in llama.cpp, which had no
+  drafter in that comparison.
+- **Prompts:** 18 conversations are written as the template in the file writes them.
+- **Adapters:** one for all 416 matrices of the layers, of rank 16, makes prompts 6% and writing 5% slower.
+
+The automatic context has 786432 tokens with the drafter, and 143360 with the image encoder in VRAM too. For more, the
+encoder stays in RAM.
+
+## The image encoder
+
+The families' encoders are one now. It computes in half precision on the tensor cores, as Inkling's did before. Times on
+the RTX 3090:
+
+| | Tokens of the picture | Before | Now |
+|---|---|---|---|
+| Qwen4 | 532 | 136 ms | 50 ms |
+| Qwen4 | 2088 | 943 ms | 321 ms |
+| Inkling 2 | 1024 | 99 ms | 88 ms |
+| Inkling 2 | 4096 | 661 ms | 628 ms |
+| Muse Glimmer 1.5 | 1089 | | 384 ms, or 555 ms from RAM |
+
+Qwen4's embeddings have a cosine of at least 0.9996 with those from before, and Inkling's have the same first four digits.
+Muse's differ by 2% from those of a version in single precision.

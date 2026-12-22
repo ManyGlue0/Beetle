@@ -10,8 +10,9 @@ GLM-5.3-Flash, with 89 GiB of experts streamed from an SSD, is as fast as in GLM
 2 has everything InklingEngine has: both of its drafters, images, LoRA adapters and [training them](docs/TRAINING.md),
 and experts in RAM if VRAM is short. DeepSeek V4 Flash, 81 GiB and streamed from an SSD too, gives the same tokens as
 DeepSeek-SSD, reads prompts faster and writes about as fast or a little faster. The dense models from Qwen3.5 to 3.8
-are new here, with images, parallel requests and drafts: they have to fit in VRAM. The plan is in
-[docs/DESIGN.md](docs/DESIGN.md), and [docs/ADDING-A-FAMILY.md](docs/ADDING-A-FAMILY.md) tells how to add a family.
+and Muse Glimmer 1.5 are new here, with images, parallel requests, drafts and LoRA adapters: they have to fit in VRAM.
+The plan is in [docs/DESIGN.md](docs/DESIGN.md), and [docs/ADDING-A-FAMILY.md](docs/ADDING-A-FAMILY.md) tells how to
+add a family.
 
 Monopoly brings four engines together, and adds to them:
 
@@ -66,12 +67,12 @@ VRAM from the experts.
 `--images` loads the image encoder, an `mmproj-*.gguf` in the model's folder or the one above, or the file named with
 `--images=FILE`. In `chat`, `/image FILE` then shows the model a picture.
 
-Inkling writes faster with a second, small model that guesses its next tokens, a DSpark file (`dspark-*.gguf`) or the
-folder of a DFlash2. One in the model's folder or the one above is used without asking; `--drafter` names another, and
+Inkling and Muse write faster with a second, small model that guesses their next tokens. For Inkling that is a DSpark
+file (`dspark-*.gguf`) or the folder of a DFlash2, for Muse a DFlash2 file (`dflash-*.gguf`). One in the model's folder or the one above is used without asking; `--drafter` names another, and
 `--draft 0` does without.
 
-`--lora FILE` loads an adapter, in llama.cpp's format, that changes how Inkling writes. `monopoly train` makes one from
-your own examples or from a dataset on Hugging Face: see [docs/TRAINING.md](docs/TRAINING.md).
+`--lora FILE` loads an adapter, in llama.cpp's format, that changes how Qwen3.5 to 3.8, Muse or Inkling write.
+`monopoly train` makes one for Inkling from your own examples or from a dataset on Hugging Face: see [docs/TRAINING.md](docs/TRAINING.md).
 
 ## The server
 
