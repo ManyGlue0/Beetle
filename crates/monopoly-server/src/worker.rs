@@ -190,7 +190,7 @@ impl Worker<'_> {
                 active.job.prompt.tokens = [self.model.tokens(stream), &[token], &close].concat();
                 active.job.answer.closed = true;
                 // it would open it again right away
-                active.job.sampling.ban = Some(self.markers.think);
+                active.job.sampling.ban = self.markers.think;
                 for token in close {
                     match active.job.answer.push(self.tokenizer, token) {
                         Ok(Next::Done) => return self.done(stream, active),

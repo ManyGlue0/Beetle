@@ -111,11 +111,11 @@ impl Chat {
         let line = |s: &str| tokenizer.encode_text(s);
         let think_end = id("</think>")?;
         let markers = Markers {
-            think: id("<think>")?,
+            think: Some(id("<think>")?),
             think_end,
             close: [line("\n")?, vec![think_end], line("\n\n")?].concat(),
             text: None,
-            call: id("<tool_call>")?,
+            call: Some(id("<tool_call>")?),
             before_call: Vec::new(),
             ends: vec![id("<|im_end|>")?, id("<|endoftext|>")?],
         };

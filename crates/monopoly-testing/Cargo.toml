@@ -1,0 +1,13 @@
+[package]
+name = "monopoly-testing"
+description = "Small models with random weights, for the families' tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+half.workspace = true
+monopoly-core.workspace = true
+monopoly-runtime.workspace = true

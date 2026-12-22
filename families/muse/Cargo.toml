@@ -1,0 +1,19 @@
+[package]
+name = "monopoly-muse"
+description = "The Muse Glimmer family"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+monopoly-core.workspace = true
+monopoly-cuda.workspace = true
+monopoly-engine.workspace = true
+monopoly-runtime.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+monopoly-testing.workspace = true

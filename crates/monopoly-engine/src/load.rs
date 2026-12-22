@@ -4,6 +4,7 @@ use std::cell::RefCell;
 
 use anyhow::{Result, ensure};
 use monopoly_core::{Gguf, Header, TensorInfo, codecs};
+use monopoly_cuda::attention::{Attention, Gate, Heads};
 use monopoly_cuda::ops::Matrix;
 use monopoly_cuda::{DevBuf, Gpu};
 
@@ -16,6 +17,23 @@ pub struct Trunk {
     pub norm: DevBuf,
     pub output: Matrix,
     pub eps: f32,
+    pub embed: Embed,
+    pub logits: Option<Soften>,
+}
+
+/// What happens to the embeddings before the first layer.
+#[derive(Clone, Copy)]
+pub enum Embed {
+    Nothing,
+    /// Each is divided by its root mean square, those of images too.
+    Norm,
+}
+
+/// The logits are `cap * tanh(scale / cap * x)`.
+#[derive(Clone, Copy)]
+pub struct Soften {
+    pub scale: f32,
+    pub cap: f32,
 }
 
 /// `down(act(gate x) * up x)`.
@@ -75,7 +93,8 @@ impl<'a> Loader<'a> {
             check(m, vocab, width, EMBEDDINGS)?;
         }
         let output = self.quantized(if tied { EMBEDDINGS } else { OUTPUT }, vocab, width)?;
-        Ok(Trunk { embeddings, norm: self.vector("output_norm.weight", width)?, output, eps })
+        let norm = self.vector("output_norm.weight", width)?;
+        Ok(Trunk { embeddings, norm, output, eps, embed: Embed::Nothing, logits: None })
     }
 
     /// `n` rows of `k` values.
@@ -121,6 +140,33 @@ impl<'a> Loader<'a> {
         ensure!(codecs::is_float(t.ty.id()), "{name}: {} where a float format is expected", t.ty);
         ensure!(t.n_elements() as usize == n, "{name}: {} values where {n} are expected", t.n_elements());
         self.gpu.upload(&codecs::dequant_row(t.ty.id(), self.model.data(t), n))
+    }
+
+    /// The attention of layer `l`, whose tensors have their usual names; norms and a gate only if they are there.
+    pub fn attention(&self, l: usize, width: usize, h: Heads) -> Result<Attention> {
+        let name = |s: &str| format!("blk.{l}.attn_{s}.weight");
+        let (queries, kv) = (h.values(), h.kv * h.size);
+        let has = |s: &str| self.model.tensor(&name(s)).is_some();
+        let norm = |s: &str| has(s).then(|| self.vector(&name(s), h.size)).transpose();
+        let (q, gate) = match has("gate") {
+            false => (self.matrix(&name("q"), queries, width)?, Gate::None),
+            true => match self.stacked([&name("q"), &name("gate")], [queries; 2], width)? {
+                Some(both) => (both, Gate::Behind),
+                None => {
+                    let gate = self.matrix(&name("gate"), queries, width)?;
+                    (self.matrix(&name("q"), queries, width)?, Gate::Own(gate))
+                }
+            },
+        };
+        Ok(Attention {
+            q,
+            gate,
+            k: self.matrix(&name("k"), kv, width)?,
+            v: self.matrix(&name("v"), kv, width)?,
+            q_norm: norm("q_norm")?,
+            k_norm: norm("k_norm")?,
+            out: self.matrix(&name("output"), width, queries)?,
+        })
     }
 
     /// The feed-forward block of layer `l`, whose tensors have their usual names.

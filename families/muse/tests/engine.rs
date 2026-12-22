@@ -1,0 +1,195 @@
+//! The engine against itself, on a small model with random weights: however a sequence is read, what follows must be the
+//! same.
+
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use monopoly_core::{Gguf, Value};
+use monopoly_muse::{Engine, Options};
+use monopoly_runtime::{Model, Row};
+use monopoly_testing::{Build, GREEDY, ROUNDING, alone, apart, begin, go_on, input};
+
+const D: usize = 384;
+const HEADS: usize = 4;
+const FF: usize = 640;
+/// The fourth attends to everything.
+const LAYERS: usize = 5;
+const VOCAB: usize = 288;
+const WINDOW: usize = 40;
+
+/// `mixed`: with formats that do not let tensors share a matrix.
+fn model(mixed: bool) -> PathBuf {
+    static PATHS: [OnceLock<PathBuf>; 2] = [OnceLock::new(), OnceLock::new()];
+    PATHS[usize::from(mixed)].get_or_init(|| write(mixed)).clone()
+}
+
+fn write(mixed: bool) -> PathBuf {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("small-muse-{mixed}.gguf"));
+    let mut b = Build::new(5);
+    b.file.kv("general.architecture", Value::Str("muse-glimmer".into()));
+    let kv_heads = 2;
+    for (key, v) in [
+        ("block_count", LAYERS),
+        ("embedding_length", D),
+        ("context_length", 4096),
+        ("feed_forward_length", FF),
+        ("attention.head_count", HEADS),
+        ("attention.head_count_kv", kv_heads),
+        ("attention.key_length", 128),
+        ("attention.value_length", 128),
+        ("attention.sliding_window", WINDOW),
+    ] {
+        b.number(&format!("muse-glimmer.{key}"), v);
+    }
+    for (key, v) in [
+        ("attention.layer_norm_rms_epsilon", 1e-5),
+        ("rope.freq_base", 5e5),
+        ("logit_scale", 0.7),
+        ("final_logit_softcapping", 20.0),
+    ] {
+        b.float(&format!("muse-glimmer.{key}"), v);
+    }
+    b.vocabulary("inkling2", VOCAB, &[]);
+
+    b.matrix("token_embd.weight", D, VOCAB, false);
+    b.matrix("output.weight", D, VOCAB, false);
+    b.values("output_norm.weight", &[D], 1.0, 0.1);
+    for l in 0..LAYERS {
+        let name = |s: &str| format!("blk.{l}.{s}.weight");
+        for norm in ["attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm"] {
+            b.values(&name(norm), &[D], 1.0, 0.1);
+        }
+        b.matrix(&name("attn_q"), D, HEADS * 128, false);
+        b.matrix(&name("attn_gate"), D, HEADS * 128, mixed);
+        b.matrix(&name("attn_k"), D, kv_heads * 128, mixed);
+        b.matrix(&name("attn_v"), D, kv_heads * 128, false);
+        b.matrix(&name("attn_output"), HEADS * 128, D, mixed);
+        b.values(&name("attn_q_norm"), &[128], 1.0, 0.1);
+        b.values(&name("attn_k_norm"), &[128], 1.0, 0.1);
+        b.matrix(&name("ffn_gate"), D, FF, mixed);
+        b.matrix(&name("ffn_up"), D, FF, false);
+        b.matrix(&name("ffn_down"), FF, D, mixed);
+    }
+    b.file.write(&path).unwrap();
+    path
+}
+
+fn load(mixed: bool, options: Options) -> Engine {
+    let small = Options { context: options.context.or(Some(512)), ..options };
+    Engine::load(Gguf::open(model(mixed)).unwrap(), &small, &mut |_, _| {}).unwrap()
+}
+
+fn text(n: usize, seed: u64) -> Vec<u32> {
+    monopoly_testing::text(n, seed, VOCAB)
+}
+
+/// A prompt gives the same logits in chunks of any size and token by token, and every token counts.
+#[test]
+fn chunks_and_steps() {
+    let _alone = alone();
+    for mixed in [false, true] {
+        let mut engines = [3, 8, 50, 512].map(|n| load(mixed, Options { chunk: Some(n), ..Options::default() }));
+        for n in [1, 2, 9, 70, 400] {
+            let tokens = text(n, 1);
+            let e = &mut engines[0];
+            e.reset(0).unwrap();
+            tokens.iter().for_each(|&token| e.step(0, token).unwrap());
+            let steps = e.logits().unwrap();
+            let read = |e: &mut Engine, tokens: &[u32]| {
+                e.reset(0).unwrap();
+                assert!(e.prefill(0, tokens, &mut |_| true).unwrap());
+                e.logits().unwrap()
+            };
+            for e in &mut engines {
+                let apart = apart(&steps, &read(e, &tokens));
+                assert!(apart < ROUNDING, "{n} tokens in chunks, mixed {mixed}: {apart}");
+            }
+            let mut other = tokens.clone();
+            other[n - 1] = (other[n - 1] + 1) % VOCAB as u32;
+            assert!(apart(&steps, &read(&mut engines[3], &other)) > 0.5);
+        }
+    }
+}
+
+/// Recorded steps are the same steps, also when another stream comes between them.
+#[test]
+fn recorded() {
+    let _alone = alone();
+    let texts = [true, false].map(|record| {
+        let mut e = load(true, Options { record, streams: 2, ..Options::default() });
+        begin(&mut e, 0, &text(60, 4));
+        begin(&mut e, 1, &text(5, 5));
+        let mut out = go_on(&mut e, 0, 10);
+        out.extend(go_on(&mut e, 1, 50));
+        out.extend(go_on(&mut e, 0, 10));
+        (out, e.logits().unwrap())
+    });
+    assert_eq!(texts[0], texts[1]);
+}
+
+/// Streams write the same together as alone, while the windows of some go around.
+#[test]
+fn streams() {
+    let _alone = alone();
+    let prompts = [text(100, 5), text(3, 6), text(170, 7)];
+    let mut e = load(false, Options { streams: 3, chunk: Some(16), ..Options::default() });
+    let alone = [0, 1, 2].map(|s| {
+        let first = begin(&mut e, 0, &prompts[s]).1;
+        let all = [vec![first], go_on(&mut e, 0, 40)].concat();
+        e.reset(0).unwrap();
+        all
+    });
+    let rows = [2, 0, 1].map(|stream| Row { stream, ..GREEDY });
+    let mut together = rows.map(|row| vec![begin(&mut e, row.stream, &prompts[row.stream]).1]);
+    for _ in 0..40 {
+        e.decode(&rows, &mut |i, token| {
+            together[i].push(token);
+            true
+        })
+        .unwrap();
+    }
+    for (row, tokens) in rows.iter().zip(&together) {
+        assert_eq!(tokens, &alone[row.stream], "stream {}", row.stream);
+    }
+}
+
+/// A stream goes on from wherever a prompt leaves what it has, if the windows still hold what is before that, and
+/// otherwise from the copy after its last prompt.
+#[test]
+fn prompts_go_on_from_what_is_known() {
+    let _alone = alone();
+    let mut e = load(false, Options { chunk: Some(16), ..Options::default() });
+    let first = text(200, 8);
+    let fork = |n: usize, seed: u64| [&first[..n], &text(20, seed)].concat();
+    let fresh = |e: &mut Engine, prompt: &[u32]| {
+        e.reset(0).unwrap();
+        assert_eq!(begin(e, 0, prompt).0, 0);
+        (e.logits().unwrap(), go_on(e, 0, 10))
+    };
+    // (how much is written after the first prompt, where the next one leaves it, how much of it is known)
+    for (written, at, known) in [(0, 180, 180), (0, 150, 150), (0, 100, 0), (30, 190, 190), (100, 200, 200), (100, 190, 0)] {
+        let next = fork(at, 9);
+        let (want, after) = fresh(&mut e, &next);
+        begin(&mut e, 0, &[1]);
+        assert_eq!(begin(&mut e, 0, &first).0, 0);
+        go_on(&mut e, 0, written);
+        let what = format!("{written} tokens after the prompt, and back to {at}");
+        assert_eq!(e.reusable(0, &input(&next)), known, "{what}");
+        assert_eq!(begin(&mut e, 0, &next).0, known, "{what}");
+        let apart = apart(&want, &e.logits().unwrap());
+        assert!(apart < ROUNDING, "{what}: {apart}");
+        assert_eq!(go_on(&mut e, 0, 10), after, "{what}");
+    }
+}
+
+#[test]
+fn limits() {
+    let _alone = alone();
+    let mut e = load(false, Options { context: Some(20), ..Options::default() });
+    assert!(e.begin(GREEDY, &input(&text(21, 1)), true, &mut |_| true).is_err());
+    begin(&mut e, 0, &text(20, 1));
+    assert!(e.decode(&[GREEDY], &mut |_, _| true).is_err());
+    let none = |options| Engine::load(Gguf::open(model(false)).unwrap(), &options, &mut |_, _| {}).is_err();
+    assert!(none(Options { drafts: Some(2), ..Options::default() }));
+    assert!(none(Options { context: Some(5000), ..Options::default() }));
+}

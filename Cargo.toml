@@ -18,6 +18,7 @@ monopoly-nvcc = { path = "crates/monopoly-nvcc" }
 monopoly-hub = { path = "crates/monopoly-hub" }
 monopoly-runtime = { path = "crates/monopoly-runtime" }
 monopoly-store = { path = "crates/monopoly-store" }
+monopoly-testing = { path = "crates/monopoly-testing" }
 monopoly-train = { path = "crates/monopoly-train" }
 monopoly-vision = { path = "crates/monopoly-vision" }
 monopoly-server = { path = "crates/monopoly-server" }
@@ -25,6 +26,7 @@ monopoly-families = { path = "crates/monopoly-families" }
 monopoly-deepseek = { path = "families/deepseek" }
 monopoly-glm = { path = "families/glm" }
 monopoly-inkling = { path = "families/inkling" }
+monopoly-muse = { path = "families/muse" }
 monopoly-qwen35 = { path = "families/qwen35" }
 monopoly-qwen4 = { path = "families/qwen4" }
 anyhow = "1.0.104"

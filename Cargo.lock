@@ -1117,6 +1117,7 @@ dependencies = [
  "monopoly-deepseek",
  "monopoly-glm",
  "monopoly-inkling",
+ "monopoly-muse",
  "monopoly-qwen35",
  "monopoly-qwen4",
  "monopoly-runtime",
@@ -1163,6 +1164,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "monopoly-muse"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "monopoly-core",
+ "monopoly-cuda",
+ "monopoly-engine",
+ "monopoly-runtime",
+ "monopoly-testing",
+ "serde_json",
+]
+
+[[package]]
 name = "monopoly-nvcc"
 version = "0.1.0"
 dependencies = [
@@ -1174,11 +1188,11 @@ name = "monopoly-qwen35"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "half",
  "monopoly-core",
  "monopoly-cuda",
  "monopoly-engine",
  "monopoly-runtime",
+ "monopoly-testing",
  "monopoly-vision",
  "serde_json",
 ]
@@ -1234,6 +1248,15 @@ dependencies = [
  "anyhow",
  "monopoly-core",
  "monopoly-cuda",
+]
+
+[[package]]
+name = "monopoly-testing"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "monopoly-core",
+ "monopoly-runtime",
 ]
 
 [[package]]

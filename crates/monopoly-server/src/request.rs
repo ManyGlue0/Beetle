@@ -193,7 +193,7 @@ pub fn read(
             let grammars = grammars.as_ref().map_err(|e| anyhow::anyhow!("structured output: {e:#}"))?;
             constraint = Some(Constraint::json(grammars, &schema, thinking, markers, n_vocab)?);
         } else if must_call {
-            constraint = Some(Constraint::call(thinking, markers, n_vocab));
+            constraint = Some(Constraint::call(format.calls(&tools), thinking, markers, n_vocab));
         }
         let limit = count(body, "thinking_token_budget")?.or(count(body, "reasoning_budget")?);
         // told not to reason, a model that opens its reasoning itself may still do so

@@ -67,11 +67,11 @@ impl Chat {
     pub fn new(tokenizer: Arc<Tokenizer>) -> Result<Self> {
         let id = |s: &str| tokenizer.id(s).with_context(|| format!("the tokenizer has no {s}"));
         let markers = Markers {
-            think: id("<think>")?,
+            think: Some(id("<think>")?),
             think_end: id("</think>")?,
             close: vec![id("</think>")?],
             text: None,
-            call: id(DSML)?,
+            call: Some(id(DSML)?),
             before_call: tokenizer.encode_text("\n\n<")?,
             ends: vec![id(END)?, id(USER)?],
         };
@@ -266,10 +266,10 @@ impl AnswerParser for Parser {
         if self.markers.ends.contains(&token) {
             answer.enter(Part::Text, &mut out);
             out.push(Event::End);
-        } else if token == self.markers.call {
+        } else if Some(token) == self.markers.call {
             answer.dsml(&mut out);
             answer.read(&self.types, &mut out);
-        } else if answer.part != Part::Calls && token == self.markers.think {
+        } else if answer.part != Part::Calls && Some(token) == self.markers.think {
             answer.enter(Part::Reasoning, &mut out);
         } else if answer.part != Part::Calls && token == self.markers.think_end {
             answer.enter(Part::Text, &mut out);

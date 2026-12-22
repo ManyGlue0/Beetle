@@ -147,7 +147,7 @@ impl Chat<'_> {
                 }
             }
             self.read.extend(close.into());
-            sampling.ban = Some(markers.think);
+            sampling.ban = markers.think;
         };
         self.open = parser.open();
         for event in parser.finish() {

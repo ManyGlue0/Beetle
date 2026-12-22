@@ -59,11 +59,11 @@ impl Chat {
     pub fn new(tokenizer: Arc<Tokenizer>, images: Option<Reader>) -> Result<Self> {
         let id = |s: &str| tokenizer.id(s).with_context(|| format!("the tokenizer has no {s}"));
         let markers = Markers {
-            think: id("<think>")?,
+            think: Some(id("<think>")?),
             think_end: id("</think>")?,
             close: vec![id("</think>")?],
             text: None,
-            call: id("<tool_call>")?,
+            call: Some(id("<tool_call>")?),
             before_call: Vec::new(),
             ends: vec![id("<|im_end|>")?, id("<|endoftext|>")?],
         };

@@ -58,11 +58,11 @@ impl Chat {
             end_turn: id(END_TURN)?,
         };
         let markers = Markers {
-            think: ids.thinking,
+            think: Some(ids.thinking),
             think_end: ids.end,
             close: vec![ids.end, ids.model],
-            text: Some(Block { open: ids.text, close: ids.end }),
-            call: ids.call,
+            text: Some(Block { open: vec![ids.text], tells: 0, close: ids.end }),
+            call: Some(ids.call),
             before_call: Vec::new(),
             ends: vec![ids.end_turn],
         };

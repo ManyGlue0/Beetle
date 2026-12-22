@@ -12,7 +12,7 @@ use monopoly_cuda::ops;
 use monopoly_cuda::{DevBuf, Gpu, args, attention};
 use monopoly_runtime::ImageRows;
 
-use crate::load::FeedForward;
+use crate::load::{Embed, FeedForward, Soften};
 use crate::network::{Memory, Network};
 use crate::state::{Kept, Scratch, Slots, State};
 
@@ -88,9 +88,26 @@ impl<N: Network> Pass<'_, N> {
         let (b, trunk) = (self.b, self.net.trunk());
         let d = trunk.output.k;
         ops::gather_rows(self.gpu, trunk.embeddings(), b.tokens.ptr, self.t, b.h.ptr)?;
-        let Tokens::Next { first: Some(start), .. } = self.rows else { return Ok(()) };
+        let Tokens::Next { first: Some(start), .. } = self.rows else { return self.after_embed() };
         let mut images = self.images.iter().filter_map(|image| image.within(start, self.t, d));
-        images.try_for_each(|(row, values)| self.gpu.write(at(&b.h, row * d), values))
+        images.try_for_each(|(row, values)| self.gpu.write(at(&b.h, row * d), values))?;
+        self.after_embed()
+    }
+
+    fn after_embed(&self) -> Result<()> {
+        let (b, trunk) = (self.b, self.net.trunk());
+        match trunk.embed {
+            Embed::Nothing => Ok(()),
+            Embed::Norm => {
+                self.gpu.launch("mp_unit", self.t, 1024, args![b.h.ptr, trunk.output.k as i32, trunk.eps])
+            }
+        }
+    }
+
+    fn soften(&self, logits: u64, rows: usize) -> Result<()> {
+        let trunk = self.net.trunk();
+        let (Some(Soften { scale, cap }), n) = (trunk.logits, rows * trunk.output.n) else { return Ok(()) };
+        self.gpu.launch("mp_soften", n.div_ceil(256), 256, args![logits, n as i64, scale, cap])
     }
 
     /// The tokens in `b.tokens` through all layers. The last output is then pending.
@@ -146,20 +163,23 @@ impl<N: Network> Pass<'_, N> {
     /// The logits of token `i` after `finish`.
     pub fn logits_of(&self, i: usize, logits: u64) -> Result<()> {
         let (b, output) = (self.b, &self.net.trunk().output);
-        ops::matvec(self.gpu, output, at(&b.x, i * output.k), b.q8.q8().at(i * output.k), logits, false)
+        ops::matvec(self.gpu, output, at(&b.x, i * output.k), b.q8.q8().at(i * output.k), logits, false)?;
+        self.soften(logits, 1)
     }
 
     /// The logits of the last token.
     pub fn last_logits(&self, logits: u64) -> Result<()> {
         let trunk = self.net.trunk();
         self.norm(&trunk.norm, self.t - 1, 1, self.last())?;
-        ops::matvec(self.gpu, &trunk.output, self.b.x.ptr, self.b.q8.q8(), logits, false)
+        ops::matvec(self.gpu, &trunk.output, self.b.x.ptr, self.b.q8.q8(), logits, false)?;
+        self.soften(logits, 1)
     }
 
     /// The logits of every token, and `finish`.
     pub fn all_logits(&self, logits: u64) -> Result<()> {
         self.finish()?;
-        self.step().product(&self.net.trunk().output, logits)
+        self.step().product(&self.net.trunk().output, logits)?;
+        self.soften(logits, self.t)
     }
 
     /// Bring the sums of `n` tokens from token `first` on up to date, and make their norm the input of the next

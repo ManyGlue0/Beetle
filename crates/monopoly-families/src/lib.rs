@@ -9,6 +9,7 @@ pub const FAMILIES: &[&dyn Family] = &[
     &monopoly_qwen35::Qwen35,
     &monopoly_glm::Glm,
     &monopoly_inkling::Inkling,
+    &monopoly_muse::Muse,
     &monopoly_deepseek::DeepSeek,
 ];
 

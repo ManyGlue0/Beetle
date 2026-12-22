@@ -26,6 +26,8 @@ pub const CATALOGUE: &[Line] = &[
     ("qwen4-35b", "unsloth/Qwen4-35B-A3B-GGUF", "Qwen4-35B-A3B-", "UD-IQ4_XS", Some("mmproj-BF16.gguf")),
     ("qwen3.8-27b", "unsloth/Qwen3.8-27B-GGUF", "Qwen3.8-27B-", "UD-Q4_K_XL", Some("mmproj-BF16.gguf")),
     ("qwen3.5-0.8b", "unsloth/Qwen3.5-0.8B-GGUF", "Qwen3.5-0.8B-", "UD-Q4_K_XL", Some("mmproj-BF16.gguf")),
+    ("muse-glimmer-1.5", "unsloth/Muse-Glimmer-1.5-30B-GGUF", "Muse-Glimmer-1.5-30B-", "UD-Q4_K_XL", None),
+    ("muse-glimmer", "unsloth/Muse-Glimmer-30B-GGUF", "Muse-Glimmer-30B-", "UD-Q4_K_XL", None),
     ("glm-5.3-flash", "unsloth/GLM-5.3-Flash-GGUF", "GLM-5.3-Flash-", "UD-IQ2_XXS", None),
     ("inkling-2-mini", "unsloth/Inkling-2-Mini-GGUF", "Inkling-2-Mini-", "UD-Q4_K_XL", Some("mmproj-F32.gguf")),
     (

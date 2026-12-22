@@ -22,6 +22,7 @@ Monopoly brings four engines together, and adds to them:
 | GLM-5.3-Flash | [GLM-SSD](https://github.com/ManyGlue0/GLM-SSD) |
 | DeepSeek V4 Flash | [DeepSeek-SSD](https://github.com/ManyGlue0/DeepSeek-SSD) |
 | Qwen3.5 to 3.8, the dense ones (tried: 3.5 with 0.8B and 3.8 with 27B) | written for Monopoly |
+| Muse Glimmer 1.5 | written for Monopoly |
 
 ## Building
 

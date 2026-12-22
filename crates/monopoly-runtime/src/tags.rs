@@ -49,9 +49,9 @@ impl AnswerParser for TagParser {
             out.push(Event::End);
         } else if self.part == Part::Call && token != self.form.end {
             self.body.extend(self.tokenizer.token_bytes(token));
-        } else if token == self.markers.call {
+        } else if Some(token) == self.markers.call {
             self.enter(Part::Call, &mut out);
-        } else if token == self.markers.think {
+        } else if Some(token) == self.markers.think {
             self.enter(Part::Reasoning, &mut out);
         } else if token == self.markers.think_end || token == self.form.end {
             self.enter(Part::Text, &mut out);

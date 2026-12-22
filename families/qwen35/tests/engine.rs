@@ -2,13 +2,13 @@
 //! same.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, OnceLock};
 
-use half::f16;
 use monopoly_core::sampling::Rng;
-use monopoly_core::{Gguf, Header, Sampling, Value, Writer, codecs};
+use monopoly_core::{Gguf, Header, Sampling, Value};
 use monopoly_qwen35::{Engine, Options, Qwen35};
 use monopoly_runtime::{Family, Free, Image, Input, Model, Placed, Row};
+use monopoly_testing::{Build, GREEDY, ROUNDING, alone, apart, begin, go_on, input};
 
 const D: usize = 384;
 const HEADS: usize = 4;
@@ -23,41 +23,6 @@ const VOCAB: usize = 288;
 const THINK: usize = 286;
 const IMAGE: usize = 287;
 
-struct Build {
-    file: Writer,
-    rng: Rng,
-}
-
-impl Build {
-    fn normal(&mut self) -> f32 {
-        let (u, v) = (1.0 - self.rng.uniform(), self.rng.uniform());
-        ((-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()) as f32
-    }
-
-    fn values(&mut self, name: &str, dims: &[usize], mean: f32, spread: f32) {
-        let n = dims.iter().product::<usize>();
-        let data = (0..n).flat_map(|_| (mean + spread * self.normal()).to_le_bytes()).collect();
-        self.file.tensor(name, dims, codecs::F32, data);
-    }
-
-    /// Q8_0 with rows of about the same length as their input's values, or F16.
-    fn matrix(&mut self, name: &str, k: usize, n: usize, half: bool) {
-        let size = 1.0 / (k as f32).sqrt();
-        if half {
-            let data = (0..k * n).flat_map(|_| f16::from_f32(size * self.normal()).to_le_bytes()).collect();
-            return self.file.tensor(name, &[k, n], codecs::F16, data);
-        }
-        let mut data = Vec::new();
-        for _ in 0..k * n / 32 {
-            let block: [f32; 32] = std::array::from_fn(|_| size * self.normal());
-            let scale = block.iter().fold(0.0f32, |m, v| m.max(v.abs())) / 127.0;
-            data.extend(f16::from_f32(scale).to_le_bytes());
-            data.extend(block.map(|v| (v / scale).round() as i8 as u8));
-        }
-        self.file.tensor(name, &[k, n], codecs::Q8_0, data);
-    }
-}
-
 /// `mixed`: with an output matrix of its own, and formats that do not let tensors share a matrix.
 fn model(mixed: bool) -> PathBuf {
     static PATHS: [OnceLock<PathBuf>; 2] = [OnceLock::new(), OnceLock::new()];
@@ -66,7 +31,7 @@ fn model(mixed: bool) -> PathBuf {
 
 fn write(mixed: bool) -> PathBuf {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("small-qwen35-{mixed}.gguf"));
-    let mut b = Build { file: Writer::default(), rng: Rng::new(5) };
+    let mut b = Build::new(5);
     b.file.kv("general.architecture", Value::Str("qwen35".into()));
     let ints = [
         ("block_count", LAYERS + 1),
@@ -91,21 +56,7 @@ fn write(mixed: bool) -> PathBuf {
     b.file.kv("qwen35.rope.freq_base", Value::F32(1e7));
     b.file.kv("qwen35.attention.layer_norm_rms_epsilon", Value::F32(1e-6));
     b.file.kv("qwen35.rope.dimension_sections", Value::Arr([11, 11, 10, 0].map(Value::I32).to_vec()));
-    let mut other = 255u32;
-    let mut token = |i: usize| match i {
-        33..=126 | 161..=172 | 174..=255 => char::from_u32(i as u32).unwrap().to_string(),
-        THINK => "<think>".into(),
-        IMAGE => "<|image_pad|>".into(),
-        256.. => format!("<{i}>"),
-        _ => {
-            other += 1;
-            char::from_u32(other).unwrap().to_string()
-        }
-    };
-    let tokens = (0..VOCAB).map(|i| Value::Str(token(i))).collect();
-    b.file.kv("tokenizer.ggml.model", Value::Str("gpt2".into()));
-    b.file.kv("tokenizer.ggml.pre", Value::Str("qwen35".into()));
-    b.file.kv("tokenizer.ggml.tokens", Value::Arr(tokens));
+    b.vocabulary("qwen35", VOCAB, &[(THINK, "<think>"), (IMAGE, "<|image_pad|>")]);
 
     b.matrix("token_embd.weight", D, VOCAB, false);
     b.values("output_norm.weight", &[D], 1.0, 0.1);
@@ -152,12 +103,6 @@ fn write(mixed: bool) -> PathBuf {
     path
 }
 
-/// One engine at a time.
-fn alone() -> MutexGuard<'static, ()> {
-    static ONE: Mutex<()> = Mutex::new(());
-    ONE.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 /// Without drafts if `options` does not say how many.
 fn load(mixed: bool, options: Options) -> Engine {
     let (context, drafts) = (options.context.or(Some(512)), options.drafts.or(Some(0)));
@@ -165,47 +110,10 @@ fn load(mixed: bool, options: Options) -> Engine {
     Engine::load(Gguf::open(model(mixed)).unwrap(), &small, &mut |_, _| {}).unwrap()
 }
 
+/// Random tokens, but none of those with a meaning.
 fn text(n: usize, seed: u64) -> Vec<u32> {
-    let mut rng = Rng::new(seed);
-    (0..n).map(|_| (rng.uniform() * VOCAB as f64) as u32 % THINK as u32).collect()
+    monopoly_testing::text(n, seed, VOCAB).iter().map(|t| t % THINK as u32).collect()
 }
-
-fn input(tokens: &[u32]) -> Input {
-    Input { tokens: tokens.to_vec(), images: Vec::new() }
-}
-
-const GREEDY: Row = Row { stream: 0, sampling: &Sampling::GREEDY, allowed: None, most: usize::MAX };
-
-/// The largest difference between two sets of logits, as a part of the largest logit.
-fn apart(a: &[f32], b: &[f32]) -> f32 {
-    let largest = a.iter().fold(0.0f32, |m, v| m.max(v.abs()));
-    assert!(largest > 0.0 && a.iter().chain(b).all(|v| v.is_finite()));
-    a.iter().zip(b).fold(0.0f32, |m, (a, b)| m.max((a - b).abs())) / largest
-}
-
-fn begin(e: &mut Engine, stream: usize, tokens: &[u32]) -> (usize, u32) {
-    let row = Row { stream, ..GREEDY };
-    let begun = e.begin(row, &input(tokens), true, &mut |_| true).unwrap().unwrap();
-    (begun.reused, begun.token)
-}
-
-/// Write until a stream has given `n` tokens.
-fn go_on(e: &mut Engine, stream: usize, n: usize) -> Vec<u32> {
-    let mut out = Vec::new();
-    while out.len() < n {
-        let row = Row { stream, most: n - out.len(), ..GREEDY };
-        e.decode(&[row], &mut |_, token| {
-            out.push(token);
-            true
-        })
-        .unwrap();
-    }
-    out
-}
-
-/// How far apart logits can be that were added up in another order: every product rounds its input to 8 bits, which
-/// makes more of a difference in the last bit. The largest seen was 0.026.
-const ROUNDING: f32 = 0.05;
 
 /// A prompt gives the same logits in chunks of any size and token by token, and every token counts.
 #[test]

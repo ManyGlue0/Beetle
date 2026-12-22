@@ -1,0 +1,123 @@
+//! What the families' tests share: writing small models with random weights, and driving an engine with them.
+
+use std::sync::{Mutex, MutexGuard};
+
+use half::f16;
+use monopoly_core::sampling::Rng;
+use monopoly_core::{Sampling, Value, Writer, codecs};
+use monopoly_runtime::{Input, Model, Row};
+
+/// A GGUF file in the making.
+pub struct Build {
+    pub file: Writer,
+    rng: Rng,
+}
+
+impl Build {
+    pub fn new(seed: u64) -> Self {
+        Self { file: Writer::default(), rng: Rng::new(seed) }
+    }
+
+    pub fn number(&mut self, key: &str, v: usize) {
+        self.file.kv(key, Value::U32(v as u32));
+    }
+
+    pub fn float(&mut self, key: &str, v: f32) {
+        self.file.kv(key, Value::F32(v));
+    }
+
+    /// A byte-level vocabulary of `n` tokens without merges: the bytes, and after them `<256>` and so on, or `special`.
+    pub fn vocabulary(&mut self, pre: &str, n: usize, special: &[(usize, &str)]) {
+        let mut other = 255u32;
+        let mut token = |i: usize| match i {
+            33..=126 | 161..=172 | 174..=255 => char::from_u32(i as u32).unwrap().to_string(),
+            256.. => special.iter().find(|(at, _)| *at == i).map_or(format!("<{i}>"), |(_, name)| name.to_string()),
+            _ => {
+                other += 1;
+                char::from_u32(other).unwrap().to_string()
+            }
+        };
+        let tokens = (0..n).map(|i| Value::Str(token(i))).collect();
+        self.file.kv("tokenizer.ggml.model", Value::Str("gpt2".into()));
+        self.file.kv("tokenizer.ggml.pre", Value::Str(pre.into()));
+        self.file.kv("tokenizer.ggml.tokens", Value::Arr(tokens));
+    }
+
+    fn normal(&mut self) -> f32 {
+        let (u, v) = (1.0 - self.rng.uniform(), self.rng.uniform());
+        ((-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()) as f32
+    }
+
+    /// Values around `mean`, as f32.
+    pub fn values(&mut self, name: &str, dims: &[usize], mean: f32, spread: f32) {
+        let n = dims.iter().product::<usize>();
+        let data = (0..n).flat_map(|_| (mean + spread * self.normal()).to_le_bytes()).collect();
+        self.file.tensor(name, dims, codecs::F32, data);
+    }
+
+    /// Q8_0 with rows of about the same length as their input's values, or F16.
+    pub fn matrix(&mut self, name: &str, k: usize, n: usize, half: bool) {
+        let size = 1.0 / (k as f32).sqrt();
+        if half {
+            let data = (0..k * n).flat_map(|_| f16::from_f32(size * self.normal()).to_le_bytes()).collect();
+            return self.file.tensor(name, &[k, n], codecs::F16, data);
+        }
+        let mut data = Vec::new();
+        for _ in 0..k * n / 32 {
+            let block: [f32; 32] = std::array::from_fn(|_| size * self.normal());
+            let scale = block.iter().fold(0.0f32, |m, v| m.max(v.abs())) / 127.0;
+            data.extend(f16::from_f32(scale).to_le_bytes());
+            data.extend(block.map(|v| (v / scale).round() as i8 as u8));
+        }
+        self.file.tensor(name, &[k, n], codecs::Q8_0, data);
+    }
+}
+
+/// One engine at a time.
+pub fn alone() -> MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn text(n: usize, seed: u64, vocabulary: usize) -> Vec<u32> {
+    let mut rng = Rng::new(seed);
+    (0..n).map(|_| (rng.uniform() * vocabulary as f64) as u32).collect()
+}
+
+pub fn input(tokens: &[u32]) -> Input {
+    Input { tokens: tokens.to_vec(), images: Vec::new() }
+}
+
+pub const GREEDY: Row = Row { stream: 0, sampling: &Sampling::GREEDY, allowed: None, most: usize::MAX };
+
+/// The largest difference between two sets of logits, as a part of the largest logit.
+pub fn apart(a: &[f32], b: &[f32]) -> f32 {
+    let largest = a.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(largest > 0.0 && a.iter().chain(b).all(|v| v.is_finite()));
+    a.iter().zip(b).fold(0.0f32, |m, (a, b)| m.max((a - b).abs())) / largest
+}
+
+/// Read a prompt. Returns how many tokens were known, and the first one written.
+pub fn begin(e: &mut impl Model, stream: usize, tokens: &[u32]) -> (usize, u32) {
+    let row = Row { stream, ..GREEDY };
+    let begun = e.begin(row, &input(tokens), true, &mut |_| true).unwrap().unwrap();
+    (begun.reused, begun.token)
+}
+
+/// Write until a stream has given `n` tokens.
+pub fn go_on(e: &mut impl Model, stream: usize, n: usize) -> Vec<u32> {
+    let mut out = Vec::new();
+    while out.len() < n {
+        let row = Row { stream, most: n - out.len(), ..GREEDY };
+        e.decode(&[row], &mut |_, token| {
+            out.push(token);
+            true
+        })
+        .unwrap();
+    }
+    out
+}
+
+/// How far apart logits can be that were added up in another order: every product rounds its input to 8 bits, which
+/// makes more of a difference in the last bit. The largest seen was 0.026.
+pub const ROUNDING: f32 = 0.05;

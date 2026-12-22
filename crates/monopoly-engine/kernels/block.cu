@@ -110,6 +110,21 @@ MP_KERNEL void mp_norm_add(float* __restrict__ h, const float* __restrict__ y, c
     if (threadIdx.x == 0) parts[row + (size_t)gridDim.y * gridDim.x + blockIdx.x] = sum;
 }
 
+// Rows of h, one per block of threads, divided by their root mean square.
+MP_KERNEL void mp_unit(float* __restrict__ h, int D, float eps) {
+    h += (size_t)blockIdx.x * D;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) ss += h[i] * h[i];
+    const float inv = 1.0f / sqrtf(block_sum(ss) / D + eps);
+    for (int i = threadIdx.x; i < D; i += blockDim.x) h[i] *= inv;
+}
+
+// x = cap tanh(scale / cap x) for n values.
+MP_KERNEL void mp_soften(float* __restrict__ x, int64_t n, float scale, float cap) {
+    const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] = cap * tanhf(x[i] * scale / cap);
+}
+
 // The input of the drafting head, grid (2, T), 1024 threads: row t is [rms(e[t]) * we ; rms(s) * ws], quantized, e the
 // token's embedding and s the trunk's normed output at the token before it: `before` for the first token, and then the
 // rows of `states`. D: a multiple of 32.

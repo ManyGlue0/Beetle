@@ -39,7 +39,7 @@ impl Grammars {
 
 /// The token after the text of an answer.
 fn text_end(markers: &Markers) -> u32 {
-    markers.text.map_or(markers.ends[0], |text| text.close)
+    markers.text.as_ref().map_or(markers.ends[0], |text| text.close)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -53,14 +53,16 @@ enum Part {
 
 enum Answer {
     Json(Box<Matcher>),
-    /// The tokens that open a call after the reasoning, and how many of them are there.
-    Call { opening: Vec<u32>, done: usize },
+    /// How a call can start, right after the reasoning and anywhere, and whether one has.
+    Call { ways: Vec<Vec<u32>>, openings: Vec<Vec<u32>>, begun: bool },
 }
 
 pub struct Constraint {
     answer: Answer,
     part: Part,
     markers: Markers,
+    /// The tokens so far, from where the present part starts.
+    written: Vec<u32>,
     /// Words of a mask, 32 tokens each.
     words: usize,
 }
@@ -77,39 +79,47 @@ impl Constraint {
         Ok(Self::new(Answer::Json(Box::new(grammars.matcher(schema)?)), thinking, markers, n_vocab))
     }
 
-    pub fn call(thinking: bool, markers: &Markers, n_vocab: usize) -> Self {
-        let opening = [&markers.close[1..], &markers.before_call, &[markers.call]].concat();
-        Self::new(Answer::Call { opening, done: 0 }, thinking, markers, n_vocab)
+    /// `openings`: how a call can start (`ChatFormat::calls`).
+    pub fn call(openings: Vec<Vec<u32>>, thinking: bool, markers: &Markers, n_vocab: usize) -> Self {
+        let ways = openings.iter().map(|call| [&markers.close[1..], call].concat()).collect();
+        Self::new(Answer::Call { ways, openings, begun: false }, thinking, markers, n_vocab)
     }
 
     fn new(answer: Answer, thinking: bool, markers: &Markers, n_vocab: usize) -> Self {
         let part = if thinking || markers.text.is_some() { Part::Free } else { Part::Answer };
-        Self { answer, part, markers: markers.clone(), words: n_vocab.div_ceil(32) }
+        Self { answer, part, markers: markers.clone(), written: Vec::new(), words: n_vocab.div_ceil(32) }
     }
 
     /// The tokens allowed next, a bit each, or nothing if they all are.
     pub fn mask(&mut self) -> Result<Option<Vec<u32>>> {
         let bit = |t: u32| (t as usize / 32, 1 << (t % 32));
-        let only = |t: u32| {
+        let only = |tokens: &[u32]| {
             let mut mask = vec![0; self.words];
-            mask[bit(t).0] = bit(t).1;
+            tokens.iter().for_each(|&t| mask[bit(t).0] |= bit(t).1);
             mask
         };
         Ok(match (&mut self.answer, self.part) {
-            (Answer::Call { opening, done }, _) if *done == opening.len() => None,
+            (Answer::Call { begun: true, .. }, _) => None,
             (answer, Part::Free) => {
                 // the other kind of answer
                 let other = match answer {
-                    Answer::Json(_) => Some(self.markers.call),
-                    Answer::Call { .. } => self.markers.text.map(|text| text.open),
+                    Answer::Json(_) => self.markers.call,
+                    Answer::Call { .. } => {
+                        let text = self.markers.text.as_ref();
+                        let next = text.filter(|text| self.written.ends_with(&text.open[..text.tells]));
+                        next.map(|text| text.open[text.tells])
+                    }
                 };
                 let mut mask = vec![u32::MAX; self.words];
                 self.markers.ends.iter().chain(&other).for_each(|&t| mask[bit(t).0] &= !bit(t).1);
                 Some(mask)
             }
-            (Answer::Call { opening, done }, _) => Some(only(opening[*done])),
-            (Answer::Json(_), Part::Over) => Some(only(self.markers.ends[0])),
-            (Answer::Json(matcher), _) if matcher.is_stopped() => Some(only(text_end(&self.markers))),
+            (Answer::Call { ways, .. }, _) => {
+                let next = |way: &Vec<u32>| way.strip_prefix(&self.written[..]).and_then(|rest| rest.first().copied());
+                Some(only(&ways.iter().filter_map(next).collect::<Vec<_>>()))
+            }
+            (Answer::Json(_), Part::Over) => Some(only(&self.markers.ends[..1])),
+            (Answer::Json(matcher), _) if matcher.is_stopped() => Some(only(&[text_end(&self.markers)])),
             (Answer::Json(matcher), _) => {
                 let mask = matcher.compute_mask_or_eos().map_err(|e| anyhow!("structured output: {e}"))?;
                 let mut mask = mask.as_slice().to_vec();
@@ -120,19 +130,21 @@ impl Constraint {
     }
 
     pub fn push(&mut self, token: u32) -> Result<()> {
-        let opens = match (&mut self.answer, self.markers.text) {
-            (Answer::Json(_), Some(text)) => text.open,
-            _ => self.markers.think_end,
+        self.written.push(token);
+        let opens = match (&mut self.answer, &self.markers.text) {
+            (Answer::Json(_), Some(text)) => self.written.ends_with(&text.open),
+            _ => token == self.markers.think_end,
         };
-        if let Answer::Call { opening, done } = &mut self.answer {
-            if token == self.markers.call {
-                *done = opening.len();
-            } else if self.part == Part::Answer && opening.get(*done) == Some(&token) {
-                *done += 1;
-            }
+        if let Answer::Call { ways, openings, begun } = &mut self.answer {
+            // a call can also start on its own, before or after the reasoning
+            let own = openings.iter().any(|call| self.written.ends_with(call));
+            *begun |= own || Some(token) == self.markers.call || self.part == Part::Answer && ways.contains(&self.written);
         }
         match (self.part, &mut self.answer) {
-            (Part::Free, _) if token == opens => self.part = Part::Answer,
+            (Part::Free, _) if opens => {
+                self.part = Part::Answer;
+                self.written.clear();
+            }
             (Part::Answer, Answer::Json(_)) if token == text_end(&self.markers) => self.part = Part::Over,
             (Part::Answer, Answer::Json(matcher)) if !self.markers.ends.contains(&token) => {
                 matcher.consume_token(token).map_err(|e| anyhow!("structured output: {e}"))?;
@@ -165,8 +177,9 @@ mod tests {
     fn a_call_must_come() {
         let ends = vec![END];
         let (close, before_call) = (vec![CLOSE], Vec::new());
-        let mut markers = Markers { think: THINK, think_end: CLOSE, close, text: None, call: CALL, before_call, ends };
-        let mut c = Constraint::call(true, &markers, 32);
+        let (think, call) = (Some(THINK), Some(CALL));
+        let mut markers = Markers { think, think_end: CLOSE, close, text: None, call, before_call, ends };
+        let mut c = Constraint::call(vec![vec![CALL]], true, &markers, 32);
         assert_eq!(allowed(&mut c), [THINK, CLOSE, TEXT, CALL, OPEN]);
         c.push(CLOSE).unwrap();
         assert_eq!(allowed(&mut c), [CALL]);
@@ -174,19 +187,17 @@ mod tests {
         assert_eq!(allowed(&mut c).len(), 6);
 
         // where the call's token does not come first
-        markers.before_call = vec![TEXT, OPEN];
-        let mut c = Constraint::call(false, &markers, 32);
+        let mut c = Constraint::call(vec![vec![TEXT, OPEN, CALL]], false, &markers, 32);
         for token in [TEXT, OPEN, CALL] {
             assert_eq!(allowed(&mut c), [token]);
             c.push(token).unwrap();
         }
         assert_eq!(allowed(&mut c).len(), 6);
-        markers.before_call.clear();
 
         // where the model opens each part itself
-        markers.text = Some(Block { open: TEXT, close: CLOSE });
+        markers.text = Some(Block { open: vec![TEXT], tells: 0, close: CLOSE });
         markers.close.push(OPEN);
-        let mut c = Constraint::call(false, &markers, 32);
+        let mut c = Constraint::call(vec![vec![CALL]], false, &markers, 32);
         for token in [OPEN, THINK, CLOSE] {
             assert_eq!(allowed(&mut c), [THINK, CLOSE, CALL, OPEN]);
             c.push(token).unwrap();
@@ -195,6 +206,25 @@ mod tests {
             assert_eq!(allowed(&mut c), [token]);
             c.push(token).unwrap();
         }
+        assert_eq!(allowed(&mut c).len(), 6);
+
+        // where every part starts the same, and a call by its tool: OPEN CALL or OPEN CLOSE, but text is OPEN TEXT
+        markers.text = Some(Block { open: vec![OPEN, TEXT, THINK], tells: 1, close: END });
+        markers.call = None;
+        markers.close.truncate(1);
+        let ways = || vec![vec![OPEN, CALL], vec![OPEN, CLOSE]];
+        let mut c = Constraint::call(ways(), true, &markers, 32);
+        assert_eq!(allowed(&mut c), [THINK, CLOSE, TEXT, CALL, OPEN]);
+        c.push(OPEN).unwrap();
+        assert_eq!(allowed(&mut c), [THINK, CLOSE, CALL, OPEN]);
+        c.push(CALL).unwrap();
+        assert_eq!(allowed(&mut c).len(), 6);
+        let mut c = Constraint::call(ways(), true, &markers, 32);
+        [OPEN, THINK, CLOSE].into_iter().for_each(|token| c.push(token).unwrap());
+        assert_eq!(allowed(&mut c), [OPEN]);
+        c.push(OPEN).unwrap();
+        assert_eq!(allowed(&mut c), [CLOSE, CALL]);
+        c.push(CLOSE).unwrap();
         assert_eq!(allowed(&mut c).len(), 6);
     }
 }

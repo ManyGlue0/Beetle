@@ -9,8 +9,8 @@ use crate::ImageReader;
 /// Tokens with a meaning of their own in an answer.
 #[derive(Clone, Debug)]
 pub struct Markers {
-    /// Opens the reasoning.
-    pub think: u32,
+    /// Opens the reasoning, in formats that have a token for it.
+    pub think: Option<u32>,
     /// Closes it.
     pub think_end: u32,
     /// What to write to end the reasoning early, so that the answer follows: `think_end`, and what opens the answer.
@@ -18,8 +18,8 @@ pub struct Markers {
     /// Around the text of an answer, in formats where the model opens each part itself. In the others the prompt opens
     /// the reasoning or the answer, and the answer follows the reasoning.
     pub text: Option<Block>,
-    /// Opens a tool call.
-    pub call: u32,
+    /// Opens a tool call, in formats that have a token for it.
+    pub call: Option<u32>,
     /// What the format has right before it, in formats where the token does not come first.
     pub before_call: Vec<u32>,
     /// End a turn; the first is the one the format writes.
@@ -30,15 +30,17 @@ impl Markers {
     /// What ends the reasoning early. Without `tools` to call there is nothing but the answer to go on with, so that is
     /// opened too: a model held back from reasoning might write its thoughts where no part is open.
     pub fn closing(&self, tools: bool) -> Vec<u32> {
-        let text = self.text.filter(|_| !tools).map(|text| text.open);
-        self.close.iter().copied().chain(text).collect()
+        let text = self.text.iter().filter(|_| !tools).flat_map(|text| &text.open);
+        self.close.iter().chain(text).copied().collect()
     }
 }
 
 /// The tokens that open and close a part of an answer.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Block {
-    pub open: u32,
+    pub open: Vec<u32>,
+    /// Which of `open` tells it from the other parts: the ones before it can open those too.
+    pub tells: usize,
     pub close: u32,
 }
 
@@ -70,6 +72,12 @@ pub trait ChatFormat: Send + Sync {
     fn parser(&self, tools: &[Value], effort: Effort) -> Box<dyn AnswerParser>;
 
     fn markers(&self) -> &Markers;
+
+    /// The ways a call of one of `tools` can start, in place of an answer.
+    fn calls(&self, _tools: &[Value]) -> Vec<Vec<u32>> {
+        let markers = self.markers();
+        vec![markers.before_call.iter().copied().chain(markers.call).collect()]
+    }
 
     /// How it takes images, if the model was loaded with its image encoder.
     fn images(&self) -> Option<&dyn ImageReader>;

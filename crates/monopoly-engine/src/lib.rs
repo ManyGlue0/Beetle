@@ -15,7 +15,7 @@ mod stream;
 pub use chain::{Chain, Head};
 pub use draft::Drafter;
 pub use engine::{Engine, Short, Work};
-pub use load::{FeedForward, Loader, Trunk, check, room};
+pub use load::{Embed, FeedForward, Loader, Soften, Trunk, check, room};
 pub use network::{Config, DrafterShape, Memory, Network, NoVision, Rope, Shape, Vision};
 pub use pass::{After, Pass, Tokens};
 pub use plan::{Options, plan};
