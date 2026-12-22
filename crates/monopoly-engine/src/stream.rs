@@ -1,8 +1,8 @@
 //! What the streams do: read a prompt, reusing what they know of it, and write on, alone or together.
 //!
-//! Most of a stream's state is per position, and a prefix of it stays valid. The recurrent part cannot be rewound, so a
-//! copy of it is kept for each prompt. A later prompt goes on from the last token, if it starts with everything read so
-//! far, or from that copy. In a chat the last answer often comes back without its reasoning, or a little different from
+//! Most of a stream's state is per position, and a prefix of it stays valid. Recurrent state cannot be rewound, and
+//! windows not by much, so a copy of those is kept for each prompt. A later prompt goes on from the last token that both
+//! have, if the state after it is still there, or from that copy. In a chat the last answer often comes back without its reasoning, or a little different from
 //! how it was written, so the copy is of the state before the reasoning starts, at the end of the prompt.
 
 use std::sync::Arc;
@@ -24,6 +24,8 @@ const START: usize = 8;
 pub struct Stream {
     /// The tokens read.
     pub tokens: Vec<u32>,
+    /// How many there were at most since the last start or copy: later ones are gone, but can have left their traces.
+    written: usize,
     /// The images among them. When reading was stopped, some can be past the last token.
     images: Vec<Span>,
     /// The token given last, which is not read yet.
@@ -38,31 +40,31 @@ pub struct Stream {
     pub pace: Pace,
 }
 
+impl Stream {
+    pub fn add(&mut self, tokens: &[u32]) {
+        self.tokens.extend_from_slice(tokens);
+        self.written = self.written.max(self.tokens.len());
+    }
+}
+
 impl<N: Network> Engine<N> {
     /// Start a new sequence.
     pub fn reset(&mut self, stream: usize) -> Result<()> {
         self.settle(stream)?;
         let state = &mut self.streams[stream];
         state.tokens.clear();
-        (state.next, state.copied) = (None, 0);
+        (state.next, state.copied, state.written) = (None, 0, 0);
         if !std::mem::take(&mut state.images).is_empty() {
             N::Vision::place(&self.gpu, &self.state, stream, &[])?;
         }
         self.leave_step();
         // positions not written yet are never read, so only the recurrent state is cleared
-        self.changing(stream).into_iter().try_for_each(|(piece, bytes)| self.gpu.clear_at(piece, bytes))
+        self.state.all_changing(stream).into_iter().try_for_each(|(piece, bytes)| self.gpu.clear_at(piece, bytes))
     }
 
-    /// What every token changes, in the model and in the drafter.
-    fn changing(&self, stream: usize) -> Vec<(u64, usize)> {
-        let mut pieces = self.state.changing(stream);
-        pieces.extend(self.state.changing_of_drafter(stream));
-        pieces
-    }
-
-    /// The pieces a copy consists of: what every token changes, and the logits after the last token with the best one.
+    /// The pieces a copy consists of: what later tokens overwrite, and the logits after the last token with the best one.
     fn copied(&self, stream: usize) -> Vec<(u64, usize)> {
-        let mut pieces = self.changing(stream);
+        let mut pieces = self.state.overwritten(stream);
         pieces.extend([&self.logits, &self.next].map(|b| (b.ptr, b.bytes)));
         pieces
     }
@@ -97,6 +99,7 @@ impl<N: Network> Engine<N> {
         }
         let n = state.copied;
         self.streams[stream].tokens.truncate(n);
+        self.streams[stream].written = n;
         self.logits_of = Some((stream, n));
         Ok(())
     }
@@ -107,11 +110,20 @@ impl<N: Network> Engine<N> {
         n > 0 && prompt.starts_with(&tokens[..n], images)
     }
 
-    /// Whether a stream can go on from its last token to `prompt`.
-    fn goes_on(&self, stream: usize, prompt: &Input) -> bool {
-        let n = self.streams[stream].tokens.len();
+    /// How many of the tokens a stream has it can go on from to `prompt`.
+    fn kept(&self, stream: usize, prompt: &Input) -> usize {
+        let Stream { tokens, images, written, .. } = &self.streams[stream];
+        let n = tokens.len();
         // with nothing left to read, the logits must be there
-        self.agrees(stream, n, prompt) && (n < prompt.len() || self.logits_of == Some((stream, n)))
+        if self.agrees(stream, n, prompt) && (n < prompt.len() || self.logits_of == Some((stream, n))) {
+            return n;
+        }
+        let same = tokens.iter().zip(&prompt.tokens).take_while(|(a, b)| a == b).count().min(prompt.len() - 1);
+        // up to the first image that is not the same in both
+        let ends = |known: &[Span], others: &[Span]| known.iter().find(|i| !others.contains(i)).map_or(same, |i| i.first);
+        let theirs: Vec<Span> = prompt.spans().collect();
+        let same = same.min(ends(images, &theirs)).min(ends(&theirs, images));
+        if self.state.holds(*written, same) { same } else { 0 }
     }
 
     /// How many tokens of a prompt the ones that go on from it will have too.
@@ -124,13 +136,17 @@ impl<N: Network> Engine<N> {
 
     /// Bring a stream to a prefix of `prompt`, the longest it still knows. Returns its length.
     fn rewind(&mut self, stream: usize, prompt: &Input) -> Result<usize> {
-        let copied = self.streams[stream].copied;
-        if self.goes_on(stream, prompt) {
-            return Ok(self.streams[stream].tokens.len());
-        }
-        if self.agrees(stream, copied, prompt) {
+        let (copied, kept) = (self.streams[stream].copied, self.kept(stream, prompt));
+        if self.agrees(stream, copied, prompt) && copied > kept {
             self.restore(stream)?;
             return Ok(copied);
+        }
+        if kept > 0 {
+            if kept < self.streams[stream].tokens.len() {
+                self.leave_step();
+                self.streams[stream].tokens.truncate(kept);
+            }
+            return Ok(kept);
         }
         self.reset(stream)?;
         Ok(0)
@@ -183,7 +199,7 @@ impl<N: Network> Engine<N> {
             let stream = &mut self.streams[row.stream];
             table.extend([row.stream as i32, stream.tokens.len() as i32]);
             let next = stream.next.take().expect("no token to read");
-            stream.tokens.push(next);
+            stream.add(&[next]);
             tokens.push(next);
         }
         let (short, gpu, n) = (&self.short, &self.gpu, self.shape.vocab);
@@ -233,7 +249,7 @@ impl<N: Network> Model for Engine<N> {
     }
 
     fn context(&self) -> usize {
-        self.state.positions
+        self.state.rooms.positions
     }
 
     fn tokens(&self, stream: usize) -> &[u32] {
@@ -241,11 +257,8 @@ impl<N: Network> Model for Engine<N> {
     }
 
     fn reusable(&self, stream: usize, prompt: &Input) -> usize {
-        let state = &self.streams[stream];
-        if self.goes_on(stream, prompt) {
-            return state.tokens.len();
-        }
-        if self.agrees(stream, state.copied, prompt) { state.copied } else { 0 }
+        let copied = self.streams[stream].copied;
+        self.kept(stream, prompt).max(if self.agrees(stream, copied, prompt) { copied } else { 0 })
     }
 
     fn begin(
@@ -258,7 +271,7 @@ impl<N: Network> Model for Engine<N> {
         let s = row.stream;
         ensure!(s < self.streams.len(), "there is no stream {s}");
         ensure!(!prompt.is_empty(), "an empty prompt");
-        let context = self.state.positions;
+        let context = self.state.rooms.positions;
         ensure!(prompt.len() <= context, "the prompt has {} tokens and the context {context}", prompt.len());
         prompt.check_images(self.images())?;
         self.settle(s)?;

@@ -10,7 +10,7 @@ use monopoly_runtime::{Footprint, Free, Place, Plan, Wishes};
 use crate::SHORT;
 use crate::load::{ram_bytes, vram_bytes};
 use crate::network::{Config, DrafterShape, Network, Shape, Vision};
-use crate::state::{Scratch, State};
+use crate::state::{Rooms, Scratch, State};
 
 const F32: usize = size_of::<f32>();
 const MIB: usize = 1 << 20;
@@ -83,15 +83,15 @@ fn footprint<'a, C: Config>(
 
     let short = SHORT.max(1 + drafts);
     let scratch = Scratch::bytes(cfg, shape, 1) + Scratch::bytes(cfg, shape, short);
-    // a stream has its state and the copy to come back to
+    // for each draft; the logits of a short pass, and of each stream's copy
     let changing = State::changing_bytes(shape.layers.iter().flatten());
     let logits = shape.vocab * F32;
-    let fixed = scratch + streams * (changing + logits) + short * logits + RESERVE;
-    let rest = move |context: usize, chunk, head| {
+    let fixed = scratch + (streams + short) * logits + RESERVE;
+    let rest = move |context: usize, chunk: usize, head| {
         let drafter = drafter.filter(|_| head);
         let memory = drafter.map_or(&[][..], |d| &d.memory);
         let of_drafter = drafter.map_or(0, |d| d.vram + drafts * changing + logits);
-        let states = streams * State::bytes(shape, memory, context);
+        let states = streams * State::bytes(shape, memory, Rooms::new(context, chunk.max(short)));
         vram_bytes(model, shape) + of_drafter + fixed + Scratch::bytes(cfg, shape, chunk) + states
     };
     Ok(Footprint {

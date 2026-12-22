@@ -2,7 +2,8 @@
 
 use anyhow::Result;
 use monopoly_cuda::DevBuf;
-use monopoly_cuda::gated::{ATTENTION_HEAD, Attention, DELTA_HEAD, DeltaNet};
+use monopoly_cuda::attention::{Attention, Gate};
+use monopoly_cuda::gated::{DELTA_HEAD, DeltaNet};
 use monopoly_cuda::ops::Matrix;
 use monopoly_engine::{FeedForward, Loader, Trunk};
 
@@ -99,13 +100,14 @@ fn delta_net(loader: &Loader, c: &Config, name: &dyn Fn(&str) -> String) -> Resu
 
 fn attention(loader: &Loader, c: &Config, name: &dyn Fn(&str) -> String) -> Result<Mixer> {
     let (d, h) = (c.n_embd, &c.heads);
-    let (queries, kv) = (h.queries * ATTENTION_HEAD, h.kv * ATTENTION_HEAD);
+    let (queries, kv) = (h.values(), h.kv * h.size);
     Ok(Mixer::Attention(Attention {
         q: loader.matrix(&name("attn_q.weight"), 2 * queries, d)?,
+        gate: Gate::PerHead,
         k: loader.matrix(&name("attn_k.weight"), kv, d)?,
         v: loader.matrix(&name("attn_v.weight"), kv, d)?,
-        q_norm: loader.vector(&name("attn_q_norm.weight"), ATTENTION_HEAD)?,
-        k_norm: loader.vector(&name("attn_k_norm.weight"), ATTENTION_HEAD)?,
+        q_norm: Some(loader.vector(&name("attn_q_norm.weight"), h.size)?),
+        k_norm: Some(loader.vector(&name("attn_k_norm.weight"), h.size)?),
         out: loader.matrix(&name("attn_output.weight"), d, queries)?,
     }))
 }

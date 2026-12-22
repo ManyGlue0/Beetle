@@ -6,14 +6,15 @@
 //! and writes the sums anyway.
 
 use anyhow::Result;
+use monopoly_cuda::attention::{Attention, Cache, Cells, Heads, Places, Prefix};
 use monopoly_cuda::gated::{self, Step};
 use monopoly_cuda::ops;
-use monopoly_cuda::{DevBuf, Gpu, args};
+use monopoly_cuda::{DevBuf, Gpu, args, attention};
 use monopoly_runtime::ImageRows;
 
 use crate::load::FeedForward;
 use crate::network::{Memory, Network};
-use crate::state::{Scratch, Slots, State};
+use crate::state::{Kept, Scratch, Slots, State};
 
 /// Up to so many tokens, a norm is spread over more threads than one block has.
 const FEW: usize = 8;
@@ -104,7 +105,27 @@ impl<N: Network> Pass<'_, N> {
         if self.prefix().is_some() {
             return Ok(());
         }
-        self.step().spans(self.b.position.ptr, self.state.positions, self.b.spans.ptr)
+        self.b.windows.iter().try_for_each(|&window| {
+            let (cells, ring) = self.state.rooms.cells(window);
+            self.step().spans(self.b.position.ptr, window, cells, ring, self.b.spans(window))
+        })
+    }
+
+    /// Attention over `b.x`, with its output in `b.y`. `kept`: the layer's keys and values; `rope`: the number of its
+    /// table; `scratch`: room for `Heads::scratch`.
+    pub fn attention(&self, w: &Attention, h: Heads, kept: &[Kept], rope: usize, scratch: &[u64]) -> Result<()> {
+        let [k, v] = kept else { unreachable!("attention remembers keys and values") };
+        let Memory::Rows { window, .. } = k.memory else { unreachable!("keys are rows") };
+        let (b, step, (cells, ring)) = (self.b, self.step(), self.state.rooms.cells(window));
+        let m = &attention::Scratch::new(scratch, attention::chunks(self.gpu, h.kv, b.cap));
+        let cache = Cache { k: &k.all, v: &v.all, formats: self.state.kv, cells, ring };
+        let position = b.position.ptr;
+        step.products(b.x.ptr, &step.attention_in(w, h, m))?;
+        step.remember(w, h, cache, Places { position, rope: &self.state.ropes[rope].all }, m)?;
+        match self.prefix() {
+            Some(end) => step.attend_prefix(w, h, cache, Prefix { position, end, window }, m, b.y.ptr),
+            None => step.attend(w, h, cache, Cells::Spans(b.spans(window)), m, b.y.ptr),
+        }
     }
 
     /// How the output before layer `l` is added.

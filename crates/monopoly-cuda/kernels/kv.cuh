@@ -1,5 +1,5 @@
-// KV cache formats of the sparse attention layers. A cache is [cell][n_kv] rows of 256 channels (head size 256),
-// each row KV_ROW(fmt) bytes, 16-byte aligned:
+// KV cache formats of the attention layers. A cache is [cell][n_kv] rows of HD channels, HD the head size, a multiple of
+// 32. A row has kv_row(fmt, HD) bytes, a multiple of 8. For 256 channels:
 //   0 f16 (512 B): 256 halves.
 //   1 q8  (272 B): 256 int8 | 8 f16 scales. Values -127..127 (symmetric).
 //   2 q6  (208 B): 128 B low nibbles (channel c: byte c / 2, the low nibble for even c) | 64 B high bits (channel c:
@@ -23,9 +23,9 @@ __device__ __forceinline__ int ring_lo(int nblk, int bs, int wrap) {
 }
 
 enum : int { KV_F16 = 0, KV_Q8 = 1, KV_Q6 = 2, KV_Q4 = 3 };
-__host__ __device__ constexpr int kv_row(int fmt) { return fmt == KV_Q8 ? 272 : fmt == KV_Q6 ? 208 : fmt == KV_Q4 ? 144 : 512; }
 // offset of the scales in a row
-__host__ __device__ constexpr int kv_sc(int fmt) { return fmt == KV_Q8 ? 256 : fmt == KV_Q6 ? 192 : 128; }
+__host__ __device__ constexpr int kv_sc(int fmt, int hd) { return fmt == KV_Q8 ? hd : fmt == KV_Q6 ? hd * 3 / 4 : hd / 2; }
+__host__ __device__ constexpr int kv_row(int fmt, int hd) { return fmt == KV_F16 ? 2 * hd : (kv_sc(fmt, hd) + hd / 16 + 7) / 8 * 8; }
 
 __device__ __forceinline__ float kv_h2f(uint16_t h) {
     float f;
@@ -39,16 +39,16 @@ __device__ __forceinline__ uint16_t kv_f2h(float f) {
     return h;
 }
 
-// Store channel c (IEEE divisions, so the stored row does not depend on --use_fast_math) (thread c of a block of 256: one quant group per warp, every lane takes part) of cache row `row`.
-__device__ __forceinline__ void kv_store(void* cache, int fmt, size_t row, int c, float v) {
-    uint8_t* r = reinterpret_cast<uint8_t*>(cache) + row * kv_row(fmt);
+// Store channel c (IEEE divisions, so the stored row does not depend on --use_fast_math) (thread c of a block of hd: one quant group per warp, every lane takes part) of cache row `row`.
+__device__ __forceinline__ void kv_store(void* cache, int fmt, int hd, size_t row, int c, float v) {
+    uint8_t* r = reinterpret_cast<uint8_t*>(cache) + row * kv_row(fmt, hd);
     if (fmt == KV_F16) {
         reinterpret_cast<uint16_t*>(r)[c] = kv_f2h(v);
         return;
     }
     const int lane = threadIdx.x & 31;
     const float amax = warp_max(fabsf(v));
-    uint16_t* sc = reinterpret_cast<uint16_t*>(r + kv_sc(fmt));
+    uint16_t* sc = reinterpret_cast<uint16_t*>(r + kv_sc(fmt, hd));
     if (fmt == KV_Q8) {
         const uint16_t sh = kv_f2h(__fdiv_rn(amax, 127.0f));
         const float s = kv_h2f(sh);
@@ -73,37 +73,68 @@ __device__ __forceinline__ void kv_store(void* cache, int fmt, size_t row, int c
     }
     const int q1 = __shfl_down_sync(0xffffffffu, q, 1), q2 = __shfl_down_sync(0xffffffffu, q, 2), q3 = __shfl_down_sync(0xffffffffu, q, 3);
     if ((c & 1) == 0) r[c >> 1] = (uint8_t)((q & 15) | ((q1 & 15) << 4));
-    if (fmt == KV_Q6 && (c & 3) == 0) r[128 + (c >> 2)] = (uint8_t)((q >> 4) | ((q1 >> 4) << 2) | ((q2 >> 4) << 4) | ((q3 >> 4) << 6));
+    if (fmt == KV_Q6 && (c & 3) == 0) r[hd / 2 + (c >> 2)] = (uint8_t)((q >> 4) | ((q1 >> 4) << 2) | ((q2 >> 4) << 4) | ((q3 >> 4) << 6));
     if (lane == 0) sc[c >> 5] = sh;
 }
 
-// Channels 8 j .. 8 j + 7 of cache row `row`, as floats.
-__device__ __forceinline__ void kv_load8(const void* cache, int fmt, size_t row, int j, float (&o)[8]) {
-    const uint8_t* r = reinterpret_cast<const uint8_t*>(cache) + row * kv_row(fmt);
+// Channels N j .. N j + N - 1 of cache row `row`, as floats. N: 2, 4, 8 or 16.
+template <int N>
+__device__ __forceinline__ void kv_load(const void* cache, int fmt, int hd, size_t row, int j, float (&o)[N]) {
+    const uint8_t* r = reinterpret_cast<const uint8_t*>(cache) + row * kv_row(fmt, hd);
     if (fmt == KV_F16) {
-        const uint4 u = *reinterpret_cast<const uint4*>(r + 16 * j);
-        const uint32_t w[4] = {u.x, u.y, u.z, u.w};
+        uint32_t w[N / 2];
+        if constexpr (N >= 8) {
 #pragma unroll
-        for (int i = 0; i < 4; ++i) o[2 * i] = kv_h2f((uint16_t)w[i]), o[2 * i + 1] = kv_h2f((uint16_t)(w[i] >> 16));
+            for (int i = 0; i < N / 8; ++i) {
+                const uint4 u = reinterpret_cast<const uint4*>(r + 2 * N * j)[i];
+                w[4 * i] = u.x, w[4 * i + 1] = u.y, w[4 * i + 2] = u.z, w[4 * i + 3] = u.w;
+            }
+        } else if constexpr (N == 4) {
+            const uint2 u = *reinterpret_cast<const uint2*>(r + 8 * j);
+            w[0] = u.x, w[1] = u.y;
+        } else {
+            w[0] = *reinterpret_cast<const uint32_t*>(r + 4 * j);
+        }
+#pragma unroll
+        for (int i = 0; i < N / 2; ++i) o[2 * i] = kv_h2f((uint16_t)w[i]), o[2 * i + 1] = kv_h2f((uint16_t)(w[i] >> 16));
         return;
     }
-    const float s = kv_h2f(reinterpret_cast<const uint16_t*>(r + kv_sc(fmt))[j >> 2]);
+    const float s = kv_h2f(reinterpret_cast<const uint16_t*>(r + kv_sc(fmt, hd))[N * j >> 5]);
     if (fmt == KV_Q8) {
-        const uint2 u = *reinterpret_cast<const uint2*>(r + 8 * j);
+        if constexpr (N >= 8) {
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            o[i] = (float)(int8_t)(u.x >> (8 * i)) * s;
-            o[4 + i] = (float)(int8_t)(u.y >> (8 * i)) * s;
+            for (int u = 0; u < N / 8; ++u) {
+                const uint2 v = reinterpret_cast<const uint2*>(r + N * j)[u];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    o[8 * u + i] = (float)(int8_t)(v.x >> (8 * i)) * s;
+                    o[8 * u + 4 + i] = (float)(int8_t)(v.y >> (8 * i)) * s;
+                }
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < N; ++i) o[i] = (float)reinterpret_cast<const int8_t*>(r)[N * j + i] * s;
         }
         return;
     }
-    const uint32_t lo = *reinterpret_cast<const uint32_t*>(r + 4 * j);
-    if (fmt == KV_Q6) {
-        const uint32_t hi = *reinterpret_cast<const uint16_t*>(r + 128 + 2 * j);
+    // up to 8 channels at a time
+    constexpr int M = N < 8 ? N : 8;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) o[i] = (float)((int)(((lo >> (4 * i)) & 15) | (((hi >> (2 * i)) & 3) << 4)) - 32) * s;
-    } else {
+    for (int u = 0; u < N / M; ++u) {
+        const int c = N * j + M * u;
+        uint32_t lo = 0, hi = 0;
+        if constexpr (M == 8) {
+            lo = *reinterpret_cast<const uint32_t*>(r + c / 2);
+        } else {
+            lo = M == 4 ? *reinterpret_cast<const uint16_t*>(r + c / 2) : r[c / 2];
+        }
+        if (fmt == KV_Q6) {
+            hi = M == 8 ? *reinterpret_cast<const uint16_t*>(r + hd / 2 + c / 4) : r[hd / 2 + c / 4] >> (2 * (c % 4));
 #pragma unroll
-        for (int i = 0; i < 8; ++i) o[i] = (float)((int)((lo >> (4 * i)) & 15) - 8) * s;
+            for (int i = 0; i < M; ++i) o[M * u + i] = (float)((int)(((lo >> (4 * i)) & 15) | (((hi >> (2 * i)) & 3) << 4)) - 32) * s;
+        } else {
+#pragma unroll
+            for (int i = 0; i < M; ++i) o[M * u + i] = (float)((int)((lo >> (4 * i)) & 15) - 8) * s;
+        }
     }
 }

@@ -50,7 +50,7 @@ impl<N: Network> Engine<N> {
     /// Whether the next pass of a row can be one with drafts.
     pub(crate) fn can_draft(&self, row: &Row) -> bool {
         // the drafts are positions too, even those that are taken back
-        let room = |count| self.streams[row.stream].tokens.len() + 1 + count <= self.state.positions;
+        let room = |count| self.streams[row.stream].tokens.len() + 1 + count <= self.state.rooms.positions;
         row.most > 1 && row.allowed.is_none() && self.drafting.as_ref().is_some_and(|d| room(d.most))
     }
 
@@ -173,8 +173,8 @@ impl<N: Network> Engine<N> {
         let drafts: Vec<u32> = self.gpu.read(self.drafting().drafts.ptr, self.streams[s].started)?;
         let stream = &mut self.streams[s];
         stream.started = 0;
-        stream.tokens.push(next);
-        stream.tokens.extend_from_slice(&drafts);
+        stream.add(&[next]);
+        stream.add(&drafts);
         Ok(drafts)
     }
 

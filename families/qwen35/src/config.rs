@@ -2,7 +2,8 @@
 
 use anyhow::{Context, Result, ensure};
 use monopoly_core::{Header, Value};
-use monopoly_cuda::gated::{ATTENTION_HEAD, DELTA_HEAD, DeltaShape, Gate, Heads};
+use monopoly_cuda::attention::Heads;
+use monopoly_cuda::gated::{DELTA_HEAD, DeltaShape, Gate};
 use monopoly_cuda::kv::KvFormats;
 use monopoly_engine::{Memory, Rope, Shape};
 
@@ -59,10 +60,8 @@ impl monopoly_engine::Config for Config {
         for (size, value) in rope_sections.iter_mut().zip(g.arr(&key("rope.dimension_sections"))?) {
             *size = value.as_u64().context("a section of the positions is not a number")? as u32;
         }
-        for size in ["attention.key_length", "attention.value_length"] {
-            let n = int(size)?;
-            ensure!(n == ATTENTION_HEAD, "{size} is {n}, and the kernels are written for {ATTENTION_HEAD}");
-        }
+        let head = int("attention.key_length")?;
+        ensure!(int("attention.value_length")? == head, "keys of {head} values, and other values");
         let state = int("ssm.state_size")?;
         ensure!(state == DELTA_HEAD, "DeltaNet heads of {state} values, and the kernels are written for {DELTA_HEAD}");
 
@@ -76,12 +75,7 @@ impl monopoly_engine::Config for Config {
             rms_eps,
             context_length: int("context_length")?,
             is_recurrent: is_recurrent[..n_layer].to_vec(),
-            heads: Heads {
-                queries: int("attention.head_count")?,
-                kv: int("attention.head_count_kv")?,
-                n_rot,
-                eps: rms_eps,
-            },
+            heads: Heads::new(int("attention.head_count")?, int("attention.head_count_kv")?, head, n_rot, rms_eps),
             rope_base: g.f64(&key("rope.freq_base"))? as f32,
             rope_sections,
             delta: DeltaShape {
@@ -105,8 +99,8 @@ impl monopoly_engine::Config for Config {
             width: c.n_embd,
             context: c.context_length,
             layers: c.is_recurrent.iter().map(layer).collect(),
-            ropes: vec![Rope { base: c.rope_base, n_rot: h.n_rot, sections: c.rope_sections }],
-            widest: input.max(c.n_ff).max(h.queries * ATTENTION_HEAD).max(c.delta.values()),
+            ropes: vec![Rope { base: c.rope_base, n_rot: h.n_rot, sections: c.rope_sections, neighbours: false }],
+            widest: input.max(c.n_ff).max(h.values()).max(c.delta.values()),
             parts: 2 * c.n_ff,
             drafting: (c.n_layer..c.n_layer + c.n_layer_mtp).map(|l| format!("blk.{l}.")).collect(),
         }
@@ -128,7 +122,7 @@ impl Config {
 
     /// What an attention layer does: keys and values.
     pub fn attention(&self, kv: KvFormats) -> Vec<Memory> {
-        [kv.keys, kv.values].map(|f| Memory::Rows(self.heads.kv * f.row_bytes())).to_vec()
+        [kv.keys, kv.values].map(|f| Memory::Rows { bytes: self.heads.kv * f.row_bytes(self.heads.size), window: 0 }).to_vec()
     }
 
     /// The kernels trust the sizes they get, so everything that sizes a buffer is checked here.
@@ -139,9 +133,8 @@ impl Config {
             // what the kernels for batches need
             ensure!(n > 0 && n % 128 == 0 && n <= 1 << 16, "{name} size {n} (a multiple of 128, up to 65536)");
         }
-        ensure!((1..=256).contains(&h.queries) && (1..=h.queries).contains(&h.kv), "{h:?}");
         h.check()?;
-        let rope_ok = (2..=ATTENTION_HEAD).contains(&h.n_rot) && h.n_rot % 2 == 0 && c.rope_base > 0.0;
+        let rope_ok = h.n_rot >= 2 && c.rope_base > 0.0;
         ensure!(rope_ok, "{} rotated values with the base {}", h.n_rot, c.rope_base);
         ensure!((1..=256).contains(&d.k_heads) && (1..=256).contains(&d.v_heads), "{d:?}");
         ensure!(d.v_heads % d.k_heads == 0, "{} DeltaNet heads share {} keys", d.v_heads, d.k_heads);

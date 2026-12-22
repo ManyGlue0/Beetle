@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use monopoly_core::{Header, Tokenizer};
-use monopoly_cuda::gated::{Attention, AttentionScratch, Cache, Cells, DeltaScratch, DeltaState, Places};
+use monopoly_cuda::gated::{DeltaScratch, DeltaState};
 use monopoly_cuda::{Gpu, Limits, args, ops};
 use monopoly_engine::{After, Chain, Drafter, DrafterShape, Kept, Loader, Memory, Network, Options, Pass, Shape, State};
 use monopoly_engine::{SHORT, Trunk};
@@ -79,7 +79,7 @@ impl monopoly_engine::Head<Model> for Head {
         ])?;
         p.step().product(&self.project, b.h.ptr)?;
         p.spans()?;
-        cfg.layer(p, &self.layer, &p.state.drafter, After::Nothing, None)
+        cfg.layer(p, &self.layer, &p.state.drafter[..2], After::Nothing, None)
     }
 
     fn logits(&self, p: &Pass<Model>, vocabulary: usize, logits: u64) -> Result<()> {
@@ -95,34 +95,19 @@ type Copies = Option<((u64, u64), i32)>;
 impl Config {
     /// A layer that remembers `kept`, after an output that is added like `before`.
     fn layer(&self, p: &Pass<Model>, layer: &Layer, kept: &[Kept], before: After, slots: Copies) -> Result<()> {
-        let (b, first, second) = (p.b, &kept[0].all, &kept[1].all);
+        let b = p.b;
         p.norm(&layer.norm_mixer, 0, p.t, before)?;
         match &layer.mixer {
             Mixer::DeltaNet(w) => {
                 let &[qkvz, beta_alpha, conv, out] = b.list(0) else { unreachable!() };
                 let m = DeltaScratch { qkvz, beta_alpha, conv, out };
-                let state = DeltaState { conv: first, heads: second, slots };
+                let state = DeltaState { conv: &kept[0].all, heads: &kept[1].all, slots };
                 p.step().delta_net(w, self.delta, state, &m, b.x.ptr, b.y.ptr)?
             }
-            Mixer::Attention(w) => {
-                let formats = p.state.kv;
-                self.attend(p, w, Cache { k: first, v: second, formats, positions: p.state.positions, window: 0 })?
-            }
+            Mixer::Attention(w) => p.attention(w, self.heads, kept, 0, b.list(1))?,
         }
         p.norm(&layer.norm_ff, 0, p.t, After::Add)?;
         p.feed_forward(&layer.ff, b.list(2))
-    }
-
-    fn attend(&self, p: &Pass<Model>, w: &Attention, cache: Cache) -> Result<()> {
-        let (b, h, step, position) = (p.b, self.heads, p.step(), p.b.position.ptr);
-        let &[q_gate, k, v, q, out, partial, partial_sums] = b.list(1) else { unreachable!() };
-        let m = &AttentionScratch { q_gate, k, v, q, out, partial, partial_sums, chunks: b.chunks(h.kv) };
-        step.products(b.x.ptr, &[(&w.q, m.q_gate), (&w.k, m.k), (&w.v, m.v)])?;
-        step.remember(w, h, cache, Places { position, rope: &p.state.ropes[0].all }, m)?;
-        match p.prefix() {
-            Some(end) => step.attend_prefix(w, h, cache, position, end, m, b.y.ptr),
-            None => step.attend(w, h, cache, Cells::All { spans: b.spans.ptr }, m, b.y.ptr),
-        }
     }
 }
 

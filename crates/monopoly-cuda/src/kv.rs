@@ -1,5 +1,5 @@
-//! Formats of the attention layers' KV cache (`kernels/kv.cuh`): rows of 256 channels, quantized in groups of 32 with
-//! an f16 scale each.
+//! Formats of the attention layers' KV cache (`kernels/kv.cuh`): rows of a value per channel of a head,
+//! quantized in groups of 32 with an f16 scale each.
 
 use std::fmt;
 use std::str::FromStr;
@@ -15,14 +15,15 @@ pub enum KvFormat {
 }
 
 impl KvFormat {
-    /// Bytes of a row: one position of one KV head.
-    pub fn row_bytes(self) -> usize {
-        match self {
-            Self::F16 => 512,
-            Self::Q8 => 272,
-            Self::Q6 => 208,
-            Self::Q4 => 144,
-        }
+    /// Bytes of a row: one position of one KV head of `size` values.
+    pub fn row_bytes(self, size: usize) -> usize {
+        let values = match self {
+            Self::F16 => return 2 * size,
+            Self::Q8 => size,
+            Self::Q6 => size * 3 / 4,
+            Self::Q4 => size / 2,
+        };
+        (values + size / 16).next_multiple_of(8)
     }
 }
 
@@ -35,8 +36,8 @@ pub struct KvFormats {
 
 impl KvFormats {
     /// Bytes per position and KV head.
-    pub fn row_bytes(self) -> usize {
-        self.keys.row_bytes() + self.values.row_bytes()
+    pub fn row_bytes(self, size: usize) -> usize {
+        self.keys.row_bytes(size) + self.values.row_bytes(size)
     }
 }
 

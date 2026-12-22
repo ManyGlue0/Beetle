@@ -3,7 +3,8 @@
 use anyhow::{Context, Result, ensure};
 
 use monopoly_core::{Header, Value};
-use monopoly_cuda::gated::{DeltaShape, Gate, Heads};
+use monopoly_cuda::attention::Heads;
+use monopoly_cuda::gated::{DeltaShape, Gate};
 
 /// `general.architecture` of the family.
 pub const ARCHITECTURE: &str = "qwen4exp";
@@ -245,7 +246,7 @@ impl Config {
     }
 
     pub fn heads(&self) -> Heads {
-        Heads { queries: self.n_head, kv: self.n_head_kv, n_rot: self.n_rot, eps: self.rms_eps }
+        Heads::new(self.n_head, self.n_head_kv, self.head_dim, self.n_rot, self.rms_eps)
     }
 
     /// Q, K and V channels of a DeltaNet layer (the conv width).

@@ -1,0 +1,294 @@
+//! Attention over what a stream has read: heads of several sizes, with or without a gate on the output, over all
+//! positions, the last ones, or a list of them (`attention.cu`, `attention_prefix.cu`). A family launches it through a
+//! `Step`, with weights, state and scratch of its own.
+
+use anyhow::{Result, ensure};
+use monopoly_core::codecs;
+
+use crate::gated::{Step, Tokens};
+use crate::kv::KvFormats;
+use crate::ops::Matrix;
+use crate::{DevBuf, Gpu, PerStream, args};
+
+pub struct Attention {
+    pub q: Matrix,
+    pub gate: Gate,
+    pub k: Matrix,
+    pub v: Matrix,
+    /// Weights of the norms of a head's queries and keys, if it has them.
+    pub q_norm: Option<DevBuf>,
+    pub k_norm: Option<DevBuf>,
+    pub out: Matrix,
+}
+
+/// What the output is multiplied by, after a sigmoid: a value for each of its own.
+pub enum Gate {
+    None,
+    /// The matrix of the queries has the rows of the gate too: after those of each head,
+    PerHead,
+    /// or after those of all heads.
+    Behind,
+    Own(Matrix),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Heads {
+    pub queries: usize,
+    /// Heads of keys and values.
+    pub kv: usize,
+    /// Values per head.
+    pub size: usize,
+    pub n_rot: usize,
+    pub eps: f32,
+    /// What the scores are multiplied by.
+    pub scale: f32,
+}
+
+impl Heads {
+    /// With the usual scale.
+    pub fn new(queries: usize, kv: usize, size: usize, n_rot: usize, eps: f32) -> Self {
+        Self { queries, kv, size, n_rot, eps, scale: 1.0 / (size as f32).sqrt() }
+    }
+
+    /// Query heads per KV head.
+    fn group(&self) -> usize {
+        self.queries / self.kv
+    }
+
+    /// Whether the kernels are there for it.
+    pub fn check(&self) -> Result<()> {
+        ensure!((1..=256).contains(&self.queries) && (1..=self.queries).contains(&self.kv), "{self:?}");
+        let groups: &[usize] = match self.size {
+            256 => &[1, 2, 4, 6, 8],
+            128 => &[1, 2, 4, 8, 16],
+            size => anyhow::bail!("heads of {size} values are not supported"),
+        };
+        let supported = self.queries % self.kv == 0 && groups.contains(&self.group());
+        ensure!(supported, "{} query heads over {} KV heads are not supported", self.queries, self.kv);
+        ensure!(self.n_rot <= self.size && self.n_rot % 2 == 0, "{} of {} values rotated", self.n_rot, self.size);
+        Ok(())
+    }
+
+    /// Values of all query heads.
+    pub fn values(&self) -> usize {
+        self.queries * self.size
+    }
+
+    /// Values per token of each part of `Scratch`.
+    pub fn scratch(&self, chunks: usize) -> [usize; 7] {
+        let (q, kv) = (self.values(), self.kv * self.size);
+        [2 * q, kv, kv, q, q, q * chunks, 2 * self.queries * chunks]
+    }
+}
+
+pub struct Scratch {
+    /// Queries, and the output gate.
+    pub q_gate: u64,
+    pub k: u64,
+    pub v: u64,
+    pub q: u64,
+    pub out: u64,
+    /// Per chunk of cells: the partial output, and its largest score with its sum of weights.
+    pub partial: u64,
+    pub partial_sums: u64,
+    pub chunks: usize,
+}
+
+impl Scratch {
+    /// Of the parts that `Heads::scratch` gives the sizes of.
+    pub fn new(parts: &[u64], chunks: usize) -> Self {
+        let &[q_gate, k, v, q, out, partial, partial_sums] = parts else { panic!("attention has seven parts") };
+        Self { q_gate, k, v, q, out, partial, partial_sums, chunks }
+    }
+}
+
+/// The keys and values an attention layer remembers.
+#[derive(Clone, Copy)]
+pub struct Cache<'a> {
+    pub k: &'a PerStream,
+    pub v: &'a PerStream,
+    pub formats: KvFormats,
+    /// Cells of a stream.
+    pub cells: usize,
+    /// The cells are a ring: a position past the last one takes the place of the oldest.
+    pub ring: bool,
+}
+
+impl Cache<'_> {
+    fn wrap(&self) -> i32 {
+        if self.ring { self.cells as i32 } else { 0 }
+    }
+}
+
+/// Where the tokens are: the first one's position on the device (not read with `Tokens::OfStreams`), and each
+/// stream's rope table (`rope_table`).
+#[derive(Clone, Copy)]
+pub struct Places<'a> {
+    pub position: u64,
+    pub rope: &'a PerStream,
+}
+
+/// The cells each token attends to.
+#[derive(Clone, Copy)]
+pub enum Cells {
+    /// `count[t]` cells listed at `list[t * stride]` (i32).
+    Listed { list: u64, count: u64, stride: usize },
+    /// Those that `Step::spans` wrote, with room for `SPAN` bytes per token.
+    Spans(u64),
+}
+
+/// Bytes of a row of `Step::spans`.
+pub const SPAN: usize = 16;
+
+/// Which positions the tokens of a chunk attend to: from the last one of so many before each (0: from the first) to the
+/// token itself. `end`: the position after the last token's.
+#[derive(Clone, Copy)]
+pub struct Prefix {
+    pub position: u64,
+    pub end: usize,
+    pub window: usize,
+}
+
+/// Rows of the queries or the gate: `ptr + y * row + head * stride`, in values.
+struct HeadRows {
+    ptr: u64,
+    row: i32,
+    head: i32,
+}
+
+/// Where the queries and the gate are after their products, for `t` tokens.
+fn layout(w: &Attention, h: Heads, m: &Scratch, t: usize) -> (HeadRows, HeadRows) {
+    let (n, size) = (h.values(), h.size);
+    let rows = |at: usize, row: usize, head: usize| HeadRows {
+        ptr: m.q_gate + (at * 4) as u64,
+        row: row as i32,
+        head: head as i32,
+    };
+    match w.gate {
+        Gate::None => (rows(0, n, size), HeadRows { ptr: 0, row: 0, head: 0 }),
+        Gate::PerHead => (rows(0, 2 * n, 2 * size), rows(size, 2 * n, 2 * size)),
+        Gate::Behind => (rows(0, 2 * n, size), rows(n, 2 * n, size)),
+        Gate::Own(_) => (rows(0, n, size), rows(t * n, n, size)),
+    }
+}
+
+impl Step<'_> {
+    /// The products that attention over `x` starts with.
+    pub fn attention_in<'a>(&self, w: &'a Attention, h: Heads, m: &Scratch) -> Vec<(&'a Matrix, u64)> {
+        let mut products = vec![(&w.q, m.q_gate), (&w.k, m.k), (&w.v, m.v)];
+        if let Gate::Own(gate) = &w.gate {
+            products.push((gate, layout(w, h, m, self.t).1.ptr));
+        }
+        products
+    }
+
+    /// Norm and rotate the queries, and add the keys and values to the cache. The products are in `m` already.
+    pub fn remember(&self, w: &Attention, h: Heads, cache: Cache, at: Places, m: &Scratch) -> Result<()> {
+        let (hd, grid) = (h.size, (h.queries + h.kv, self.t));
+        let (kf, vf) = (cache.formats.keys as i32, cache.formats.values as i32);
+        let (q, _) = layout(w, h, m, self.t);
+        let norm = |w: &Option<DevBuf>| w.as_ref().map_or(0, |w| w.ptr);
+        let (s, rows) = match self.tokens {
+            Tokens::Next { stream } => (stream, 0),
+            Tokens::OfStreams(rows) => (0, rows),
+        };
+        self.gpu.launch_shared("mp_attn_prep", grid, hd, hd * 4, args![
+            q.ptr, q.row, q.head, m.k, m.v, norm(&w.q_norm), norm(&w.k_norm), m.q, cache.k.of(s), cache.v.of(s), kf,
+            vf, at.position, rows, cache.cells as i32, cache.wrap(), h.queries as i32, h.kv as i32, hd as i32,
+            h.n_rot as i32, at.rope.of(s), at.rope.stride() as i32, h.eps,
+        ])
+    }
+
+    /// Whether the tensor cores can do a chunk whose tokens all attend to what is before them (`attend_prefix`).
+    pub fn has_prefix(&self) -> bool {
+        !self.single && matches!(self.tokens, Tokens::Next { .. }) && self.gpu.info.compute_capability.0 >= 8
+    }
+
+    /// Attention of the next tokens of a stream over what is before each; the output at `y`.
+    pub fn attend_prefix(&self, w: &Attention, h: Heads, cache: Cache, p: Prefix, m: &Scratch, y: u64) -> Result<()> {
+        let (gpu, t, hd, group) = (self.gpu, self.t, h.size, h.group());
+        let (kf, vf) = (cache.formats.keys as i32, cache.formats.values as i32);
+        let first = if p.window == 0 { 0 } else { (p.end - t + 1).saturating_sub(p.window) };
+        let cells = p.end - first;
+        let width = cells.div_ceil(m.chunks).next_multiple_of(16).max(128);
+        let grid = (t.div_ceil(64 / group), h.kv, cells.div_ceil(width));
+        let window = p.window as i32;
+        gpu.launch(&format!("mp_attn_prefix_{hd}_{group}"), grid, 128, args![
+            m.q, cache.k.of(self.stream()), cache.v.of(self.stream()), kf, vf, p.position, m.partial, m.partial_sums,
+            t as i32, h.kv as i32, m.chunks as i32, width as i32, h.scale, window, cache.wrap(),
+        ])?;
+        let (_, gate) = layout(w, h, m, t);
+        gpu.launch("mp_attn_prefix_combine", (h.queries, t), hd, args![
+            m.partial, m.partial_sums, gate.ptr, gate.row, gate.head, m.out, p.position, h.queries as i32,
+            m.chunks as i32, width as i32, hd as i32, window,
+        ])?;
+        self.attention_out(w, h, m, y)
+    }
+
+    /// Write which cells of a cache the tokens of a pass attend to, if that is everything before them or the last
+    /// `window` positions: once, whatever the number of layers. Streams have `cells` cells each.
+    pub fn spans(&self, position: u64, window: usize, cells: usize, ring: bool, spans: u64) -> Result<()> {
+        let rows = match self.tokens {
+            Tokens::Next { .. } => 0u64,
+            Tokens::OfStreams(rows) => rows,
+        };
+        self.gpu.launch("mp_attn_spans", self.t.div_ceil(256), 256, args![
+            position, rows, cells as i32, window as i32, if ring { cells as i32 } else { 0 }, self.t as i32, spans,
+        ])
+    }
+
+    /// Attention over each token's cells; the output at `y`.
+    pub fn attend(&self, w: &Attention, h: Heads, cache: Cache, cells: Cells, m: &Scratch, y: u64) -> Result<()> {
+        // with a row table the cells are numbered over all streams
+        let (k, v) = (cache.k.of(self.stream()), cache.v.of(self.stream()));
+        let (kf, vf) = (cache.formats.keys as i32, cache.formats.values as i32);
+        let (hd, chunks, heads, kv) = (h.size, m.chunks, h.queries as i32, h.kv as i32);
+        let (list, count, stride) = match cells {
+            Cells::Listed { list, count, stride } => (list, count, stride as i32),
+            Cells::Spans(spans) => (0, spans, 0),
+        };
+        self.gpu.launch(&format!("mp_attn_split_{hd}_{}", h.group()), (h.kv, chunks, self.t), 256, args![
+            m.q, k, v, kf, vf, list, count, m.partial, m.partial_sums, kv, h.scale, stride, cache.wrap(),
+        ])?;
+        let (_, gate) = layout(w, h, m, self.t);
+        self.gpu.launch("mp_attn_combine", (h.queries, self.t), hd, args![
+            m.partial, m.partial_sums, gate.ptr, gate.row, gate.head, m.out, heads, kv, chunks as i32, hd as i32,
+            list, count,
+        ])?;
+        self.attention_out(w, h, m, y)
+    }
+
+    fn attention_out(&self, w: &Attention, h: Heads, m: &Scratch, y: u64) -> Result<()> {
+        if !codecs::is_float(w.out.fmt) {
+            self.q8.quantize(self.gpu, m.out, self.t * h.values())?;
+        }
+        self.products(m.out, &[(&w.out, y)])
+    }
+}
+
+/// Chunks that the cells are split into per KV head, for `tokens` at once: for one, two blocks per SM.
+pub fn chunks(gpu: &Gpu, kv: usize, tokens: usize) -> usize {
+    if tokens == 1 { (2 * gpu.info.sm_count / kv).clamp(1, MOST_CHUNKS) } else { 8 }
+}
+
+/// The most there can be.
+pub const MOST_CHUNKS: usize = 64;
+
+/// What the kernels' `rope_at` reads: the frequency of each rotated pair as ggml computes it, then as integers the
+/// position (0 time, 1 height, 2 width) each pair turns with, then a header that says there are no images, and whether
+/// pairs are `neighbours` or half of the rotated values apart.
+pub fn rope_table(base: f32, n_rot: usize, sections: [u32; 4], neighbours: bool) -> Result<Vec<f32>> {
+    let scale = base.powf(-2.0 / n_rot as f32);
+    let pairs = n_rot / 2;
+    // not powi, which rounds differently
+    let mut table: Vec<f32> = (0..pairs).map(|p| scale.powf(p as f32)).collect();
+    let plain = sections.iter().all(|&s| s == 0);
+    for p in 0..pairs {
+        let section = p % 3;
+        // a pair outside the three sections would turn text differently from plain rope
+        ensure!(plain || p < 3 * sections[section] as usize, "rope sections {sections:?} do not cover pair {p}");
+        table.push(f32::from_bits(if plain { 0 } else { section as u32 }));
+    }
+    table.extend([0.0, 0.0, f32::from_bits(neighbours as u32), 0.0]);
+    Ok(table)
+}

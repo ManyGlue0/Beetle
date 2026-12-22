@@ -3,6 +3,7 @@
 //! Work runs in order on one stream and buffers are raw device pointers, so that a whole decode step can be recorded
 //! into a CUDA graph.
 
+pub mod attention;
 pub mod budget;
 pub mod check;
 pub mod gated;

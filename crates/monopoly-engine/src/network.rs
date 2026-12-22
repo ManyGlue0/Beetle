@@ -42,13 +42,25 @@ pub struct Shape {
     pub drafting: Vec<String>,
 }
 
+impl Shape {
+    /// The different windows of the layers, 0 for none.
+    pub fn windows(&self) -> Vec<usize> {
+        let window = |m: &Memory| if let Memory::Rows { window, .. } = *m { Some(window) } else { None };
+        let mut windows: Vec<usize> = self.layers.iter().flatten().filter_map(window).collect();
+        windows.sort();
+        windows.dedup();
+        windows
+    }
+}
+
 /// Something a layer remembers of a stream.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Memory {
     /// So many bytes that change with every token, and cannot be taken back.
     Changing(usize),
-    /// A row of so many bytes per position.
-    Rows(usize),
+    /// A row of so many bytes per position. With a window only the last so many positions matter, and there are rows for
+    /// little more than those.
+    Rows { bytes: usize, window: usize },
 }
 
 /// A table of rotations.
@@ -58,6 +70,8 @@ pub struct Rope {
     pub n_rot: usize,
     /// For positions in images, how many pairs turn with each coordinate; zeros without.
     pub sections: [u32; 4],
+    /// The values that turn together are neighbours, instead of half of `n_rot` apart.
+    pub neighbours: bool,
 }
 
 /// A model that guesses tokens ahead, as the planner sees it.

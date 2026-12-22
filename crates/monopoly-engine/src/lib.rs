@@ -19,7 +19,7 @@ pub use load::{FeedForward, Loader, Trunk, check, room};
 pub use network::{Config, DrafterShape, Memory, Network, NoVision, Rope, Shape, Vision};
 pub use pass::{After, Pass, Tokens};
 pub use plan::{Options, plan};
-pub use state::{Kept, Scratch, Slots, State};
+pub use state::{Kept, Rooms, Scratch, Slots, State};
 
 /// Most streams, and the tokens a short pass has room for at least.
 pub const SHORT: usize = 8;

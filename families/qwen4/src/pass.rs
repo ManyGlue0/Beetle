@@ -9,7 +9,8 @@ use std::ops::Range;
 
 use anyhow::Result;
 use monopoly_core::codecs::{self, Q8_0R};
-use monopoly_cuda::gated::{self, Cache, Cells, Conv, DeltaState, Places, Step};
+use monopoly_cuda::attention::{Cache, Cells, Places, Prefix};
+use monopoly_cuda::gated::{self, Conv, DeltaState, Step};
 use monopoly_cuda::ops::{self, Matrix, Q8, Routed, Rows, SharedExpert};
 use monopoly_cuda::{DevBuf, Gpu, PerStream, args};
 use monopoly_runtime::ImageRows;
@@ -211,8 +212,9 @@ impl Pass<'_> {
             }
             (Mixer::Attention(w), LayerState::Attention { k, v, idx_ring, idx_pool }) => {
                 let slots = self.slots().map(|(slots, n)| (slots.layer(self.cfg, l).0, n));
-                let window = if l == self.cfg.n_layer { self.state.window as i32 } else { 0 };
-                let kv = Cache { k, v, formats: self.state.kv, positions: self.state.positions, window };
+                let window = if l == self.cfg.n_layer { self.state.window } else { 0 };
+                let (cells, ring) = if window > 0 { (window, true) } else { (self.state.positions, false) };
+                let kv = Cache { k, v, formats: self.state.kv, cells, ring };
                 self.attention(w, Indexed { kv, ring: idx_ring, pool: idx_pool }, slots)?
             }
             _ => unreachable!("layer {l} has the state of another kind of layer"),
@@ -327,7 +329,8 @@ impl Pass<'_> {
     fn attention(&self, w: &Attention, cache: Indexed, slots: Option<(u64, i32)>) -> Result<()> {
         let (b, c, gpu, t) = (self.b, self.cfg, self.gpu, self.t);
         let (m, i, idx, block) = (&b.attention, &b.index, c.idx_head_dim, c.idx_block);
-        let (stream, window, step) = (self.stream(), cache.kv.window, self.step());
+        let window = if cache.kv.ring { cache.kv.cells as i32 } else { 0 };
+        let (stream, step) = (self.stream(), self.step());
         let (position, rope) = (b.position.ptr, self.state.rope.of(stream));
         // with a row table the kernels number the cells over all streams
         let (ring, pool) = (cache.ring.of(stream), cache.pool.of(stream));
@@ -373,7 +376,9 @@ impl Pass<'_> {
 
         step.remember(&w.gated, c.heads(), cache.kv, Places { position, rope: &self.state.rope }, m)?;
         match everything {
-            Some(end) => step.attend_prefix(&w.gated, c.heads(), cache.kv, position, end, m, b.y.ptr),
+            Some(end) => {
+                step.attend_prefix(&w.gated, c.heads(), cache.kv, Prefix { position, end, window: 0 }, m, b.y.ptr)
+            },
             None => self.attend(w, cache.kv),
         }
     }

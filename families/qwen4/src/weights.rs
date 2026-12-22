@@ -4,7 +4,8 @@ use std::cell::RefCell;
 
 use anyhow::{Result, ensure};
 use monopoly_core::{Gguf, Header, TensorInfo, codecs};
-use monopoly_cuda::gated::{self, DeltaNet};
+use monopoly_cuda::attention::{self, Gate};
+use monopoly_cuda::gated::DeltaNet;
 use monopoly_cuda::ops::{self, Matrix};
 use monopoly_cuda::{DevBuf, Gpu};
 use monopoly_runtime::Place;
@@ -32,7 +33,7 @@ pub struct Moe {
 }
 
 pub struct Attention {
-    pub gated: gated::Attention,
+    pub gated: attention::Attention,
     /// The indexer, which chooses the cells to attend to.
     pub idx_k: Matrix,
     pub idx_q: Matrix,
@@ -253,12 +254,13 @@ impl Loader<'_> {
             ensure!(!codecs::is_float(m.out.fmt), "{} is not quantized", name("ssm_out"));
             Mixer::DeltaNet(m)
         } else {
-            let g = gated::Attention {
+            let g = attention::Attention {
                 q: matrix("attn_q.weight")?,
+                gate: Gate::PerHead,
                 k: matrix("attn_k.weight")?,
                 v: matrix("attn_v.weight")?,
-                q_norm: vector("attn_q_norm.weight", c.head_dim)?,
-                k_norm: vector("attn_k_norm.weight", c.head_dim)?,
+                q_norm: Some(vector("attn_q_norm.weight", c.head_dim)?),
+                k_norm: Some(vector("attn_k_norm.weight", c.head_dim)?),
                 out: matrix("attn_output.weight")?,
             };
             check(&g.q, 2 * c.n_head * c.head_dim, c.n_embd, || name("attn_q"))?;

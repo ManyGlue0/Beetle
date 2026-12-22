@@ -1,7 +1,8 @@
 //! What a pass reads and writes on the GPU besides the weights: the state of the streams and the scratch.
 
 use anyhow::Result;
-use monopoly_cuda::gated::{AttentionScratch, DeltaScratch, rope_table};
+use monopoly_cuda::attention::{self, rope_table};
+use monopoly_cuda::gated::DeltaScratch;
 use monopoly_cuda::kv::KvFormats;
 use monopoly_cuda::ops::{GroupBuf, Q8Buf};
 use monopoly_cuda::{DevBuf, Gpu, PerStream};
@@ -60,14 +61,14 @@ impl State {
             } else {
                 let cells = if l == c.n_layer && window > 0 { window } else { positions };
                 LayerState::Attention {
-                    k: part(cells * c.n_head_kv * kv.keys.row_bytes())?,
-                    v: part(cells * c.n_head_kv * kv.values.row_bytes())?,
+                    k: part(cells * c.n_head_kv * kv.keys.row_bytes(c.head_dim))?,
+                    v: part(cells * c.n_head_kv * kv.values.row_bytes(c.head_dim))?,
                     idx_ring: part(c.idx_block * c.idx_head_dim * F32)?,
                     idx_pool: part(cells / c.idx_block * c.idx_head_dim * F32)?,
                 }
             })
         };
-        let mut table = rope_table(c.rope_base, c.n_rot, c.rope_sections)?;
+        let mut table = rope_table(c.rope_base, c.n_rot, c.rope_sections, false)?;
         table.resize(table.len() + 3 * positions, 0.0);
         let rope = part(table.len() * F32)?;
         (0..streams).try_for_each(|s| gpu.write(rope.of(s), &table))?;
@@ -115,7 +116,7 @@ impl State {
     }
 
     fn layer_bytes_per_position(c: &Config, kv: KvFormats) -> usize {
-        c.n_head_kv * kv.row_bytes() + (c.idx_head_dim * F32).div_ceil(c.idx_block)
+        c.n_head_kv * kv.row_bytes(c.head_dim) + (c.idx_head_dim * F32).div_ceil(c.idx_block)
     }
 
     /// VRAM of a stream besides its positions.
@@ -194,7 +195,7 @@ pub struct Scratch {
     pub engram: DevBuf,
     pub scores: DevBuf,
     pub delta: DeltaScratch,
-    pub attention: AttentionScratch,
+    pub attention: attention::Scratch,
     pub index: IndexScratch,
     pub memory: EngramScratch,
     pub head: Option<HeadScratch>,
@@ -241,7 +242,7 @@ impl Scratch {
         let (d, hcd, ff, slots) = (c.n_embd, c.hc_dim(), c.n_ff_exp, c.n_expert_used + 1);
         let f = |per_token: usize| gpu.alloc(cap * per_token * F32);
         let (heads, delta) = (c.heads(), c.delta_shape().scratch());
-        let chunks = heads.chunks(gpu, cap);
+        let chunks = attention::chunks(gpu, c.n_head_kv, cap);
         let mut attention = heads.scratch(chunks).to_vec();
         attention.extend([c.idx_n_head * c.idx_head_dim, c.idx_head_dim, max_cells(c), 1]);
         let memory = [hcd, hcd, hcd, c.hc, d, hcd, hcd, hcd];
@@ -279,16 +280,7 @@ impl Scratch {
                 conv: at(&delta, 2),
                 out: at(&delta, 3),
             },
-            attention: AttentionScratch {
-                q_gate: at(&attention, 0),
-                k: at(&attention, 1),
-                v: at(&attention, 2),
-                q: at(&attention, 3),
-                out: at(&attention, 4),
-                partial: at(&attention, 5),
-                partial_sums: at(&attention, 6),
-                chunks,
-            },
+            attention: attention::Scratch::new(&std::array::from_fn::<_, 7, _>(|i| at(&attention, i)), chunks),
             index: IndexScratch {
                 q: at(&attention, 7),
                 k: at(&attention, 8),

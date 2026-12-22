@@ -17,7 +17,7 @@ use crate::load::Loader;
 use crate::network::{Config, Network, Shape, Vision};
 use crate::pass::{Pass, Tokens};
 use crate::plan::{Options, plan};
-use crate::state::{Scratch, Slots, State};
+use crate::state::{Rooms, Scratch, Slots, State};
 use crate::stream::Stream;
 
 const F32: usize = size_of::<f32>();
@@ -97,10 +97,10 @@ impl<N: Network> Engine<N> {
         let vision = options.images.as_ref().map(|path| N::Vision::load(&gpu, path, &tokenizer, &shape)).transpose()?;
         let loader = Loader::new(&gpu, &model);
         let net = N::load(&loader, &cfg, &mut |done| progress(done, shape.layers.len()))?;
-        let memory = drafter.as_ref().map_or(&[][..], |d| &d.memory);
-        let state = State::new(&gpu, &shape, memory, options.kv, context, options.streams)?;
         let most = options.drafts(drafter.as_ref());
         let short = SHORT.max(1 + most);
+        let memory = drafter.as_ref().map_or(&[][..], |d| &d.memory);
+        let state = State::new(&gpu, &shape, memory, options.kv, Rooms::new(context, chunk.max(short)), options.streams)?;
         let drafting = drafter.map(|d| {
             let drafter = N::drafter(&loader, &cfg, options)?;
             let (slots, drafts) = (Slots::new(&gpu, &state, most)?, gpu.alloc(short * 4)?);
@@ -234,7 +234,7 @@ impl<N: Network> Engine<N> {
         self.ensure_batch(chunk)?;
         let mut done = 0;
         for chunk in tokens.chunks(chunk) {
-            self.streams[stream].tokens.extend_from_slice(chunk);
+            self.streams[stream].add(chunk);
             done += chunk.len();
             let last = done == tokens.len();
             self.read_chunk(stream, chunk.len(), images, last)?;
@@ -276,7 +276,7 @@ impl<N: Network> Engine<N> {
         let logits = self.gpu.alloc(rows * n * F32)?;
         let mut all = Vec::with_capacity(tokens.len() * n);
         for chunk in tokens.chunks(rows) {
-            self.streams[0].tokens.extend_from_slice(chunk);
+            self.streams[0].add(chunk);
             self.run_last(0, chunk.len(), &[])?.all_logits(logits.ptr)?;
             all.extend(self.gpu.read::<f32>(logits.ptr, chunk.len() * n)?);
         }
@@ -287,7 +287,7 @@ impl<N: Network> Engine<N> {
     pub fn step(&mut self, stream: usize, token: u32) -> Result<()> {
         self.check(stream, &[token])?;
         let position = self.streams[stream].tokens.len();
-        self.streams[stream].tokens.push(token);
+        self.streams[stream].add(&[token]);
         let staged = self.stepped == Some(stream) && self.staged == Some(token);
         if !staged {
             self.gpu.write(self.single.tokens.ptr, &[token])?;
@@ -343,7 +343,7 @@ impl<N: Network> Engine<N> {
     pub(crate) fn check(&self, stream: usize, tokens: &[u32]) -> Result<()> {
         ensure!(!tokens.is_empty(), "no tokens");
         ensure!(stream < self.streams.len(), "there is no stream {stream}");
-        let (used, context) = (self.streams[stream].tokens.len(), self.state.positions);
+        let (used, context) = (self.streams[stream].tokens.len(), self.state.rooms.positions);
         ensure!(used + tokens.len() <= context, "{} more tokens after {used} do not fit in {context}", tokens.len());
         let known = tokens.iter().all(|&t| (t as usize) < self.shape.vocab);
         ensure!(known, "a token is outside the vocabulary of {}", self.shape.vocab);

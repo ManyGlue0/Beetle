@@ -1,7 +1,7 @@
 //! What a pass reads and writes on the GPU besides the weights: the state of the streams and the scratch.
 
 use anyhow::Result;
-use monopoly_cuda::gated::rope_table;
+use monopoly_cuda::attention::{self, SPAN, rope_table};
 use monopoly_cuda::kv::KvFormats;
 use monopoly_cuda::ops::Q8Buf;
 use monopoly_cuda::{DevBuf, Gpu, PerStream};
@@ -31,16 +31,46 @@ pub struct State {
     /// The rope tables (`rope_table`), followed by room for a (t, h, w) position per cell where images need that.
     pub ropes: Vec<Turns>,
     pub kv: KvFormats,
-    /// Positions of each stream.
-    pub positions: usize,
+    pub rooms: Rooms,
 }
 
-impl Memory {
-    /// Bytes for a stream of so many positions.
-    fn bytes(self, positions: usize) -> usize {
-        match self {
-            Self::Changing(bytes) => bytes,
-            Self::Rows(bytes) => positions * bytes,
+/// How many positions there is room for.
+#[derive(Clone, Copy, Debug)]
+pub struct Rooms {
+    /// Of each stream.
+    pub positions: usize,
+    /// More than a window has: a pass writes all of its tokens before the first one looks back.
+    pub margin: usize,
+}
+
+/// Positions that a stream can go back by, whatever has been written.
+const BACK: usize = 64;
+
+impl Rooms {
+    /// For passes over up to `tokens`.
+    pub fn new(positions: usize, tokens: usize) -> Self {
+        Self { positions, margin: tokens + BACK }
+    }
+
+    /// The cells for a window (0: none), and whether they are a ring.
+    pub fn cells(self, window: usize) -> (usize, bool) {
+        let ring = window + self.margin;
+        if window == 0 || ring >= self.positions { (self.positions, false) } else { (ring, true) }
+    }
+
+    /// Bytes for a stream.
+    fn bytes(self, memory: Memory) -> usize {
+        match memory {
+            Memory::Changing(bytes) => bytes,
+            Memory::Rows { bytes, window } => self.cells(window).0 * bytes,
+        }
+    }
+
+    /// Whether what follows can undo what was there, so that going back takes a copy.
+    fn overwritten(self, memory: Memory) -> bool {
+        match memory {
+            Memory::Changing(_) => true,
+            Memory::Rows { window, .. } => self.cells(window).1,
         }
     }
 }
@@ -57,17 +87,17 @@ impl State {
         shape: &Shape,
         drafter: &[Memory],
         kv: KvFormats,
-        positions: usize,
+        rooms: Rooms,
         streams: usize,
     ) -> Result<Self> {
         let keep = |memory: &Memory| {
-            let all = PerStream::new(gpu, streams, memory.bytes(positions))?;
+            let all = PerStream::new(gpu, streams, rooms.bytes(*memory))?;
             Ok(Kept { memory: *memory, all })
         };
         let layer = |memories: &Vec<Memory>| memories.iter().map(keep).collect::<Result<Vec<_>>>();
         let rope = |rope: &Rope| {
-            let mut table = rope_table(rope.base, rope.n_rot, rope.sections)?;
-            let places = if rope.has_places() { PLACE * positions } else { 0 };
+            let mut table = rope_table(rope.base, rope.n_rot, rope.sections, rope.neighbours)?;
+            let places = if rope.has_places() { PLACE * rooms.positions } else { 0 };
             table.resize(table.len() + places, 0.0);
             let all = PerStream::new(gpu, streams, table.len() * F32)?;
             (0..streams).try_for_each(|s| gpu.write(all.of(s), &table))?;
@@ -78,26 +108,48 @@ impl State {
             drafter: drafter.iter().map(keep).collect::<Result<_>>()?,
             ropes: shape.ropes.iter().map(rope).collect::<Result<_>>()?,
             kv,
-            positions,
+            rooms,
         })
     }
 
-    /// The pieces of a stream's state that every token changes, as (address, bytes): the model's own. The rest is per
-    /// position, and what the first positions hold stays valid whatever follows them.
+    /// The pieces of a stream's state that every token of the model changes, as (address, bytes).
     pub fn changing(&self, stream: usize) -> Vec<(u64, usize)> {
-        pieces(self.layers.iter().flatten(), stream)
+        pieces(self.layers.iter().flatten().filter(|k| matches!(k.memory, Memory::Changing(_))), stream)
     }
 
-    /// And the drafter's.
-    pub fn changing_of_drafter(&self, stream: usize) -> Vec<(u64, usize)> {
-        pieces(self.drafter.iter(), stream)
+    /// The same, of the drafter too.
+    pub fn all_changing(&self, stream: usize) -> Vec<(u64, usize)> {
+        pieces(self.all().filter(|k| matches!(k.memory, Memory::Changing(_))), stream)
     }
 
-    /// VRAM for a stream of so many positions.
-    pub(crate) fn bytes(shape: &Shape, drafter: &[Memory], positions: usize) -> usize {
-        let memories = shape.layers.iter().flatten().chain(drafter);
+    /// Those that a copy has to have: the rest is per position, and what the first positions hold stays valid whatever
+    /// follows them.
+    pub fn overwritten(&self, stream: usize) -> Vec<(u64, usize)> {
+        pieces(self.all().filter(|k| self.rooms.overwritten(k.memory)), stream)
+    }
+
+    fn all(&self) -> impl Iterator<Item = &Kept> {
+        self.layers.iter().flatten().chain(&self.drafter)
+    }
+
+    /// Whether a stream that has had `written` tokens can go back to the first `n` of them.
+    pub fn holds(&self, written: usize, n: usize) -> bool {
+        n == written
+            || self.all().all(|k| match k.memory {
+                Memory::Changing(_) => false,
+                Memory::Rows { window, .. } => {
+                    let (cells, ring) = self.rooms.cells(window);
+                    !ring || n + cells >= written + window
+                }
+            })
+    }
+
+    /// VRAM for a stream, and for the copy of it.
+    pub(crate) fn bytes(shape: &Shape, drafter: &[Memory], rooms: Rooms) -> usize {
+        let memories = || shape.layers.iter().flatten().chain(drafter);
+        let copied = memories().filter(|&&m| rooms.overwritten(m)).map(|&m| rooms.bytes(m)).sum::<usize>();
         let places = shape.ropes.iter().filter(|rope| rope.has_places()).count() * PLACE * F32;
-        memories.map(|m| m.bytes(positions)).sum::<usize>() + places * positions
+        memories().map(|&m| rooms.bytes(m)).sum::<usize>() + copied + places * rooms.positions
     }
 
     /// Bytes of a stream's state that every token changes.
@@ -108,7 +160,7 @@ impl State {
 }
 
 fn pieces<'a>(kept: impl Iterator<Item = &'a Kept>, stream: usize) -> Vec<(u64, usize)> {
-    kept.filter(|k| matches!(k.memory, Memory::Changing(_))).map(|k| (k.all.of(stream), k.all.part)).collect()
+    kept.map(|k| (k.all.of(stream), k.all.part)).collect()
 }
 
 /// What `State::changing` was after each token of a short pass but the last, so that drafts can be taken back.
@@ -140,20 +192,12 @@ pub struct Scratch {
     pub q8: Q8Buf,
     /// Partial sums of products that are split along K.
     pub parts: DevBuf,
-    /// The cells each token attends to, for `Cells::All`.
-    pub spans: DevBuf,
+    /// The cells each token attends to (`Cells::Spans`), for each of `windows`.
+    spans: DevBuf,
+    pub(crate) windows: Vec<usize>,
     /// The lists of `Config::scratch`, all in the same place.
     lists: Vec<Vec<u64>>,
-    sm_count: usize,
     _region: DevBuf,
-}
-
-/// Chunks of cells in a scratch for one token at most, for when there is no GPU to ask yet.
-const MOST_CHUNKS: usize = 64;
-
-/// Chunks the cells are split into per KV head, in a scratch for `cap` tokens: for one, two blocks per SM.
-fn chunks(cap: usize, sm_count: usize, kv: usize) -> usize {
-    if cap == 1 { (2 * sm_count / kv).clamp(1, MOST_CHUNKS) } else { 8 }
 }
 
 /// Bytes of parts for `cap` tokens.
@@ -166,8 +210,8 @@ impl Scratch {
     /// are fused for that.
     pub fn new(gpu: &Gpu, cfg: &impl Config, shape: &Shape, cap: usize) -> Result<Self> {
         let f = |per_token: usize| gpu.alloc(cap * per_token * F32);
-        let sm_count = gpu.info.sm_count;
-        let lists = cfg.scratch(&|kv| chunks(cap, sm_count, kv));
+        let lists = cfg.scratch(&|kv| attention::chunks(gpu, kv, cap));
+        let windows = shape.windows();
         let region = gpu.alloc(lists.iter().map(|parts| total(cap, parts)).max().unwrap_or(0))?;
         let at = |parts: &Vec<usize>| (0..parts.len()).map(|i| region.at(total(cap, &parts[..i]))).collect();
         Ok(Self {
@@ -179,9 +223,9 @@ impl Scratch {
             y: f(shape.width)?,
             q8: Q8Buf::new(gpu, cap * shape.widest)?,
             parts: f(shape.parts)?,
-            spans: f(2)?,
+            spans: gpu.alloc((windows.len() * cap * SPAN).max(1))?,
+            windows,
             lists: lists.iter().map(at).collect(),
-            sm_count,
             _region: region,
         })
     }
@@ -191,15 +235,16 @@ impl Scratch {
         &self.lists[i]
     }
 
-    /// Chunks of cells of an attention over so many KV heads.
-    pub fn chunks(&self, kv: usize) -> usize {
-        chunks(self.cap, self.sm_count, kv)
+    /// The cells each token attends to with one of the model's windows.
+    pub fn spans(&self, window: usize) -> u64 {
+        let i = self.windows.iter().position(|&w| w == window).expect("no layer has this window");
+        self.spans.at(i * self.cap * SPAN)
     }
 
     /// About how much VRAM that takes.
     pub(crate) fn bytes(cfg: &impl Config, shape: &Shape, cap: usize) -> usize {
-        let lists = cfg.scratch(&|_| if cap == 1 { MOST_CHUNKS } else { 8 });
+        let lists = cfg.scratch(&|_| if cap == 1 { attention::MOST_CHUNKS } else { 8 });
         let region = lists.iter().map(|parts| total(cap, parts)).max().unwrap_or(0);
-        region + cap * ((3 * shape.width + shape.parts + 3) * F32 + shape.widest * 9 / 8)
+        region + cap * ((3 * shape.width + shape.parts + 1) * F32 + shape.windows().len() * SPAN + shape.widest * 9 / 8)
     }
 }
