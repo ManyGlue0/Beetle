@@ -37,11 +37,29 @@ unsafe extern "C" fn call(inner: *mut c_void) {
     }
 }
 
-/// Copies from the host that run while the GPU computes. There can be one at a time.
+/// A point in the work of the launches or of a copy queue, which the other one or the CPU can wait for. One that was
+/// never marked counts as reached.
+pub struct Event(CudaEvent);
+
+impl Event {
+    pub fn reached(&self) -> Result<bool> {
+        Ok(self.0.try_is_complete()?)
+    }
+
+    /// Let the CPU wait for it.
+    pub fn sync(&self) -> Result<()> {
+        Ok(self.0.synchronize()?)
+    }
+}
+
+/// Copies from the host that run while the GPU computes.
+pub struct CopyQueue(Arc<CudaStream>);
+
+/// One copy at a time that runs while the GPU computes.
 pub struct SideCopy {
-    stream: Arc<CudaStream>,
-    free: CudaEvent,
-    done: CudaEvent,
+    queue: CopyQueue,
+    free: Event,
+    done: Event,
 }
 
 impl Gpu {
@@ -57,47 +75,88 @@ impl Gpu {
             .context("queueing work for the CPU")
     }
 
+    pub fn event(&self) -> Result<Event> {
+        Ok(Event(self.ctx.new_event(Some(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING))?))
+    }
+
+    /// Set an event to the end of the work queued so far.
+    pub fn mark(&self, event: &Event) -> Result<()> {
+        self.not_recording()?;
+        Ok(event.0.record(&self.stream)?)
+    }
+
+    /// Let the launches from now on wait for what an event was last set to.
+    pub fn wait_for(&self, event: &Event) -> Result<()> {
+        self.not_recording()?;
+        Ok(self.stream.wait(&event.0)?)
+    }
+
+    pub fn copy_queue(&self) -> Result<CopyQueue> {
+        Ok(CopyQueue(self.ctx.new_stream()?))
+    }
+
     pub fn side_copy(&self) -> Result<SideCopy> {
-        let event = || self.ctx.new_event(Some(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING));
-        Ok(SideCopy { stream: self.ctx.new_stream()?, free: event()?, done: event()? })
+        Ok(SideCopy { queue: self.copy_queue()?, free: self.event()?, done: self.event()? })
     }
 
     /// Copy the first `bytes` bytes of host memory to the device, in order with the launches. The memory must not
     /// change before that is done.
     pub fn copy_from(&self, dst: u64, src: &HostBuf, bytes: usize) -> Result<()> {
         self.not_recording()?;
-        copy(&self.stream, dst, src, bytes)
+        copy(&self.stream, dst, src, 0, bytes)
     }
 }
 
-fn copy(stream: &CudaStream, dst: u64, src: &HostBuf, bytes: usize) -> Result<()> {
-    ensure!(bytes <= src.bytes, "{bytes} bytes of a buffer of {}", src.bytes);
+fn copy(stream: &CudaStream, dst: u64, src: &HostBuf, offset: usize, bytes: usize) -> Result<()> {
+    let end = offset.checked_add(bytes).filter(|&end| end <= src.bytes);
+    ensure!(end.is_some(), "{bytes} bytes from {offset} on of a buffer of {}", src.bytes);
     stream.context().bind_to_thread()?;
     // SAFETY: the buffer is that long
-    let data = unsafe { std::slice::from_raw_parts(src.ptr, bytes) };
+    let data = unsafe { std::slice::from_raw_parts(src.ptr.add(offset), bytes) };
     Ok(unsafe { result::memcpy_htod_async(dst, data, stream.cu_stream()) }?)
+}
+
+impl CopyQueue {
+    /// Queue a copy of `bytes` bytes of a buffer, `offset` bytes from its start. The memory must not change before
+    /// that is done.
+    pub fn copy(&self, dst: u64, src: &HostBuf, offset: usize, bytes: usize) -> Result<()> {
+        copy(&self.0, dst, src, offset, bytes)
+    }
+
+    /// Set an event to the end of the copies queued so far.
+    pub fn mark(&self, event: &Event) -> Result<()> {
+        Ok(event.0.record(&self.0)?)
+    }
+
+    /// Let the copies from now on wait for what an event was last set to.
+    pub fn wait_for(&self, event: &Event) -> Result<()> {
+        Ok(self.0.wait(&event.0)?)
+    }
+
+    /// Let the CPU wait for every copy.
+    pub fn sync(&self) -> Result<()> {
+        Ok(self.0.synchronize()?)
+    }
+}
+
+impl Drop for CopyQueue {
+    fn drop(&mut self) {
+        // nothing useful can be done about an error here
+        let _ = self.0.synchronize();
+    }
 }
 
 impl SideCopy {
     /// Start to copy as soon as the GPU has done what is queued now.
     pub fn start(&self, gpu: &Gpu, dst: u64, src: &HostBuf, bytes: usize) -> Result<()> {
-        gpu.not_recording()?;
-        self.free.record(&gpu.stream)?;
-        self.stream.wait(&self.free)?;
-        copy(&self.stream, dst, src, bytes)?;
-        Ok(self.done.record(&self.stream)?)
+        gpu.mark(&self.free)?;
+        self.queue.wait_for(&self.free)?;
+        self.queue.copy(dst, src, 0, bytes)?;
+        self.queue.mark(&self.done)
     }
 
     /// Let the launches from now on wait for the copy.
     pub fn wait(&self, gpu: &Gpu) -> Result<()> {
-        gpu.not_recording()?;
-        Ok(gpu.stream.wait(&self.done)?)
-    }
-}
-
-impl Drop for SideCopy {
-    fn drop(&mut self) {
-        // nothing useful can be done about an error here
-        let _ = self.stream.synchronize();
+        gpu.wait_for(&self.done)
     }
 }

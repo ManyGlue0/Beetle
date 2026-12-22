@@ -174,7 +174,7 @@ impl Header {
         Self { kv, ..Default::default() }
     }
 
-    fn new(kv: HashMap<String, Value>, tensors: Vec<TensorInfo>, paths: Vec<PathBuf>) -> Result<Self> {
+    pub fn new(kv: HashMap<String, Value>, tensors: Vec<TensorInfo>, paths: Vec<PathBuf>) -> Result<Self> {
         let mut index = HashMap::with_capacity(tensors.len());
         for (i, t) in tensors.iter().enumerate() {
             ensure!(index.insert(t.name.clone(), i).is_none(), "tensor `{}` appears twice", t.name);

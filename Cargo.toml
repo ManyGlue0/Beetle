@@ -15,6 +15,7 @@ monopoly-cpu = { path = "crates/monopoly-cpu" }
 monopoly-cuda = { path = "crates/monopoly-cuda" }
 monopoly-nvcc = { path = "crates/monopoly-nvcc" }
 monopoly-runtime = { path = "crates/monopoly-runtime" }
+monopoly-store = { path = "crates/monopoly-store" }
 monopoly-server = { path = "crates/monopoly-server" }
 monopoly-qwen4 = { path = "families/qwen4" }
 anyhow = "1.0.104"

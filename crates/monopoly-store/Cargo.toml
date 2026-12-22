@@ -1,0 +1,13 @@
+[package]
+name = "monopoly-store"
+description = "Experts kept in VRAM and RAM and read from the SSD when a model needs them"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+monopoly-core.workspace = true
+monopoly-cuda.workspace = true

@@ -24,7 +24,7 @@ use cudarc::driver::{CudaContext, CudaEvent, CudaGraph, CudaStream, result, sys}
 use budget::Budget;
 use pool::Pool;
 pub use cudarc;
-pub use host::{HostFn, SideCopy};
+pub use host::{CopyQueue, Event, HostFn, SideCopy};
 pub use memory::{DevBuf, HostBuf, Plain, as_bytes};
 
 // KERNELS: the kernels every family shares (this crate's `kernels/*.cu`)

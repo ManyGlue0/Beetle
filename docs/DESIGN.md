@@ -53,8 +53,9 @@ crates/
                      The shared kernels: codecs, matvec, matmul, norms, sampling, KV formats.
   monopoly-nvcc      build-script helper that compiles a crate's kernels.
   monopoly-cpu       experts on the CPU: products of quantized rows, a thread pool. No GPU.
-  monopoly-runtime   planner, expert store (VRAM / RAM / SSD), generation loop, prompt cache,
-                     parallel streams, speculative decoding, the Family and Model traits.
+  monopoly-store     experts in VRAM, in RAM and on the SSD: packed files, direct reads, what to keep where.
+  monopoly-runtime   planner, generation loop, prompt cache, parallel streams, speculative decoding,
+                     the Family and Model traits.
   monopoly-server    the OpenAI-compatible API, structured output, access rules.
   monopoly-hub       model catalogue, downloads, local model lookup.
   monopoly-cli       the `monopoly` program.
