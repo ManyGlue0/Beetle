@@ -38,7 +38,7 @@ pub trait Family: Sync {
     ) -> Result<Box<dyn Engine>>;
 
     /// How it writes conversations, without images.
-    fn chat(&self, tokenizer: Arc<Tokenizer>) -> Result<Arc<dyn ChatFormat>>;
+    fn chat(&self, model: &Header, tokenizer: Arc<Tokenizer>) -> Result<Arc<dyn ChatFormat>>;
 
     /// The image encoder in a file alone, for a look at what it does.
     fn image_encoder(&self, _model: &Header, _encoder: &Path) -> Result<Box<dyn ImageEncoder>> {

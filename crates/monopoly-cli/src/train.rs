@@ -78,7 +78,7 @@ pub fn train(args: TrainArgs) -> Result<()> {
     let model = Header::read(&args.model)?;
     let family = monopoly_families::of(&model)?;
     let tokenizer = std::sync::Arc::new(Tokenizer::from_gguf(&model)?);
-    let chat = family.chat(tokenizer.clone())?;
+    let chat = family.chat(&model, tokenizer.clone())?;
     let effort = args.think.unwrap_or(chat.default_effort());
     ensure!(chat.efforts().contains(&effort), "this model does not know the effort {effort}");
 

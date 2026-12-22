@@ -23,7 +23,7 @@ struct PreTokenizer {
 /// The split patterns as llama.cpp spells them (`(?i:'s|...)` written out as character classes).
 const PRE_TOKENIZERS: &[PreTokenizer] = &[
     PreTokenizer {
-        names: &["qwen4"],
+        names: &["qwen4", "qwen35"],
         splits: &[concat!(
             r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}",
             r"| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",

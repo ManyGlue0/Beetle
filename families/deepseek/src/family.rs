@@ -49,7 +49,7 @@ impl Family for DeepSeek {
         Ok(Box::new(Engine::load(model, &options, progress)?))
     }
 
-    fn chat(&self, tokenizer: Arc<Tokenizer>) -> Result<Arc<dyn ChatFormat>> {
+    fn chat(&self, _: &Header, tokenizer: Arc<Tokenizer>) -> Result<Arc<dyn ChatFormat>> {
         Ok(Arc::new(Chat::new(tokenizer)?))
     }
 }

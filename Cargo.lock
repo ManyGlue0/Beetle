@@ -1105,6 +1105,7 @@ dependencies = [
  "monopoly-deepseek",
  "monopoly-glm",
  "monopoly-inkling",
+ "monopoly-qwen35",
  "monopoly-qwen4",
  "monopoly-runtime",
 ]
@@ -1154,6 +1155,20 @@ name = "monopoly-nvcc"
 version = "0.1.0"
 dependencies = [
  "cc",
+]
+
+[[package]]
+name = "monopoly-qwen35"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "half",
+ "monopoly-core",
+ "monopoly-cpu",
+ "monopoly-cuda",
+ "monopoly-nvcc",
+ "monopoly-runtime",
+ "serde_json",
 ]
 
 [[package]]

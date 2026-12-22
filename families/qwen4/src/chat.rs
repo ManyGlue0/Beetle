@@ -19,11 +19,9 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use monopoly_core::Tokenizer;
-use monopoly_core::chat::{Effort, Message, Prompt, Role, ToolCall, in_call_order, python_json};
-use monopoly_runtime::{
-    AnswerParser, CallForm, ChatFormat, ImageReader, Markers, ParameterTypes, TagParser, parse_value,
-};
-use serde_json::{Map, Value, json};
+use monopoly_core::chat::{Effort, Message, Prompt, Role, in_call_order, python_json};
+use monopoly_runtime::{AnswerParser, CallForm, ChatFormat, ImageReader, Markers, TagParser, function_tags};
+use serde_json::{Value, json};
 
 use crate::vision::Reader;
 
@@ -92,7 +90,7 @@ impl ChatFormat for Chat {
     }
 
     fn parser(&self, tools: &[Value], effort: Effort) -> Box<dyn AnswerParser> {
-        let form = CallForm { end: self.call_end, parse: parse_call };
+        let form = CallForm { end: self.call_end, parse: function_tags::parse };
         Box::new(TagParser::new(self.tokenizer.clone(), &self.markers, form, tools, effort != Effort::Off))
     }
 
@@ -152,6 +150,11 @@ fn tool_spec(tool: &Value) -> Result<Value> {
     })
 }
 
+/// The value of a tool call's parameter: strings as they are, everything else as JSON.
+fn argument(value: &Value) -> String {
+    value.as_str().map_or_else(|| python_json(value), str::to_owned)
+}
+
 fn write_messages(p: &mut Prompt, messages: &[Message]) {
     for m in in_call_order(messages) {
         match m.role {
@@ -169,54 +172,15 @@ fn write_messages(p: &mut Prompt, messages: &[Message]) {
                 p.words(m.reasoning.trim());
                 p.format("</think>");
                 p.words(m.text.trim());
-                m.calls.iter().for_each(|call| write_call(p, call));
+                m.calls.iter().for_each(|call| function_tags::write(p, call, argument));
             }
         }
         p.format("<|im_end|>\n");
     }
 }
 
-fn write_call(p: &mut Prompt, call: &ToolCall) {
-    p.format("<tool_call>\n<function=");
-    p.words(&call.name);
-    p.format(">\n");
-    for (key, value) in &call.arguments {
-        p.format("<parameter=");
-        p.words(key);
-        p.format(">\n");
-        match value {
-            Value::String(s) => p.words(s),
-            _ => p.words(&python_json(value)),
-        }
-        p.format("\n</parameter>\n");
-    }
-    p.format("</function>\n</tool_call>");
-}
-
-fn parse_call(body: &str, types: &ParameterTypes) -> Option<ToolCall> {
-    let (name, mut rest) = body.strip_prefix("<function=")?.split_once('>')?;
-    let name = name.trim().to_owned();
-    let mut arguments = Map::new();
-    loop {
-        rest = rest.trim_start();
-        if rest.is_empty() || rest.starts_with("</function>") {
-            return Some(ToolCall { id: None, name, arguments });
-        }
-        let (key, after) = rest.strip_prefix("<parameter=")?.split_once('>')?;
-        let (value, after) = after.split_once("</parameter>")?;
-        let value = value.strip_prefix('\n').unwrap_or(value);
-        let value = value.strip_suffix('\n').unwrap_or(value);
-        let key = key.trim();
-        let kind = types.get(&name).and_then(|t| t.get(key)).map(String::as_str);
-        arguments.insert(key.to_owned(), parse_value(value, kind));
-        rest = after;
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use monopoly_runtime::parameter_types;
-
     use super::*;
 
     fn user(text: &str) -> Message {
@@ -251,28 +215,5 @@ mod tests {
         messages.extend([answer, user("Bye")]);
         assert_eq!(text, prompt(&messages, &[], Effort::Low).unwrap().text);
         assert!(next_turn(&[user("Bye")], Effort::Low, true).text.starts_with("</think><|im_end|>\n"));
-    }
-
-    #[test]
-    fn calls() {
-        let types = parameter_types(&[json!({"type": "function", "function": {"name": "f", "parameters": {
-            "properties": {"s": {"type": ["null", "string"]}, "n": {"type": "integer"}, "o": {"type": "object"}},
-        }}})]);
-        let call = ToolCall {
-            id: None,
-            name: "f".into(),
-            arguments: json!({"s": "4\n2", "n": 42, "o": {"a": [1]}}).as_object().unwrap().clone(),
-        };
-        let mut p = Prompt::default();
-        write_call(&mut p, &call);
-        let body = p.text.strip_prefix("<tool_call>\n").unwrap().strip_suffix("\n</tool_call>").unwrap();
-        assert_eq!(parse_call(body, &types), Some(call));
-        // of an unknown tool: what looks like JSON is JSON
-        let body = "<function=g>\n<parameter=x>\nhello world\n</parameter>\n<parameter=y>\ntrue\n</parameter>\n\
-                    </function>";
-        assert_eq!(Value::from(parse_call(body, &types).unwrap().arguments), json!({"x": "hello world", "y": true}));
-        for bad in ["", "f(1)", "<function=f>\n<parameter=s>\n1", "<function=f>\nx</function>"] {
-            assert_eq!(parse_call(bad, &types), None);
-        }
     }
 }

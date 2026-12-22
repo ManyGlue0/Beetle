@@ -506,11 +506,15 @@ fn plan(load: &Load, parallel: usize) -> Result<()> {
         }
     } else if cpu > 0 {
         println!("experts   of {gpu} layers in VRAM, of {cpu} in RAM, {:.1} GiB, for the CPU", gib(plan.in_ram));
-    } else {
+    } else if gpu > 0 {
         println!("experts   all in VRAM");
     }
     let used = plan.rest + plan.in_vram + plan.cache[0];
-    println!("VRAM      {:.1} GiB, of which the experts take {:.1} GiB", gib(used), gib(used - plan.rest));
+    let experts = match plan.places.len() {
+        0 => String::new(),
+        _ => format!(", of which the experts take {:.1} GiB", gib(used - plan.rest)),
+    };
+    println!("VRAM      {:.1} GiB{experts}", gib(used));
     Ok(())
 }
 
@@ -579,7 +583,7 @@ fn dev(command: Dev) -> Result<()> {
         Dev::Inspect { model, tensors, key: None } => inspect(&Header::read(model)?, tensors),
         Dev::Render { model, conversation, think } => {
             let model = Header::read_part(model)?;
-            let format = monopoly_families::of(&model)?.chat(Arc::new(Tokenizer::from_gguf(&model)?))?;
+            let format = monopoly_families::of(&model)?.chat(&model, Arc::new(Tokenizer::from_gguf(&model)?))?;
             let request: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(conversation)?)?;
             let list = |key: &str| request[key].as_array().cloned().unwrap_or_default();
             let messages = list("messages").iter().map(Message::from_json).collect::<Result<Vec<_>>>()?;

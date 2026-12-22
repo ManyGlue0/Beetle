@@ -2,6 +2,7 @@
 
 mod chat;
 mod family;
+pub mod function_tags;
 mod image;
 mod model;
 mod plan;
