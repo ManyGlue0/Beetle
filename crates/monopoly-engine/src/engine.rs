@@ -104,8 +104,9 @@ pub fn image_encoder<N: Network>(model: &Header, path: &Path) -> Result<Box<dyn 
 
 /// The image encoder in a file, for a model of the family with embeddings of `width` values.
 fn encoder<N: Network>(gpu: &Gpu, path: &Path, tokenizer: &Tokenizer, width: usize, home: Home) -> Result<Vision> {
-    let token = N::IMAGE.context("this family takes no images")?;
-    let placeholder = tokenizer.id(token).with_context(|| format!("the tokenizer has no {token}"))?;
+    ensure!(!N::IMAGE.is_empty(), "this family takes no images");
+    let placeholder = N::IMAGE.iter().find_map(|token| tokenizer.id(token));
+    let placeholder = placeholder.with_context(|| format!("the tokenizer has none of {:?}", N::IMAGE))?;
     Vision::load(gpu, path, placeholder, width, home)
 }
 

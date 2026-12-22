@@ -15,6 +15,10 @@
 //! LFM2 and 2.5 list tools as JSON and write calls as Python would, `<|tool_call_start|>[f(a='x')]<|tool_call_end|>`. Some of
 //! those models reason, but nothing in the prompt turns it on or off. LFM3 has tags for tools like Qwen's, and the prompt
 //! opens the reasoning or closes it.
+//!
+//! An image is `<|vision_start|><|image|>...<|vision_end|>` in LFM3 and `<|image_start|><image>...<|image_end|>` before. There
+//! a large one is cut into tiles, with a token before each that tells its row and column, and a small copy of the whole
+//! image comes last.
 
 use std::sync::Arc;
 
@@ -22,11 +26,13 @@ use anyhow::{Context, Result};
 use monopoly_core::chat::{Effort, Message, Prompt, Role, in_call_order, python_json};
 use monopoly_core::{Header, Tokenizer};
 use monopoly_runtime::{
-    AnswerParser, CallForm, ChatFormat, ImageReader, Markers, TagParser, function_tags, python_calls,
+    AnswerParser, CallForm, ChatFormat, Image, ImageReader, Markers, Prepared, TagParser, function_tags, python_calls,
 };
-use monopoly_vision::Reader;
+use monopoly_vision::{Reader, Tiles};
 use serde_json::Value;
 
+/// What stands for a part of an image: LFM3's token, and the one before, which LFM3 has too.
+pub const IMAGE_TOKENS: [&str; 2] = ["<|image|>", "<image>"];
 const START: &str = "<|startoftext|>";
 const THINK: &str = "<think>";
 const THINK_END: &str = "</think>";
@@ -77,6 +83,14 @@ impl Style {
         Self { tools, reasoning }
     }
 
+    /// What stands for an image.
+    fn image(self) -> &'static str {
+        match self.tools {
+            Tools::Tags => "<|vision_start|><|image|><|vision_end|>",
+            _ => "<|image_start|><image><|image_end|>",
+        }
+    }
+
     /// Whether the prompt opens the reasoning.
     fn opens(self, effort: Effort) -> bool {
         match self.reasoning {
@@ -92,7 +106,33 @@ pub struct Chat {
     style: Style,
     markers: Markers,
     call_end: u32,
-    images: Option<Reader>,
+    images: Option<Images>,
+}
+
+/// How the model takes images.
+struct Images {
+    reader: Reader,
+    tokenizer: Arc<Tokenizer>,
+}
+
+impl ImageReader for Images {
+    fn placeholder(&self) -> u32 {
+        self.reader.placeholder()
+    }
+
+    fn prepare(&self, image: &Image) -> Prepared {
+        self.reader.prepare(image)
+    }
+
+    fn parts(&self, image: &Image) -> Vec<(Vec<u32>, Prepared)> {
+        let Some(Tiles { columns, tiles, whole }) = self.reader.tiles(image) else { return self.reader.parts(image) };
+        let mark = |name: String| self.tokenizer.id(&name).into_iter().collect();
+        let tiles = tiles.into_iter().enumerate();
+        let place = |i: usize| format!("<|img_row_{}_col_{}|>", i / columns + 1, i % columns + 1);
+        let mut parts: Vec<_> = tiles.map(|(i, tile)| (mark(place(i)), tile)).collect();
+        parts.push((mark("<|img_thumbnail|>".to_owned()), whole));
+        parts
+    }
 }
 
 impl Chat {
@@ -116,6 +156,7 @@ impl Chat {
             before_call: Vec::new(),
             ends: vec![end, id("<|endoftext|>")?],
         };
+        let images = images.map(|reader| Images { reader, tokenizer: tokenizer.clone() });
         Ok(Self { call_end: id(call_end)?, style, markers, images, tokenizer })
     }
 }
@@ -152,7 +193,7 @@ impl ChatFormat for Chat {
     }
 
     fn images(&self) -> Option<&dyn ImageReader> {
-        self.images.as_ref().map(|reader| reader as _)
+        self.images.as_ref().map(|images| images as _)
     }
 }
 
@@ -226,7 +267,7 @@ fn write_messages(p: &mut Prompt, style: Style, messages: &[Message]) {
         match m.role {
             Role::System | Role::User => {
                 p.format(if m.role == Role::User { "<|im_start|>user\n" } else { "<|im_start|>system\n" });
-                p.words(&m.text);
+                p.content(m, style.image());
             }
             Role::Tool => {
                 let (open, close) = match style.tools {
@@ -236,7 +277,7 @@ fn write_messages(p: &mut Prompt, style: Style, messages: &[Message]) {
                 };
                 p.format("<|im_start|>tool\n");
                 p.format(open);
-                p.words(&m.text);
+                p.content(m, style.image());
                 p.format(close);
             }
             Role::Assistant => {
@@ -278,7 +319,7 @@ fn write_calls(p: &mut Prompt, style: Style, m: &Message) {
 
 #[cfg(test)]
 mod tests {
-    use monopoly_core::chat::ToolCall;
+    use monopoly_core::chat::{ImageFile, ToolCall};
     use serde_json::json;
 
     use super::*;
@@ -344,6 +385,20 @@ mod tests {
                  <|im_start|>assistant\n<think>"
             )
         );
+    }
+
+    #[test]
+    fn images() {
+        let images = vec![ImageFile { at: 5, data: b"abc"[..].into() }];
+        let message = Message { images, ..user("Look: what is it?") };
+        for (style, image) in [
+            (LFM25, "<|image_start|><image><|image_end|>"),
+            (LFM3, "<|vision_start|><|image|><|vision_end|>"),
+        ] {
+            let p = prompt(style, std::slice::from_ref(&message), &[], Effort::High);
+            assert!(p.text.contains(&format!("user\nLook:{image} what is it?<|im_end|>")), "{}", p.text);
+            assert_eq!(p.images.len(), 1);
+        }
     }
 
     /// Going on after an answer gives the same prompt as writing it all again, up to the reasoning that is forgotten.

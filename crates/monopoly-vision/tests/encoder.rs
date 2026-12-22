@@ -7,7 +7,7 @@ use monopoly_core::codecs::dequant_row;
 use monopoly_core::sampling::Rng;
 use monopoly_cuda::{Gpu, Limits};
 use monopoly_runtime::{Image, ImageReader, Prepared};
-use monopoly_vision::tiny::{self, INKLING, MUSE, QWEN3, Tiny};
+use monopoly_vision::tiny::{self, INKLING, LFM2, LFM3, MUSE, QWEN3, Tiny};
 use monopoly_vision::{Home, Vision};
 
 /// Values of an embedding of the text model.
@@ -28,11 +28,14 @@ impl Cpu {
         product(&w, x, k).iter().zip(bias.iter().cycle()).map(|(v, b)| v + b).collect()
     }
 
+    /// With a bias a LayerNorm, and without one only the root mean square.
     fn norm(&self, name: &str, x: &[f32]) -> Vec<f32> {
-        let (w, bias) = (self.values(&format!("{name}.weight")), self.values(&format!("{name}.bias")));
+        let (w, bias) = (self.values(&format!("{name}.weight")), format!("{name}.bias"));
+        let rms = self.0.tensor(&bias).is_none();
+        let bias = if rms { vec![0.0; w.len()] } else { self.values(&bias) };
         let row = |x: &[f32]| {
             let n = x.len() as f32;
-            let mean = x.iter().sum::<f32>() / n;
+            let mean = if rms { 0.0 } else { x.iter().sum::<f32>() / n };
             let deviation = (x.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / n + 1e-6).sqrt();
             x.iter().zip(&w).zip(&bias).map(|((v, w), b)| (v - mean) / deviation * w + b).collect::<Vec<_>>()
         };
@@ -61,8 +64,7 @@ fn erf(x: f64) -> f64 {
 
 fn encode(m: &Cpu, tiny: &Tiny, image: &Prepared) -> Vec<f32> {
     let &Tiny { d, heads, hidden, layers, grid, patch, .. } = tiny;
-    let [muse, qwen] = [MUSE, QWEN3].map(|t| t.name == tiny.name);
-    let inkling = !muse && !qwen;
+    let [muse, qwen, inkling, lfm2, lfm3] = [MUSE, QWEN3, INKLING, LFM2, LFM3].map(|t| t.name == tiny.name);
     let head = d / heads;
     let (columns, rows) = (image.width / patch, image.height / patch);
     // the patches of a token follow each other
@@ -82,12 +84,20 @@ fn encode(m: &Cpu, tiny: &Tiny, image: &Prepared) -> Vec<f32> {
         }
     }
     let mut x = m.linear("v.patch_embd", &patches, pixels);
-    if !inkling {
+    if !inkling && !lfm2 {
         let second = product(&m.values("v.patch_embd.weight.1"), &patches, pixels);
         x.iter_mut().zip(second).for_each(|(x, v)| *x += v);
     }
-    let table = m.values("v.position_embd.weight");
+    let table = if lfm3 { Vec::new() } else { m.values("v.position_embd.weight") };
     for (x, &(row, column)) in x.chunks_mut(d).zip(&places) {
+        // how much each place of the grid adds
+        let smooth = |i: usize, n: usize| {
+            let scale = grid as f32 / n as f32;
+            let near = move |g: usize| (1.0 - (g as f32 + 0.5 - (i as f32 + 0.5) * scale).abs() / scale.max(1.0)).max(0.0);
+            let all: f32 = (0..grid).map(near).sum();
+            move |g: usize| near(g) / all
+        };
+        let (smooth_y, smooth_x) = (smooth(row, rows), smooth(column, columns));
         let place = |i: usize, n: usize| match qwen {
             false => ((i as f32 + 0.5) * grid as f32 / n as f32 - 0.5).clamp(0.0, (grid - 1) as f32),
             true => i as f32 * (grid - 1) as f32 / (n - 1) as f32,
@@ -96,7 +106,7 @@ fn encode(m: &Cpu, tiny: &Tiny, image: &Prepared) -> Vec<f32> {
         for gy in 0..grid {
             for gx in 0..grid {
                 let near = |at: f32, g: usize| (1.0 - (at - g as f32).abs()).max(0.0);
-                let weight = near(y, gy) * near(c, gx);
+                let weight = if lfm2 { smooth_y(gy) * smooth_x(gx) } else { near(y, gy) * near(c, gx) };
                 x.iter_mut().zip(&table[(gy * grid + gx) * d..]).for_each(|(x, g)| *x += weight * g);
             }
         }
@@ -108,32 +118,71 @@ fn encode(m: &Cpu, tiny: &Tiny, image: &Prepared) -> Vec<f32> {
         x.splice(0..0, whole.iter().zip(place).map(|(a, b)| a + b));
         at.insert(0, (0, 0));
     }
-    if !qwen {
+    if muse || inkling {
         x = m.norm("v.pre_ln", &x);
+    } else if lfm3 {
+        x = m.norm("v.embedding_norm", &x);
     }
+    let rows_first = qwen || lfm3;
+    let base = if lfm3 { 1e6f32 } else { 1e4 };
     let erf_gelu = |v: f32| v * 0.5 * (1.0 + erf(f64::from(v) / 2f64.sqrt()) as f32);
     let tanh_gelu = |v: f32| 0.5 * v * (1.0 + ((2.0 / std::f32::consts::PI).sqrt() * (v + 0.044715 * v.powi(3))).tanh());
     for l in 0..layers {
         let name = |s: &str| format!("v.blk.{l}.{s}");
         let normed = m.norm(&name("ln1"), &x);
-        let [mut q, mut k, v] = match qwen {
+        let up = |x: &[f32]| {
+            let mut up = m.linear(&name("ffn_up"), x, d);
+            if !lfm3 {
+                up.iter_mut().for_each(|v| *v = if qwen || lfm2 { tanh_gelu(*v) } else { erf_gelu(*v) });
+                return up;
+            }
+            let gate = m.linear(&name("ffn_gate"), x, d);
+            up.iter().zip(gate).map(|(up, g)| up * g / (1.0 + (-g).exp())).collect()
+        };
+        if lfm3 && l % 2 == 0 {
+            let abc = m.linear(&name("conv2d_in_proj"), &normed, d);
+            let part = |t: usize, i: usize, which: usize| abc[(3 * t + which) * d + i];
+            let w = m.values(&name("conv2d_spatial.weight"));
+            let mut out = vec![0f32; x.len()];
+            for (t, &(y, c)) in places.iter().enumerate() {
+                for (s, &(sy, sx)) in places.iter().enumerate().filter(|(_, s)| s.0.abs_diff(y) < 2 && s.1.abs_diff(c) < 2) {
+                    let at = (sy + 1 - y) * 3 + sx + 1 - c;
+                    (0..d).for_each(|i| out[t * d + i] += w[i * 9 + at] * part(s, i, 0) * part(s, i, 2) * part(t, i, 1));
+                }
+            }
+            let more = m.linear(&name("conv2d_out_proj"), &out, d);
+            x.iter_mut().zip(more).for_each(|(x, v)| *x += v);
+            let more = m.linear(&name("ffn_down"), &up(&m.norm(&name("ln2"), &x)), hidden);
+            x.iter_mut().zip(more).for_each(|(x, v)| *x += v);
+            continue;
+        }
+        let [mut q, mut k, mut v] = match qwen {
             false => ["attn_q", "attn_k", "attn_v"].map(|s| m.linear(&name(s), &normed, d)),
             true => {
                 let all = m.linear(&name("attn_qkv"), &normed, d);
                 [0, 1, 2].map(|i| all.chunks(3 * d).flat_map(|row| &row[i * d..][..d]).copied().collect())
             }
         };
+        if lfm3 {
+            // one head of keys and values for both
+            [k, v] = [k, v].map(|own| own.chunks(head).flat_map(|h| h.repeat(heads)).collect());
+            q = m.norm(&name("attn_q_norm"), &q);
+            k = m.norm(&name("attn_k_norm"), &k);
+        }
         for values in [&mut q, &mut k] {
+            if lfm2 {
+                continue;
+            }
             for (row, &(y, c)) in values.chunks_mut(d).zip(&at) {
                 for h in row.chunks_mut(head) {
                     for i in 0..head / 2 {
                         let quarter = head / 4;
-                        // Qwen counts from 0, the rows first; the others have pairs of neighbours, the columns first
-                        let (place, one, other) = match qwen {
+                        // Qwen and LFM3 count from 0, the rows first; the others have pairs of neighbours, the columns first
+                        let (place, one, other) = match rows_first {
                             false => (if i < quarter { c } else { y }, 2 * i, 2 * i + 1),
                             true => (if i < quarter { y - 1 } else { c - 1 }, i, i + head / 2),
                         };
-                        let angle = place as f32 * 10000f32.powf(-((i % quarter) as f32) * 4.0 / head as f32);
+                        let angle = place as f32 * base.powf(-((i % quarter) as f32) * 4.0 / head as f32);
                         let (a, b) = (h[one], h[other]);
                         h[one] = a * angle.cos() - b * angle.sin();
                         h[other] = a * angle.sin() + b * angle.cos();
@@ -169,16 +218,20 @@ fn encode(m: &Cpu, tiny: &Tiny, image: &Prepared) -> Vec<f32> {
             x.iter_mut().zip(more).zip(scale(s).iter().cycle()).for_each(|((x, v), s)| *x += s * v);
         };
         add(&mut x, m.linear(&name("attn_out"), &out, d), "ls1.weight");
-        let mut inner = m.linear(&name("ffn_up"), &m.norm(&name("ln2"), &x), d);
-        inner.iter_mut().for_each(|v| *v = if qwen { tanh_gelu(*v) } else { erf_gelu(*v) });
+        let inner = up(&m.norm(&name("ln2"), &x));
         add(&mut x, m.linear(&name("ffn_down"), &inner, hidden), "ls2.weight");
     }
     if inkling {
         let joined = m.linear("mm.1", &x[d..], 4 * d).into_iter().map(erf_gelu).collect::<Vec<_>>();
         return m.linear("mm.2", &joined, 4 * d);
     }
-    let x = m.norm("v.post_ln", &x);
-    if qwen {
+    if lfm2 {
+        let x = m.norm("mm.input_norm", &m.norm("v.post_ln", &x));
+        let joined = m.linear("mm.1", &x, 4 * d).into_iter().map(tanh_gelu).collect::<Vec<_>>();
+        return m.linear("mm.2", &joined, 4 * d);
+    }
+    let x = m.norm(if lfm3 { "mm.input_norm" } else { "v.post_ln" }, &x);
+    if qwen || lfm3 {
         let mut joined = m.linear("mm.0", &x, 4 * d);
         joined.iter_mut().for_each(|v| *v = erf_gelu(*v));
         return m.linear("mm.2", &joined, 4 * d);
@@ -224,6 +277,16 @@ fn muse() {
 #[test]
 fn inkling() {
     check("small-inkling-vision.gguf", &INKLING, Home::Vram, 1e-2);
+}
+
+#[test]
+fn lfm2() {
+    check("small-lfm2-vision.gguf", &LFM2, Home::Vram, 1e-2);
+}
+
+#[test]
+fn lfm3() {
+    check("small-lfm3-vision.gguf", &LFM3, Home::Vram, 1e-2);
 }
 
 #[test]

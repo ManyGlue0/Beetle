@@ -72,17 +72,47 @@ MP_KERNEL void vit_patch(const float* __restrict__ pix, int W, int H, int ps, co
 }
 
 // where patch p of n is on a side of `side` places
-__device__ __forceinline__ float vit_place(int p, int n, int side, bool corners) {
-    if (corners) return n > 1 ? (float)p * (float)(side - 1) / (float)(n - 1) : 0.0f;
+__device__ __forceinline__ float vit_place(int p, int n, int side, int grid) {
+    if (grid == 0) return n > 1 ? (float)p * (float)(side - 1) / (float)(n - 1) : 0.0f;
     return fminf(fmaxf(((float)p + 0.5f) * (float)side / (float)n - 0.5f, 0.0f), (float)(side - 1));
 }
 
+// The places that patch p of n takes from with linear weights that reach further where the grid gets smaller: the first,
+// how many, and by how much what the place `at` adds counts, before all are divided by their sum.
+struct Smooth {
+    float center, spread;
+    int first, end;
+    __device__ __forceinline__ Smooth(int p, int n, int side) {
+        const float scale = (float)side / (float)n;
+        spread = fmaxf(scale, 1.0f);
+        center = ((float)p + 0.5f) * scale;
+        first = max((int)(center - spread + 0.5f), 0);
+        end = min((int)(center + spread + 0.5f), side);
+    }
+    __device__ __forceinline__ float weight(int at) const { return fmaxf(1.0f - fabsf((float)at + 0.5f - center) / spread, 0.0f); }
+};
+
 // x[r] += bias (if any) + the learned position embedding (side x side rows of D, row y * side + x) bilinearly
-// resampled to hp x wp patches, with aligned corners or with aligned edges. Grid N, 256 threads.
+// resampled to hp x wp patches, with aligned corners (grid 0), with aligned edges (1), or those and smoothed where there
+// are fewer patches than places (2). Grid N, 256 threads.
 MP_KERNEL void vit_pos(float* __restrict__ x, const float* __restrict__ bias, const float* __restrict__ pe, int side, int hp, int wp,
-                       const int2* __restrict__ at, int corners, int D) {
+                       const int2* __restrict__ at, int grid, int D) {
     const int r = blockIdx.x;
-    const float sy = vit_place(at[r].x, hp, side, corners), sx = vit_place(at[r].y, wp, side, corners);
+    if (grid == 2) {
+        const Smooth y(at[r].x, hp, side), c(at[r].y, wp, side);
+        for (int i = threadIdx.x; i < D; i += blockDim.x) {
+            float sum = 0.0f, all = 0.0f;
+            for (int gy = y.first; gy < y.end; ++gy)
+                for (int gx = c.first; gx < c.end; ++gx) {
+                    const float w = y.weight(gy) * c.weight(gx);
+                    sum += w * pe[(size_t)(gy * side + gx) * D + i];
+                    all += w;
+                }
+            x[(size_t)r * D + i] += (bias ? bias[i] : 0.0f) + sum / all;
+        }
+        return;
+    }
+    const float sy = vit_place(at[r].x, hp, side, grid), sx = vit_place(at[r].y, wp, side, grid);
     const int y0 = min((int)floorf(sy), side - 1), x0 = min((int)floorf(sx), side - 1);
     const int y1 = min(y0 + 1, side - 1), x1 = min(x0 + 1, side - 1);
     const float fy = sy - (float)y0, fx = sx - (float)x0;
@@ -93,14 +123,15 @@ MP_KERNEL void vit_pos(float* __restrict__ x, const float* __restrict__ bias, co
         x[(size_t)r * D + i] += (bias ? bias[i] : 0.0f) + w00 * p00[i] + w01 * p01[i] + w10 * p10[i] + w11 * p11[i];
 }
 
-// LayerNorm(x[r]) * w + b over D values, to f16 (`halves`) or to f32 (`floats`, which may be x). Grid N, 256 threads.
+// LayerNorm(x[r]) * w + b (if any) over D values, without taking the mean away with `rms`; to f16 (`halves`) or to f32
+// (`floats`, which may be x). Grid N, 256 threads.
 MP_KERNEL void vit_norm(const float* x, const float* __restrict__ w, const float* __restrict__ b, __half* __restrict__ halves, float* floats, int D,
-                        float eps) {
+                        float eps, int rms) {
     const size_t row = (size_t)blockIdx.x * D;
     const float* xr = x + row;
     float s = 0.0f;
     for (int i = threadIdx.x; i < D; i += blockDim.x) s += xr[i];
-    const float mean = block_sum(s) / (float)D;
+    const float all = block_sum(s), mean = rms ? 0.0f : all / (float)D;
     float v = 0.0f;
     for (int i = threadIdx.x; i < D; i += blockDim.x) {
         const float d = xr[i] - mean;
@@ -108,7 +139,7 @@ MP_KERNEL void vit_norm(const float* x, const float* __restrict__ w, const float
     }
     const float inv = rsqrtf(block_sum(v) / (float)D + eps);
     for (int i = threadIdx.x; i < D; i += blockDim.x) {
-        const float y = (xr[i] - mean) * inv * w[i] + b[i];
+        const float y = (xr[i] - mean) * inv * w[i] + (b ? b[i] : 0.0f);
         if (halves) halves[row + i] = __float2half_rn(y);
         else floats[row + i] = y;
     }
@@ -234,6 +265,47 @@ MP_KERNEL void vit_rope(__half* __restrict__ qkv, int D, int hd, const int2* __r
         row[o] = __float2half_rn(a * cs - c * sn);
         row[o2] = __float2half_rn(a * sn + c * cs);
     }
+}
+
+// The rows of a head of q (which 0) or k (1) in qkv [N][3 D] divided by their root mean square, times w [HD]. Grid
+// (N, heads, 2), HD threads.
+MP_KERNEL void vit_head_norm(__half* __restrict__ qkv, int D, const float* __restrict__ wq, const float* __restrict__ wk, float eps) {
+    const int hd = blockDim.x, i = threadIdx.x, which = blockIdx.z;
+    __half* p = qkv + ((size_t)blockIdx.x * 3 + which) * D + blockIdx.y * hd + i;
+    const float v = __half2float(*p);
+    const float inv = rsqrtf(block_sum(v * v) / (float)hd + eps);
+    *p = __float2half_rn(v * inv * (which ? wk : wq)[i]);
+}
+
+// Between the matrices of a convolution block: abc [N][3 D], out [N][D] = b * conv(a * c), where the conv of each value is
+// over the 3 x 3 patches around a patch, w [D][3][3], with zeros outside the image. The patches are in the order of
+// tokens, row by row, in an image `columns` patches wide. Grid N, 256 threads.
+MP_KERNEL void vit_conv(const __half* __restrict__ abc, const float* __restrict__ w, const int2* __restrict__ at, int columns, int rows,
+                        __half* __restrict__ out, int D) {
+    const int r = blockIdx.x, y = at[r].x, x = at[r].y;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int dy = -1; dy <= 1; ++dy)
+#pragma unroll
+            for (int dx = -1; dx <= 1; ++dx) {
+                const int py = y + dy, px = x + dx;
+                if (py < 0 || px < 0 || py >= rows || px >= columns) continue;
+                const __half* p = abc + (size_t)((py / 2 * (columns / 2) + px / 2) * 4 + py % 2 * 2 + px % 2) * 3 * D;
+                sum += w[i * 9 + (dy + 1) * 3 + dx + 1] * __half2float(p[i]) * __half2float(p[2 * D + i]);
+            }
+        out[(size_t)r * D + i] = __float2half_rn(sum * __half2float(abc[((size_t)r * 3 + 1) * D + i]));
+    }
+}
+
+// Between the matrices of a gated MLP: gu [T][2 N], out [T][N] = silu(first half) * second half. Grid (N / 256, T), 256
+// threads.
+MP_KERNEL void vit_gated(const __half* __restrict__ gu, __half* __restrict__ out, int N) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N) return;
+    const __half* p = gu + (size_t)blockIdx.y * 2 * N + i;
+    const float g = __half2float(p[0]);
+    out[(size_t)blockIdx.y * N + i] = __float2half_rn(g / (1.0f + __expf(-g)) * __half2float(p[N]));
 }
 
 // Non-causal attention over N patches: qkv [N][3 D] (q, k, v of H heads of HD values), out [N][D]. Heads are filled up

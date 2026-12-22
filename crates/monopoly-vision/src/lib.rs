@@ -1,8 +1,8 @@
 //! Image encoders: vision transformers in a GGUF file of their own, the "mmproj".
 //!
 //! An image is cut into square patches. Each becomes a row of values, which gets a learned embedding of its place and
-//! goes through blocks of attention over the patches and an MLP. In the end every 2 x 2 patches are joined into the
-//! embedding of one token. `kinds` has what differs between the families, and the kernels are in `kernels/vision.cu`.
+//! goes through blocks of attention over the patches, or of a convolution, and an MLP. In the end every 2 x 2 patches are
+//! joined into the embedding of one token. `kinds` has what differs between the families, and the kernels are in `kernels/vision.cu`.
 
 use std::path::Path;
 
@@ -14,6 +14,7 @@ use monopoly_runtime::{ImageEncoder, ImageReader, ImageRows, Placed, Prepared};
 mod kinds;
 mod reader;
 mod rope;
+mod tiles;
 #[doc(hidden)]
 pub mod tiny;
 mod weights;
@@ -21,6 +22,8 @@ mod weights;
 use kinds::Kind;
 pub use reader::Reader;
 pub use rope::place_images;
+pub use tiles::Tiles;
+use tiles::Tiling;
 pub use weights::Home;
 use weights::{Linear, Norm, Packed, Packer, Part};
 
@@ -71,11 +74,11 @@ impl Needs {
         let part = |start: &str| -> usize {
             model.tensors.iter().filter(|t| t.name.starts_with(start)).map(bytes).sum()
         };
-        let Sizes { d, hidden, tokens: (_, most), .. } = sizes;
-        let patches = MERGE * MERGE * most + 1;
+        let Sizes { d, hidden, gated, .. } = sizes;
+        let patches = MERGE * MERGE * sizes.most() + 1;
         Ok(Self {
             weights: part(""),
-            scratch: patches * d * (F32 + 4 * F16) + ROWS.min(patches) * hidden * F16,
+            scratch: patches * d * (F32 + 4 * F16) + ROWS.min(patches) * hidden * if gated { 3 } else { 1 } * F16,
             visiting: part("v.blk.0.").max(part("mm.")),
         })
     }
@@ -90,9 +93,12 @@ struct Sizes {
     heads: usize,
     /// Values between the two matrices of an MLP, in steps of 32.
     hidden: usize,
+    /// The MLPs have a matrix for a gate.
+    gated: bool,
     /// Pixels along a side of a patch.
     patch_side: usize,
     tokens: (usize, usize),
+    tiling: Option<Tiling>,
     epsilon: f32,
 }
 
@@ -124,10 +130,19 @@ impl Sizes {
             d,
             heads,
             hidden: hidden.next_multiple_of(32),
+            gated: model.tensor("v.blk.0.ffn_gate.weight").is_some(),
             patch_side,
             tokens: (least, most),
+            tiling: kind.tiled.then(|| Tiling::read(model, side)).transpose()?,
             epsilon: epsilon.unwrap_or(1e-6) as f32,
         })
+    }
+}
+
+impl Sizes {
+    /// Most tokens of anything that is read at once.
+    fn most(&self) -> usize {
+        self.tiling.map_or(0, |t| t.tokens(self.patch_side * MERGE)).max(self.tokens.1)
     }
 }
 
@@ -135,27 +150,41 @@ impl Sizes {
 struct Entry {
     patch: Linear,
     /// An embedding for each place of a square grid.
-    places: u64,
+    places: Option<u64>,
     norm: Option<Norm>,
     /// A row before those of the patches, for the image as a whole.
     whole: Option<u64>,
 }
 
 struct Block {
-    norm_attention: Norm,
-    qkv: Linear,
+    norm_mixer: Norm,
+    mixer: Mixer,
     out: Linear,
-    /// How much of the attention's output is added, if not all of it.
-    scale_attention: Option<u64>,
+    /// How much of the mixer's output is added, if not all of it.
+    scale_mixer: Option<u64>,
     norm_mlp: Norm,
+    /// With the rows of the gate first, if there is one.
     up: Linear,
     down: Linear,
     scale_mlp: Option<u64>,
 }
 
+/// What takes information from patch to patch, before its last matrix.
+enum Mixer {
+    Attention {
+        qkv: Linear,
+        /// Norms of the queries and the keys.
+        norms: Option<[u64; 2]>,
+    },
+    /// `b * conv(a * c)` for a, b and c from one matrix, over 3 x 3 patches.
+    Conv { abc: Linear, conv: u64 },
+}
+
 /// What makes the embeddings from the last rows.
 struct Exit {
     norm: Option<Norm>,
+    /// Of the joined patches of a token.
+    joined: Option<Norm>,
     merge: Vec<Linear>,
 }
 
@@ -181,7 +210,7 @@ impl Vision {
 
     fn from_file(gpu: &Gpu, model: &Gguf, placeholder: u32, width: usize, home: Home) -> Result<Self> {
         let sizes = Sizes::read(model)?;
-        let Sizes { kind, d, heads, patch_side, tokens, .. } = sizes;
+        let Sizes { kind, d, heads, patch_side, tokens, tiling, .. } = sizes;
         let three = |key: &str| -> Result<[f32; 3]> {
             let values = model.arr(&format!("clip.vision.{key}"))?.iter();
             let values: Vec<f32> = values.filter_map(Value::as_f64).map(|v| v as f32).collect();
@@ -195,38 +224,54 @@ impl Vision {
             resize: kind.resize,
             mean: three("image_mean")?,
             std: three("image_std")?,
+            tiling,
         };
 
-        let grid = model.require("v.position_embd.weight")?.n_rows().isqrt();
+        let grid = model.tensor("v.position_embd.weight").map_or(1, |t| t.n_rows().isqrt());
         let entry = Packed::new(model, |p| {
             let whole = ["v.class_embd", "v.class_position_embd.weight"];
             Ok(Entry {
                 patch: p.patch("v.patch_embd", 3 * patch_side * patch_side, d)?,
-                places: p.vector("v.position_embd.weight", grid * grid * d)?,
-                norm: p.has("v.pre_ln.weight").then(|| p.norm("v.pre_ln", d)).transpose()?,
+                places: p.optional("v.position_embd.weight", grid * grid * d)?,
+                norm: first_norm(p, &["v.pre_ln", "v.embedding_norm"], d)?,
                 whole: p.has(whole[0]).then(|| p.sum(&whole, d)).transpose()?,
             })
         })?;
         let hidden = model.require("v.blk.0.ffn_up.weight")?.n_rows();
+        ensure!(!sizes.gated || hidden % 32 == 0, "gated MLPs of {hidden} values");
+        let kv = model.u64("clip.vision.attention.head_count_kv").map_or(heads, |n| n as usize);
+        let head = d / heads;
         let block = |l: usize| {
             Packed::new(model, |p| {
                 let name = |s: &str| format!("v.blk.{l}.{s}");
-                let scale = |p: &mut Packer, s: &str| {
-                    let name = name(s);
-                    p.has(&name).then(|| p.vector(&name, d)).transpose()
+                let qkv = ["attn_q", "attn_k", "attn_v"].map(name);
+                let norms = ["attn_q_norm.weight", "attn_k_norm.weight"].map(name);
+                let conv = p.has(&name("conv2d_in_proj.weight"));
+                let mixer = if conv {
+                    let conv = p.vector(&name("conv2d_spatial.weight"), 9 * d)?;
+                    Mixer::Conv { abc: p.linear(&name("conv2d_in_proj"), d, 3 * d)?, conv }
+                } else {
+                    let qkv = match p.has(&name("attn_qkv.weight")) {
+                        true => p.linear(&name("attn_qkv"), d, 3 * d)?,
+                        false if kv != heads => p.shared_heads(&qkv, d, heads, kv)?,
+                        false => p.stack(&qkv, d, d)?,
+                    };
+                    let normed = p.has(&norms[0]);
+                    let mut norm = |i: usize| p.vector(&norms[i], head);
+                    Mixer::Attention { qkv, norms: if normed { Some([norm(0)?, norm(1)?]) } else { None } }
                 };
                 Ok(Block {
-                    norm_attention: p.norm(&name("ln1"), d)?,
-                    qkv: match p.has(&name("attn_qkv.weight")) {
-                        true => p.linear(&name("attn_qkv"), d, 3 * d)?,
-                        false => p.stack(&["attn_q", "attn_k", "attn_v"].map(name), d, d)?,
-                    },
-                    out: p.linear(&name("attn_out"), d, d)?,
-                    scale_attention: scale(p, "ls1.weight")?,
+                    norm_mixer: p.norm(&name("ln1"), d)?,
+                    mixer,
+                    out: p.linear(&name(if conv { "conv2d_out_proj" } else { "attn_out" }), d, d)?,
+                    scale_mixer: p.optional(&name("ls1.weight"), d)?,
                     norm_mlp: p.norm(&name("ln2"), d)?,
-                    up: p.linear(&name("ffn_up"), d, hidden)?,
+                    up: match sizes.gated {
+                        true => p.stack(&["ffn_gate", "ffn_up"].map(name), d, hidden)?,
+                        false => p.linear(&name("ffn_up"), d, hidden)?,
+                    },
                     down: p.linear(&name("ffn_down"), hidden, d)?,
-                    scale_mlp: scale(p, "ls2.weight")?,
+                    scale_mlp: p.optional(&name("ls2.weight"), d)?,
                 })
             })
         };
@@ -255,11 +300,15 @@ impl Vision {
                 k = n;
             }
             ensure!(k == width, "embeddings of {k} values for a model of {width}");
-            let norm = p.has("v.post_ln.weight").then(|| p.norm("v.post_ln", d)).transpose()?;
-            Ok(Exit { norm, merge })
+            // the same name, for a norm of each patch or of all of a token
+            let input = model.tensor("mm.input_norm.weight").map_or(0, |t| t.n_elements() as usize);
+            let of_patch = ["v.post_ln", "mm.input_norm"];
+            let norm = first_norm(p, if input == d { &of_patch } else { &of_patch[..1] }, d)?;
+            let joined = MERGE * MERGE * d;
+            let joined = (input == joined).then(|| p.norm("mm.input_norm", joined)).transpose()?;
+            Ok(Exit { norm, joined, merge })
         })?;
-        let head = d / heads;
-        let base = 10000f32.powf(-2.0 / (head / 2) as f32);
+        let base = kind.turn.as_ref().map_or(1.0, |turn| turn.base).powf(-2.0 / (head / 2) as f32);
         let frequencies: Vec<f32> = (0..head as i32 / 4).map(|i| base.powi(i)).collect();
         let (entry, exit) = (Part::new(gpu, home, entry)?, Part::new(gpu, home, exit)?);
         Ok(Self { entry, blocks, exit, frequencies: gpu.upload(&frequencies)?, grid, sizes, reader })
@@ -278,7 +327,7 @@ impl Vision {
         let whole = columns == MERGE * image.columns && rows == MERGE * image.rows;
         let right = whole && image.tokens() > 0 && image.pixels.len() == 3 * image.width * image.height;
         ensure!(right, "not a prepared image");
-        ensure!(image.tokens() <= self.sizes.tokens.1, "an image of {} tokens", image.tokens());
+        ensure!(image.tokens() <= self.sizes.most(), "an image of {} tokens", image.tokens());
         let order = Order::new(image.columns, image.rows, kind.whole.map(|_| self.grid / MERGE));
         // a row for the whole image comes first, one place before the patches on each side
         let before = usize::from(self.entry.tensors.whole.is_some());
@@ -295,10 +344,13 @@ impl Vision {
                 x, m.k as i32, base + m.w, bias, scale, y, to as i32, t as i32, m.n as i32, m.k as i32, then as i32,
             ])
         };
-        let norm = |base: u64, norm: &Norm, x: &DevBuf, halves: u64, floats: u64| {
+        let norm_of = |base: u64, norm: &Norm, x: u64, halves: u64, floats: u64, (n, d): (usize, usize), epsilon, rms| {
             gpu.launch("vit_norm", n, 256, args![
-                x.ptr, base + norm.w, base + norm.bias, halves, floats, d as i32, epsilon,
+                x, base + norm.w, norm.bias.map_or(0, |b| base + b), halves, floats, d as i32, epsilon, i32::from(rms),
             ])
+        };
+        let norm = |base: u64, norm: &Norm, x: &DevBuf, halves: u64, floats: u64| {
+            norm_of(base, norm, x.ptr, halves, floats, (n, d), epsilon, kind.rms)
         };
         let parts = self.blocks.iter().map(Part::visiting);
         let room = parts.chain([self.entry.visiting(), self.exit.visiting()]).max().unwrap_or(0);
@@ -314,10 +366,13 @@ impl Vision {
                 pixels.ptr, image.width as i32, image.height as i32, side as i32, places, patches.ptr, k as i32,
             ])?;
             product(base, &Linear { bias: None, ..entry.patch }, None, patches.ptr, x_patches, d, n, Then::Floats)?;
-            gpu.launch("vit_pos", n, 256, args![
-                x_patches, entry.patch.bias.map_or(0, |b| base + b), base + entry.places, self.grid as i32, rows as i32,
-                columns as i32, places, i32::from(kind.corners), d as i32,
-            ])?;
+            ensure!(entry.places.is_some() || entry.patch.bias.is_none(), "a bias of the patches without a grid");
+            if let Some(grid) = entry.places {
+                gpu.launch("vit_pos", n, 256, args![
+                    x_patches, entry.patch.bias.map_or(0, |b| base + b), base + grid, self.grid as i32, rows as i32,
+                    columns as i32, places, kind.grid as i32, d as i32,
+                ])?;
+            }
             if let Some(whole) = entry.whole {
                 gpu.copy(x.ptr, base + whole, d * F32)?;
             }
@@ -326,53 +381,90 @@ impl Vision {
             }
         }
         {
+            // or what goes into a convolution
             let qkv = gpu.alloc(n * 3 * d * F16)?;
             // parts of the same size, in whole tiles
             let rows = n.div_ceil(n.div_ceil(ROWS)).next_multiple_of(128);
             let inner = gpu.alloc(rows * hidden * F16)?;
+            let gated = self.sizes.gated.then(|| gpu.alloc(rows * 2 * hidden * F16)).transpose()?;
             let head = d / heads;
             let attention = format!("vit_attn_{head}");
-            let turn = &kind.turn;
             for (l, part) in self.blocks.iter().enumerate() {
                 let (base, b) = (part.bring(gpu, &room)?, &part.tensors);
-                norm(base, &b.norm_attention, &x, y.ptr, 0)?;
-                product(base, &b.qkv, None, y.ptr, qkv.ptr, 3 * d, n, Then::Halves)?;
-                gpu.launch("vit_rope", n, 256, args![
-                    qkv.ptr, d as i32, head as i32, places.ptr, self.frequencies.ptr, i32::from(turn.column_first),
-                    turn.from as i32, i32::from(turn.neighbours),
-                ])?;
-                let everywhere = kind.whole.is_none_or(|every| (l + 1) % every == 0 || l + 1 == self.blocks.len());
-                let (all, mut first) = ([n], 0);
-                for &size in if everywhere { &all[..] } else { &order.windows } {
-                    gpu.launch(&attention, (size.div_ceil(64), heads), 128, args![
-                        qkv.at(first * 3 * d * F16), y.at(first * d * F16), size as i32, d as i32,
-                    ])?;
-                    first += size;
+                norm(base, &b.norm_mixer, &x, y.ptr, 0)?;
+                match &b.mixer {
+                    Mixer::Conv { abc, conv } => {
+                        product(base, abc, None, y.ptr, qkv.ptr, 3 * d, n, Then::Halves)?;
+                        gpu.launch("vit_conv", n, 256, args![
+                            qkv.ptr, base + conv, places.ptr, columns as i32, image.height as i32 / side as i32, y.ptr,
+                            d as i32,
+                        ])?;
+                    }
+                    Mixer::Attention { qkv: matrix, norms } => {
+                        product(base, matrix, None, y.ptr, qkv.ptr, 3 * d, n, Then::Halves)?;
+                        if let Some([q, k]) = norms {
+                            gpu.launch("vit_head_norm", (n, heads, 2), head, args![
+                                qkv.ptr, d as i32, base + q, base + k, epsilon,
+                            ])?;
+                        }
+                        if let Some(turn) = &kind.turn {
+                            gpu.launch("vit_rope", n, 256, args![
+                                qkv.ptr, d as i32, head as i32, places.ptr, self.frequencies.ptr,
+                                i32::from(turn.column_first), turn.from as i32, i32::from(turn.neighbours),
+                            ])?;
+                        }
+                        let last = l + 1 == self.blocks.len();
+                        let everywhere = kind.whole.is_none_or(|every| (l + 1) % every == 0 || last);
+                        let (all, mut first) = ([n], 0);
+                        for &size in if everywhere { &all[..] } else { &order.windows } {
+                            gpu.launch(&attention, (size.div_ceil(64), heads), 128, args![
+                                qkv.at(first * 3 * d * F16), y.at(first * d * F16), size as i32, d as i32,
+                            ])?;
+                            first += size;
+                        }
+                    }
                 }
-                product(base, &b.out, b.scale_attention, y.ptr, x.ptr, d, n, Then::Add)?;
+                product(base, &b.out, b.scale_mixer, y.ptr, x.ptr, d, n, Then::Add)?;
 
                 norm(base, &b.norm_mlp, &x, y.ptr, 0)?;
                 for first in (0..n).step_by(rows) {
                     let t = rows.min(n - first);
-                    product(base, &b.up, None, y.at(first * d * F16), inner.ptr, hidden, t, kind.activation)?;
+                    let from = y.at(first * d * F16);
+                    match &gated {
+                        None => product(base, &b.up, None, from, inner.ptr, hidden, t, kind.activation)?,
+                        Some(gated) => {
+                            product(base, &b.up, None, from, gated.ptr, 2 * hidden, t, Then::Halves)?;
+                            gpu.launch("vit_gated", (hidden.div_ceil(256), t), 256, args![
+                                gated.ptr, inner.ptr, hidden as i32,
+                            ])?;
+                        }
+                    }
                     product(base, &b.down, b.scale_mlp, inner.ptr, x.at(first * d * F32), d, t, Then::Add)?;
                 }
             }
         }
         let (base, exit) = (self.exit.bring(gpu, &room)?, &self.exit.tensors);
         match &exit.norm {
-            Some(last) => norm(base, last, &x, y.ptr, 0)?,
+            // the usual norm, whatever those of the blocks are
+            Some(last) => {
+                let (halves, floats) = if exit.joined.is_some() { (0, x.ptr) } else { (y.ptr, 0) };
+                norm_of(base, last, x.ptr, halves, floats, (n, d), if kind.rms { 1e-6 } else { epsilon }, false)?
+            }
             None => gpu.launch("vit_halves", (n * d).div_ceil(256), 256, args![x.ptr, y.ptr, (n * d) as i64])?,
         }
         // the patches of a token follow each other
         let tokens = image.tokens();
+        if let Some(joined) = &exit.joined {
+            ensure!(before == 0 && exit.norm.is_some(), "a norm of joined patches where it is not expected");
+            norm_of(base, joined, x.ptr, y.ptr, 0, (tokens, MERGE * MERGE * d), 1e-5, false)?;
+        }
         let mut from = y.at(before * d * F16);
         let mut kept = Vec::new();
         for (i, matrix) in exit.merge.iter().enumerate() {
             let last = i + 1 == exit.merge.len();
             let y = gpu.alloc(tokens * matrix.n.next_multiple_of(32) * if last { F32 } else { F16 })?;
             let row = if last { matrix.n } else { matrix.n.next_multiple_of(32) };
-            let then = if last { Then::Floats } else { Then::Gelu };
+            let then = if last { Then::Floats } else { kind.merging };
             product(base, matrix, None, from, y.ptr, row, tokens, then)?;
             from = y.ptr;
             kept.push(y);
@@ -381,6 +473,12 @@ impl Vision {
         let values = gpu.read(from, tokens * k)?;
         Ok(order.sorted(values, k))
     }
+}
+
+/// The norm with the first of these names that is there.
+fn first_norm(p: &mut Packer, names: &[&str], n: usize) -> Result<Option<Norm>> {
+    let name = names.iter().find(|name| p.has(&format!("{name}.weight")));
+    name.map(|name| p.norm(name, n)).transpose()
 }
 
 /// The order in which the patches of an image are kept: by window, then by token.

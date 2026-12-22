@@ -111,8 +111,8 @@ pub struct DrafterShape {
 pub trait Network: Sized + 'static {
     type Config: Config;
 
-    /// The token that stands for a part of an image, if the family takes any.
-    const IMAGE: Option<&str> = None;
+    /// The token that stands for a part of an image, if the family takes any: the first of these the model has.
+    const IMAGE: &[&str] = &[];
 
     /// The first GPU, with every kernel the family uses.
     fn gpu(limits: Limits) -> Result<Gpu> {

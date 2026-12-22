@@ -30,11 +30,15 @@ pub const MUSE: Tiny =
 pub const INKLING: Tiny =
     Tiny { name: "inkling2v", d: 128, heads: 2, hidden: 256, layers: 2, grid: 4, patch: 20 };
 
+pub const LFM2: Tiny = Tiny { name: "lfm2", d: 128, heads: 2, hidden: 200, layers: 2, grid: 5, patch: 16 };
+/// With a convolution, and two heads that share keys and values.
+pub const LFM3: Tiny = Tiny { name: "lfm3vl", d: 128, heads: 2, hidden: 256, layers: 2, grid: 0, patch: 16 };
+
 /// Write an encoder for a text model with embeddings of `width` values.
 pub fn write(path: &Path, tiny: &Tiny, width: usize) -> Result<()> {
     let mut file = Writer::default();
     let &Tiny { name, d, heads, hidden, layers, grid, patch } = tiny;
-    let [muse, qwen, inkling] = [MUSE, QWEN3, INKLING].map(|t| t.name == name);
+    let [muse, qwen, inkling, lfm2, lfm3] = [MUSE, QWEN3, INKLING, LFM2, LFM3].map(|t| t.name == name);
     let area = 4 * patch * patch;
     file.kv("general.architecture", Value::Str("clip".into()));
     file.kv("clip.projector_type", Value::Str(name.into()));
@@ -50,6 +54,9 @@ pub fn write(path: &Path, tiny: &Tiny, width: usize) -> Result<()> {
     ];
     for (key, value) in numbers {
         file.kv(format!("clip.vision.{key}"), Value::U32(value as u32));
+    }
+    if lfm3 {
+        file.kv("clip.vision.attention.head_count_kv", Value::U32(1));
     }
     file.kv("clip.vision.attention.layer_norm_epsilon", Value::F32(1e-6));
     for (key, values) in [("image_mean", [0.5, 0.4, 0.3]), ("image_std", [0.5, 0.6, 0.7])] {
@@ -87,6 +94,33 @@ pub fn write(path: &Path, tiny: &Tiny, width: usize) -> Result<()> {
         plain.push(("mm.0".to_owned(), BF16, 4 * d, 3 * d));
         plain.push(("mm.1".to_owned(), BF16, 3 * d, 2 * d));
         plain.push(("mm.2".to_owned(), BF16, 2 * d, width));
+    } else if lfm3 {
+        linear.clear();
+        let head = d / heads;
+        for l in 0..layers {
+            let name = |s: &str| format!("v.blk.{l}.{s}");
+            if l % 2 == 0 {
+                plain.push((name("conv2d_in_proj"), BF16, d, 3 * d));
+                plain.push((name("conv2d_out_proj"), BF16, d, d));
+                plain.push((name("conv2d_spatial"), F32, 9, d));
+            } else {
+                plain.push((name("attn_q"), BF16, d, d));
+                plain.push((name("attn_k"), BF16, d, head));
+                plain.push((name("attn_v"), BF16, d, head));
+                plain.push((name("attn_out"), BF16, d, d));
+                vector(&mut file, name("attn_q_norm.weight"), head, 1.0);
+                vector(&mut file, name("attn_k_norm.weight"), head, 1.0);
+            }
+            plain.push((name("ffn_gate"), BF16, d, hidden));
+            plain.push((name("ffn_up"), BF16, d, hidden));
+            plain.push((name("ffn_down"), BF16, hidden, d));
+        }
+        linear.push(("mm.0".to_owned(), BF16, 4 * d, 4 * d));
+        linear.push(("mm.2".to_owned(), F32, 4 * d, width));
+    } else if lfm2 {
+        linear.push(("mm.1".to_owned(), BF16, 4 * d, 4 * d));
+        linear.push(("mm.2".to_owned(), F32, 4 * d, width));
+        linear.append(&mut plain);
     } else if inkling {
         plain.push(("mm.1".to_owned(), F32, 4 * d, 4 * d));
         plain.push(("mm.2".to_owned(), F32, 4 * d, width));
@@ -102,15 +136,17 @@ pub fn write(path: &Path, tiny: &Tiny, width: usize) -> Result<()> {
         matrix(&mut file, &format!("{name}.weight"), fmt, k, n);
         vector(&mut file, format!("{name}.bias"), n, 0.0);
     }
-    if !inkling {
+    if !inkling && !lfm2 {
         matrix(&mut file, "v.patch_embd.weight.1", F32, pixels, d);
     }
-    matrix(&mut file, "v.position_embd.weight", F32, d, grid * grid);
+    if !lfm3 {
+        matrix(&mut file, "v.position_embd.weight", F32, d, grid * grid);
+    }
     let mut norms: Vec<_> = (0..layers).flat_map(|l| [format!("v.blk.{l}.ln1"), format!("v.blk.{l}.ln2")]).collect();
-    if !inkling {
+    if !inkling && !lfm3 {
         norms.push("v.post_ln".to_owned());
     }
-    if !qwen {
+    if muse || inkling {
         norms.push("v.pre_ln".to_owned());
     }
     if inkling {
@@ -121,9 +157,19 @@ pub fn write(path: &Path, tiny: &Tiny, width: usize) -> Result<()> {
             vector(&mut file, format!("v.blk.{l}.ls2.weight"), d, 0.7);
         }
     }
+    let last = if lfm3 { "mm.input_norm" } else { "v.post_ln" };
+    if lfm3 {
+        norms.extend(["v.embedding_norm".to_owned(), last.to_owned()]);
+    }
     for norm in norms {
         vector(&mut file, format!("{norm}.weight"), d, 1.0);
-        vector(&mut file, format!("{norm}.bias"), d, 0.0);
+        if !lfm3 || norm == last {
+            vector(&mut file, format!("{norm}.bias"), d, 0.0);
+        }
+    }
+    if lfm2 {
+        vector(&mut file, "mm.input_norm.weight".to_owned(), 4 * d, 1.0);
+        vector(&mut file, "mm.input_norm.bias".to_owned(), 4 * d, 0.0);
     }
     file.write(path)
 }

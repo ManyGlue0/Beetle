@@ -75,6 +75,7 @@ fn rounded(v: f32) -> u8 {
 /// What a pixel of an image in another size is made of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Filter {
+    Linear,
     Cubic,
     Lanczos,
 }
@@ -83,6 +84,7 @@ impl Filter {
     /// How many pixels away it reaches.
     fn reach(self) -> f64 {
         match self {
+            Self::Linear => 1.0,
             Self::Cubic => 2.0,
             Self::Lanczos => 3.0,
         }
@@ -93,6 +95,7 @@ impl Filter {
         let sinc = |x: f64| if x == 0.0 { 1.0 } else { (x * PI).sin() / (x * PI) };
         match (self, x.abs()) {
             (_, x) if x >= self.reach() => 0.0,
+            (Self::Linear, x) => 1.0 - x,
             (Self::Cubic, x) if x < 1.0 => (1.5 * x - 2.5) * x * x + 1.0,
             (Self::Cubic, x) => (((x - 5.0) * x + 8.0) * x - 4.0) * -0.5,
             (Self::Lanczos, x) => sinc(x) * sinc(x / 3.0),
@@ -150,7 +153,15 @@ pub trait ImageReader: Send + Sync {
     fn placeholder(&self) -> u32;
 
     fn prepare(&self, image: &Image) -> Prepared;
+
+    /// What stands for an image in a prompt, each part after some tokens: the image, unless it is read in parts.
+    fn parts(&self, image: &Image) -> Vec<(Vec<u32>, Prepared)> {
+        vec![(Vec::new(), self.prepare(image))]
+    }
 }
+
+/// The parts of an image, each after some tokens.
+type Parts = Vec<(Vec<u32>, Arc<Prepared>)>;
 
 /// An image among the tokens of a prompt.
 #[derive(Clone, Debug, PartialEq)]
@@ -220,12 +231,15 @@ impl Input {
             return Ok(tokens.into());
         }
         let reader = reader.context("for images the model has to be loaded with its image encoder (--images)")?;
-        let prepare = |file: &Arc<[u8]>| Ok(Arc::new(reader.prepare(&Image::decode(file)?)));
+        let prepare = |file: &Arc<[u8]>| -> Result<Parts> {
+            let parts = reader.parts(&Image::decode(file)?);
+            Ok(parts.into_iter().map(|(before, image)| (before, Arc::new(image))).collect())
+        };
         Self::place(&tokens, reader.placeholder(), prompt.images.iter().map(prepare).collect::<Result<_>>()?)
     }
 
-    /// Give every image as many placeholders as it has tokens, where there is one now.
-    fn place(tokens: &[u32], placeholder: u32, images: Vec<Arc<Prepared>>) -> Result<Self> {
+    /// Give every part of an image as many placeholders as it has tokens, where there is one for the image now.
+    fn place(tokens: &[u32], placeholder: u32, images: Vec<Parts>) -> Result<Self> {
         let places = tokens.iter().filter(|&&t| t == placeholder).count();
         ensure!(places == images.len(), "{} images for {places} places in the prompt", images.len());
         let mut images = images.into_iter();
@@ -235,10 +249,12 @@ impl Input {
                 input.tokens.push(token);
                 continue;
             }
-            let image = images.next().expect("counted above");
-            let first = input.tokens.len();
-            input.tokens.resize(first + image.tokens(), placeholder);
-            input.images.push(Placed { first, image });
+            for (before, image) in images.next().expect("counted above") {
+                input.tokens.extend(before);
+                let first = input.tokens.len();
+                input.tokens.resize(first + image.tokens(), placeholder);
+                input.images.push(Placed { first, image });
+            }
         }
         Ok(input)
     }
@@ -325,7 +341,7 @@ mod tests {
             assert!((f32::from(half.rgb[at]) - want).abs() <= 1.0, "{x}, {y}: {} for {want}", half.rgb[at]);
             assert_eq!(half.rgb[at + 1..at + 3], [7, 255]);
         }
-        for filter in [Filter::Cubic, Filter::Lanczos] {
+        for filter in [Filter::Linear, Filter::Cubic, Filter::Lanczos] {
             assert_eq!(rgb(&|_, _| 90, 5, 9).resized(40, 3, filter), rgb(&|_, _| 90, 40, 3));
             for (first, weights) in resampling(100, 33, filter) {
                 assert!(first + weights.len() <= 100 && (weights.iter().sum::<f32>() - 1.0).abs() < 1e-5);
@@ -335,14 +351,18 @@ mod tests {
 
     #[test]
     fn places() {
-        let image = |columns, rows| {
+        let part = |columns, rows| {
             Arc::new(Prepared { width: 0, height: 0, pixels: Vec::new(), columns, rows, hash: columns as u64 })
         };
+        let image = |columns, rows| vec![(Vec::new(), part(columns, rows))];
         let mut input = Input::place(&[1, 9, 2, 9], 9, vec![image(2, 2), image(3, 1)]).unwrap();
         assert_eq!(input.tokens, [1, 9, 9, 9, 9, 2, 9, 9, 9]);
         input.extend(Input::place(&[4, 9], 9, vec![image(1, 1)]).unwrap());
         assert_eq!(input.images.iter().map(|p| (p.first, p.image.hash)).collect::<Vec<_>>(), [(1, 2), (6, 3), (10, 1)]);
         assert!(Input::place(&[1, 9], 9, Vec::new()).is_err());
+        let tiled = Input::place(&[1, 9, 2], 9, vec![vec![(vec![5], part(1, 2)), (vec![6, 7], part(1, 1))]]).unwrap();
+        assert_eq!(tiled.tokens, [1, 5, 9, 9, 6, 7, 9, 2]);
+        assert_eq!(tiled.images.iter().map(|p| p.first).collect::<Vec<_>>(), [2, 6]);
 
         let spans: Vec<Span> = input.spans().collect();
         assert!(input.starts_with(&input.tokens[..8], &spans[..2]) && input.starts_with(&input.tokens[..1], &spans));

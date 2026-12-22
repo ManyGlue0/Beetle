@@ -2,6 +2,8 @@
 
 use monopoly_runtime::{Filter, Image, ImageReader, Prepared};
 
+use crate::tiles::Tiling;
+
 /// How images are prepared for an encoder.
 #[derive(Clone, Debug)]
 pub struct Reader {
@@ -14,6 +16,8 @@ pub struct Reader {
     pub(crate) resize: Resize,
     pub(crate) mean: [f32; 3],
     pub(crate) std: [f32; 3],
+    /// How large images are cut, if they are.
+    pub(crate) tiling: Option<Tiling>,
 }
 
 /// How the size is chosen to which an image is resized.
@@ -47,17 +51,29 @@ impl ImageReader for Reader {
             Size::Shape => self.by_shape(image.width, image.height),
             Size::Own => self.its_own(image.width, image.height),
         };
-        let resized = match self.resize {
+        let prepared = self.normalized(&self.resize(image, width, height));
+        Prepared { hash: image.hash(&[width, height]), ..prepared }
+    }
+}
+
+impl Reader {
+    pub(crate) fn resize(&self, image: &Image, width: usize, height: usize) -> Image {
+        match self.resize {
             Resize::Smooth(filter) => image.resized(width, height, filter),
             Resize::Between => between(image, width, height),
-        };
+        }
+    }
+
+    /// An image in the size it is read in, but for what is missing to whole tokens.
+    pub(crate) fn normalized(&self, image: &Image) -> Prepared {
+        let &Image { width, height, ref rgb } = image;
         let [full_width, full_height] = [width, height].map(|n| n.next_multiple_of(self.side));
         let normal = |c: usize, v: f32| (v / 255.0 - self.mean[c]) / self.std[c];
         let mut pixels = Vec::with_capacity(3 * full_width * full_height);
         for c in 0..3 {
             // what is added has the value -1, as in llama.cpp
             let empty = normal(c, -1.0);
-            for row in resized.rgb.chunks_exact(3 * width) {
+            for row in rgb.chunks_exact(3 * width) {
                 pixels.extend(row.iter().skip(c).step_by(3).map(|&v| normal(c, f32::from(v))));
                 pixels.resize(pixels.len().next_multiple_of(full_width), empty);
             }
@@ -69,28 +85,36 @@ impl ImageReader for Reader {
             pixels,
             columns: full_width / self.side,
             rows: full_height / self.side,
-            hash: image.hash(&[width, height]),
+            hash: image.hash(&[]),
         }
     }
-}
 
-impl Reader {
-    /// It is the size llama.cpp takes, so the arithmetic is in f32 as there.
+    /// The arithmetic is in f64, as in the models' own code and in llama.cpp.
     fn by_sides(&self, width: usize, height: usize) -> (usize, usize) {
-        let side = self.side as f32;
-        let (w, h) = (width as f32, height as f32);
+        let (w, h) = self.near_sides(width as f64, height as f64);
+        // one side was already as short as it can be
+        let limited = |short: usize| (self.tokens.1 / (short / self.side)).max(1) * self.side;
+        match w * h > self.tokens.1 * self.side * self.side {
+            true if w > h => (limited(h), h),
+            true => (w, limited(w)),
+            false => (w, h),
+        }
+    }
+
+    fn near_sides(&self, w: f64, h: f64) -> (usize, usize) {
+        let side = self.side as f64;
         let area = self.side * self.side;
         let (least, most) = (self.tokens.0 * area, self.tokens.1 * area);
-        let near = |v: f32| ((v / side).round_ties_even() as usize).max(1) * self.side;
+        let near = |v: f64| ((v / side).round_ties_even() as usize).max(1) * self.side;
         let size = (near(w), near(h));
         if size.0 * size.1 > most {
-            let scale = (h * w / most as f32).sqrt();
-            let below = |v: f32| ((v / scale / side).floor() as usize).max(1) * self.side;
+            let scale = (h * w / most as f64).sqrt();
+            let below = |v: f64| ((v / scale / side).floor() as usize).max(1) * self.side;
             return (below(w), below(h));
         }
         if size.0 * size.1 < least {
-            let scale = (least as f32 / (h * w)).sqrt();
-            let above = |v: f32| (v * scale / side).ceil() as usize * self.side;
+            let scale = (least as f64 / (h * w)).sqrt();
+            let above = |v: f64| (v * scale / side).ceil() as usize * self.side;
             return (above(w), above(h));
         }
         size
@@ -180,6 +204,7 @@ mod tests {
         resize: Resize::Smooth(Filter::Cubic),
         mean: [0.5; 3],
         std: [0.5; 3],
+        tiling: None,
     };
 
     #[test]
@@ -189,7 +214,7 @@ mod tests {
         assert_eq!(reader.by_sides(650, 470), (640, 480));
         // half way: to the even number of tokens
         assert_eq!(reader.by_sides(80, 1008), (64, 1024));
-        for size in [(4000, 3000), (10000, 100), (10, 10), (33, 3), (1, 5000)] {
+        for size in [(4000, 3000), (10000, 100), (10, 10), (33, 3), (1, 5000), (200_000, 10), (10, 200_000)] {
             let (w, h) = reader.by_sides(size.0, size.1);
             let tokens = w / 32 * (h / 32);
             assert!(w % 32 == 0 && h % 32 == 0 && (8..=2116).contains(&tokens), "{size:?}: {w} x {h}");

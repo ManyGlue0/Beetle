@@ -55,7 +55,7 @@ impl Layer {
 impl Network for Model {
     type Config = Config;
 
-    const IMAGE: Option<&str> = Some(IMAGE_TOKEN);
+    const IMAGE: &[&str] = &[IMAGE_TOKEN];
 
     fn load(loader: &Loader, cfg: &Config, progress: &mut dyn FnMut(usize)) -> Result<Self> {
         let mut trunk = loader.trunk(cfg.n_vocab, cfg.n_embd, cfg.rms_eps)?;

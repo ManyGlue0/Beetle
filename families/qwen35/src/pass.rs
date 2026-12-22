@@ -29,7 +29,7 @@ pub struct Model {
 impl Network for Model {
     type Config = Config;
 
-    const IMAGE: Option<&str> = Some(IMAGE_TOKEN);
+    const IMAGE: &[&str] = &[IMAGE_TOKEN];
 
     fn load(loader: &Loader, cfg: &Config, progress: &mut dyn FnMut(usize)) -> Result<Self> {
         Ok(Self { cfg: cfg.clone(), weights: Weights::load(loader, cfg, progress)? })

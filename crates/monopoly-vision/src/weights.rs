@@ -76,7 +76,7 @@ pub(crate) struct Linear {
 /// The factors of a norm and what it adds, from the start of the part.
 pub(crate) struct Norm {
     pub w: u64,
-    pub bias: u64,
+    pub bias: Option<u64>,
 }
 
 /// The tensors of a part, ready to go to their memory.
@@ -123,6 +123,11 @@ impl Packer<'_> {
         Ok(self.add(as_bytes(&values)))
     }
 
+    /// `vector`, if it is there.
+    pub fn optional(&mut self, name: &str, n: usize) -> Result<Option<u64>> {
+        self.has(name).then(|| self.vector(name, n)).transpose()
+    }
+
     /// The sum of several vectors.
     pub fn sum(&mut self, names: &[&str], n: usize) -> Result<u64> {
         let mut sum = vec![0f32; n];
@@ -133,7 +138,7 @@ impl Packer<'_> {
     }
 
     pub fn norm(&mut self, name: &str, n: usize) -> Result<Norm> {
-        Ok(Norm { w: self.vector(&format!("{name}.weight"), n)?, bias: self.vector(&format!("{name}.bias"), n)? })
+        Ok(Norm { w: self.vector(&format!("{name}.weight"), n)?, bias: self.bias(name, n)? })
     }
 
     /// The rows of some tensors, `k` values each, one tensor after the other. `change` can alter a row, given its
@@ -172,14 +177,36 @@ impl Packer<'_> {
         Ok(Linear { w: self.rows(&[name.to_owned()], k, n, |_, _| ())?, bias, k: k.next_multiple_of(32), n })
     }
 
-    /// The rows of several matrices, one after the other, and their biases.
+    /// The rows of several matrices, one after the other, and their biases, if they have some.
     pub fn stack(&mut self, names: &[String], k: usize, n: usize) -> Result<Linear> {
         let mut biases = Vec::new();
-        for name in names {
-            biases.extend(self.floats(&format!("{name}.bias"), n)?);
+        for name in names.iter().map(|name| format!("{name}.bias")) {
+            if self.has(&name) {
+                biases.extend(self.floats(&name, n)?);
+            }
         }
-        let bias = Some(self.add(as_bytes(&biases)));
+        ensure!(biases.is_empty() || biases.len() == names.len() * n, "only some of {names:?} have biases");
+        let bias = (!biases.is_empty()).then(|| self.add(as_bytes(&biases)));
         Ok(Linear { w: self.rows(names, k, n, |_, _| ())?, bias, k: k.next_multiple_of(32), n: names.len() * n })
+    }
+
+    /// The queries, keys and values of `heads` heads that share the `kv` of keys and values, which are repeated for all.
+    pub fn shared_heads(&mut self, names: &[String; 3], k: usize, heads: usize, kv: usize) -> Result<Linear> {
+        ensure!(kv > 0 && heads % kv == 0 && k % heads == 0, "{heads} heads with {kv} of keys and values");
+        ensure!(!names.iter().any(|name| self.has(&format!("{name}.bias"))), "{names:?} have biases");
+        let (row, at) = (k.next_multiple_of(32), self.bytes.len());
+        self.rows(&names[..1], k, k, |_, _| ())?;
+        for name in &names[1..] {
+            let from = self.bytes.len();
+            self.rows(std::slice::from_ref(name), k, kv * (k / heads), |_, _| ())?;
+            let head = k / heads * row * size_of::<f16>();
+            let own = self.bytes.split_off(from);
+            own.chunks_exact(head).take(kv).for_each(|head| {
+                (0..heads / kv).for_each(|_| self.bytes.extend(head));
+            });
+        }
+        self.add(&[]);
+        Ok(Linear { w: at as u64, bias: None, k: row, n: 3 * k })
     }
 
     /// A matrix for `parts` rows of `k` values joined to one, in a file where the parts take turns value by value.
