@@ -10,6 +10,7 @@ mod engine;
 mod family;
 mod format;
 pub mod kv;
+mod offload;
 pub mod state;
 mod stream;
 pub mod weights;

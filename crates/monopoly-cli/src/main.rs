@@ -213,7 +213,7 @@ struct Special {
     /// Qwen4: let the guesses look at only so many of the last tokens, which leaves room for more context
     #[arg(long)]
     draft_window: Option<usize>,
-    /// Qwen4: layers whose experts stay in RAM, where the CPU computes them; as few as needed if not given
+    /// Qwen4, Inkling: layers whose experts stay in RAM, for the CPU to compute; as few as needed if not given
     #[arg(long)]
     cpu_layers: Option<usize>,
     /// Qwen4: take images too, with the encoder in this file (mmproj-*.gguf); the one beside the model if none is named

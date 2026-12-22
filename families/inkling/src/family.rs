@@ -23,7 +23,7 @@ impl Family for Inkling {
     }
 
     fn options(&self) -> &[&str] {
-        &["kv", "no-record"]
+        &["cpu-layers", "kv", "no-record"]
     }
 
     fn plan(&self, model: &Header, options: &monopoly_runtime::Options, free: Free) -> Result<Plan> {
@@ -54,6 +54,7 @@ fn from(options: &monopoly_runtime::Options) -> Result<Options> {
         streams: options.streams,
         chunk: options.chunk,
         vram: options.vram,
+        cpu_layers: options.cpu_layers,
         record: !options.no_record,
     })
 }
@@ -80,7 +81,11 @@ impl monopoly_runtime::Engine for Engine {
     }
 
     fn summary(&self) -> String {
-        format!("{} KV cache", self.kv)
+        let mut words = format!("{} KV cache", self.kv);
+        if self.cpu_layers() > 0 {
+            words += &format!(", the experts of {} layers in RAM", self.cpu_layers());
+        }
+        words
     }
 
     fn reset(&mut self, stream: usize) -> Result<()> {

@@ -213,6 +213,13 @@ mod tests {
 
     #[test]
     fn outputs_of_the_chosen_experts() {
+        outputs(Gating::Silu, 32, |g, u| g / (1.0 + (-g).exp()) * u);
+        let soft = |v: f32, most: f32| most * (v / most).tanh();
+        outputs(Gating::Soft { gate: 3.0, up: 2.0 }, 16, |g, u| soft(g, 3.0) * soft(u, 2.0) / (1.0 + (-g).exp()));
+    }
+
+    /// `formula`: from gate and up to a hidden value, of which every `group` have a scale.
+    fn outputs(gating: Gating, group: usize, formula: impl Fn(f32, f32) -> f32) {
         let (d, hidden, n_expert, used, t) = (256, 512, 5, 2, 3);
         // each expert's gate rows, then its up rows
         let gate_up = random_rows(Q4_K, d, n_expert * 2 * hidden, 1);
@@ -236,33 +243,29 @@ mod tests {
             let size = row_bytes(fmt, x.len());
             dequant_row(fmt, &data[row * size..], x.len()).iter().zip(x).map(|(w, x)| w * x).sum()
         };
-        let q8 = |x: &[f32]| -> Vec<f32> {
-            let (values, scales) = quant_q8_1(x);
-            values.iter().enumerate().map(|(i, &v)| f32::from(v) * scales[i / 32]).collect()
+        let q8 = |x: &[f32], group: usize| -> Vec<f32> {
+            let rounded = |x: &[f32]| {
+                let scale = x.iter().fold(0f32, |m, v| m.max(v.abs())) / 127.0;
+                x.iter().map(|v| (v / scale).round() * scale).collect::<Vec<_>>()
+            };
+            x.chunks(group).flat_map(rounded).collect()
         };
         let mut want = Vec::new();
         for (slot, e) in ids.into_iter().enumerate() {
-            let x = q8(&x[slot / used * d..][..d]);
+            let x = q8(&x[slot / used * d..][..d], 32);
             let h: Vec<f32> = (0..hidden)
                 .map(|i| {
-                    let gate = product(&gate_up, Q4_K, e * 2 * hidden + i, &x);
-                    gate / (1.0 + (-gate).exp()) * product(&gate_up, Q4_K, e * 2 * hidden + hidden + i, &x)
+                    let row = e * 2 * hidden + i;
+                    formula(product(&gate_up, Q4_K, row, &x), product(&gate_up, Q4_K, row + hidden, &x))
                 })
                 .collect();
-            let h = q8(&h);
+            let h = q8(&h, group);
             want.extend((0..d).map(|i| product(&down, Q8_0, e * d + i, &h)));
         }
 
         for threads in [1, 3] {
-            let mut experts = Experts {
-                pool: Pool::new(threads),
-                d,
-                hidden,
-                n_expert,
-                used,
-                gating: Gating::Silu,
-                add_up: false,
-            };
+            let pool = Pool::new(threads);
+            let mut experts = Experts { pool, d, hidden, n_expert, used, gating, add_up: false };
             let at = experts.exchange(4);
             let mut block = vec![0f32; at.bytes / 4];
             let p = block.as_mut_ptr().cast::<u8>();

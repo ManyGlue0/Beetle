@@ -122,7 +122,7 @@ impl Step<'_> {
         let convs = self.state.caches[visit.slot].convs(self.stream);
         let out = b.attention_out.ptr;
         self.convolve(b.projected.ptr, w.attention_conv.ptr, convs.attention, out, start.is_none())?;
-        self.experts(w, looped, &blocks.seen, convs.experts)
+        self.experts(visit.layer, looped, &blocks.seen, convs.experts)
     }
 
     /// Up to the projection of its output.
@@ -208,8 +208,8 @@ impl Step<'_> {
     }
 
     /// From the stream to the stream, with the experts' output added.
-    fn experts(&self, w: &Layer, looped: Option<&Loop>, blocks: &[u64], conv: u64) -> Result<()> {
-        let (b, c, gpu) = (self.b, self.cfg, self.gpu);
+    fn experts(&self, layer: usize, looped: Option<&Loop>, blocks: &[u64], conv: u64) -> Result<()> {
+        let (b, c, gpu, w) = (self.b, self.cfg, self.gpu, &self.weights.layers[layer]);
         let (query, norm) = (w.experts_query.ptr, w.experts_norm.ptr);
         let (normed, x) = (b.experts_in.ptr, b.experts_in_q8.q8());
         match looped {
@@ -228,9 +228,13 @@ impl Step<'_> {
         ];
         gpu.launch("ink_router4", c.n_expert, 192, args)?;
 
+        let (taps, out) = (w.experts_conv.ptr, b.experts_out.ptr);
+        if let Some(offload) = self.weights.offload.as_ref().filter(|o| o.holds(layer)) {
+            let sum = offload.compute_one(gpu, layer, x, chosen, shares)?;
+            return self.convolve(sum, taps, conv, out, true);
+        }
         let Experts { gate_up, down, gate_up_scale, down_scale } = &w.experts;
         let (w_gate_up, w_down) = (expert_weights(gate_up, gate_up_scale), expert_weights(down, down_scale));
-        let (taps, out) = (w.experts_conv.ptr, b.experts_out.ptr);
         if gate_up.format.is_fused() && down.format.is_fused() {
             let args = args![
                 w_gate_up, w_down, x.values, x.scales, chosen, shares, b.expert_parts.ptr, taps, conv, b.x.ptr, out,

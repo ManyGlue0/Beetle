@@ -1,6 +1,7 @@
 //! The model's tensors, on the GPU except for the embeddings and for the experts of the layers that run on the CPU.
 
 use std::cell::RefCell;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use half::f16;
@@ -10,10 +11,11 @@ use monopoly_cuda::{DevBuf, Gpu, HostBuf};
 use monopoly_runtime::Place;
 
 use crate::config::{Config, EXPERT, HEADS, HEADS_KV, KV, QUERIES, RELATIVE, TAPS, WIDTH};
-use crate::format::{Format, split, split_sizes};
+use crate::format::{Format, split};
+use crate::offload::{Desk, Offload};
 
 /// Bytes after a matrix that is laid out as in the file: kernels read it in words, past the end of the last block.
-const SLACK: usize = 64;
+pub const SLACK: usize = 64;
 
 /// A matrix, or the experts of a layer one after the other.
 pub struct Table {
@@ -22,11 +24,14 @@ pub struct Table {
     pub scales: Option<Memory>,
     pub format: Format,
     pub rows: usize,
+    /// Values of a row.
+    pub k: usize,
 }
 
 pub enum Memory {
     Gpu(DevBuf),
-    Ram(HostBuf),
+    /// Shared with the closures in which the CPU works with it.
+    Ram(Arc<HostBuf>),
 }
 
 impl Memory {
@@ -121,6 +126,8 @@ pub struct Weights {
     pub output_norm: DevBuf,
     pub output_query: DevBuf,
     pub layers: Vec<Layer>,
+    /// For the layers whose experts are in RAM, if there are any.
+    pub offload: Option<Offload>,
 }
 
 pub const EMBEDDINGS: &str = "token_embd.weight";
@@ -141,7 +148,8 @@ impl Weights {
         places: &[Place],
         progress: &mut dyn FnMut(usize),
     ) -> Result<Self> {
-        let loader = Loader { gpu, model, cfg, scratch: RefCell::default() };
+        let desk = if places.contains(&Place::Cpu) { Some(Desk::new(gpu, cfg)?) } else { None };
+        let loader = Loader::new(gpu, model, cfg);
         let (embeddings, embeddings_format) = loader.embeddings()?;
         let embeddings_norm = loader.vector("token_embd_norm.weight", WIDTH)?;
         let output = loader.matrix("output.weight", cfg.n_vocab, WIDTH)?;
@@ -153,7 +161,8 @@ impl Weights {
             progress(l + 1);
         }
         ensure!(layers.len() == cfg.n_layer, "places for {} of {} layers", layers.len(), cfg.n_layer);
-        Ok(Self { embeddings, embeddings_format, embeddings_norm, output, output_norm, output_query, layers })
+        let offload = desk.map(|desk| Offload::new(gpu, cfg, &layers, desk)).transpose()?;
+        Ok(Self { embeddings, embeddings_format, embeddings_norm, output, output_norm, output_query, layers, offload })
     }
 }
 
@@ -165,14 +174,18 @@ struct Scratch {
     scales: Vec<u8>,
 }
 
-struct Loader<'a> {
+pub struct Loader<'a> {
     gpu: &'a Gpu,
     model: &'a Gguf,
     cfg: &'a Config,
     scratch: RefCell<Scratch>,
 }
 
-impl Loader<'_> {
+impl<'a> Loader<'a> {
+    pub fn new(gpu: &'a Gpu, model: &'a Gguf, cfg: &'a Config) -> Self {
+        Self { gpu, model, cfg, scratch: RefCell::default() }
+    }
+
     fn embeddings(&self) -> Result<(Memory, u32)> {
         let t = self.model.require(EMBEDDINGS)?;
         let id = t.ty.id();
@@ -184,7 +197,7 @@ impl Loader<'_> {
             Ok(pinned) => {
                 // SAFETY: the buffer is new, larger, and nothing else uses it
                 unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), pinned.ptr, bytes) };
-                Memory::Ram(pinned)
+                Memory::Ram(Arc::new(pinned))
             }
             Err(_) => Memory::Gpu(self.gpu.upload(&[data, &[0; SLACK]].concat())?),
         };
@@ -193,7 +206,7 @@ impl Loader<'_> {
     }
 
     /// `n` values, whatever float or quantized format they are in.
-    fn floats(&self, name: &str, n: usize) -> Result<Vec<f32>> {
+    pub fn floats(&self, name: &str, n: usize) -> Result<Vec<f32>> {
         let t = self.model.require(name)?;
         ensure!(t.n_elements() as usize == n, "{name}: {} values where {n} are expected", t.n_elements());
         ensure!(codecs::supported(t.ty.id()), "{name}: {} is not supported", t.ty);
@@ -204,7 +217,7 @@ impl Loader<'_> {
         Ok(out)
     }
 
-    fn vector(&self, name: &str, n: usize) -> Result<DevBuf> {
+    pub fn vector(&self, name: &str, n: usize) -> Result<DevBuf> {
         self.gpu.upload(&self.floats(name, n)?)
     }
 
@@ -222,12 +235,11 @@ impl Loader<'_> {
     fn table(&self, tensors: &[&TensorInfo], format: Format, on_gpu: bool) -> Result<Table> {
         let scratch = &mut *self.scratch.borrow_mut();
         let k = tensors[0].row_len();
-        let bytes: usize = tensors.iter().map(|t| t.n_bytes as usize).sum();
         let rows = tensors.iter().map(|t| t.n_elements() as usize / k).sum();
-        let sizes = match format {
-            Format::Stored(_) => (bytes + SLACK, 0),
-            _ => split_sizes(format.id(), rows * k),
-        };
+        let mut sizes = format.sizes(rows * k);
+        if let Format::Stored(_) = format {
+            sizes.0 += SLACK;
+        }
         let mut home = Vec::new();
         let (values, scales): (&mut [u8], &mut [u8]) = if on_gpu {
             scratch.values.resize(sizes.0.max(scratch.values.len()), 0);
@@ -243,10 +255,7 @@ impl Loader<'_> {
         let mut at = (0, 0);
         for t in tensors {
             let data = self.model.read(t, &mut scratch.read)?;
-            let sizes = match format {
-                Format::Stored(_) => (data.len(), 0),
-                _ => split_sizes(format.id(), t.n_elements() as usize),
-            };
+            let sizes = format.sizes(t.n_elements() as usize);
             let (values, scales) = (&mut values[at.0..][..sizes.0], &mut scales[at.1..][..sizes.1]);
             match format {
                 Format::Stored(_) => values.copy_from_slice(data),
@@ -257,24 +266,43 @@ impl Loader<'_> {
         values[at.0..].fill(0);
         let mut home = home.into_iter();
         let mut memory = |data: &[u8]| match home.next() {
-            Some(home) => Ok(Memory::Ram(home)),
+            Some(home) => Ok(Memory::Ram(Arc::new(home))),
             None => self.gpu.upload(data).map(Memory::Gpu),
         };
         let values = memory(values)?;
         let scales = if sizes.1 > 0 { Some(memory(scales)?) } else { None };
-        Ok(Table { values, scales, format, rows })
+        Ok(Table { values, scales, format, rows, k })
     }
 
-    /// The matrices outside the experts have fast kernels for Q8_0; other formats stay as in the file.
-    fn matrix(&self, name: &str, rows: usize, k: usize) -> Result<Table> {
+    /// `n` values as BF16, as in the file.
+    pub fn bf16(&self, name: &str, n: usize) -> Result<DevBuf> {
         let t = self.model.require(name)?;
-        check(t, rows, k)?;
-        let format = match Format::of(t.ty.id()) {
+        ensure!(t.ty.id() == BF16 && t.n_elements() as usize == n, "{name}: expected {n} values in BF16");
+        let data = self.gpu.upload(self.model.data(t));
+        self.model.release(t);
+        data
+    }
+
+    fn matrix(&self, name: &str, rows: usize, k: usize) -> Result<Table> {
+        self.matrices(&[(name, rows)], k)
+    }
+
+    /// Matrices with rows of `k` values and the same format as one: names and rows. Those outside the experts have fast
+    /// kernels for Q8_0; other formats stay as in the file.
+    pub fn matrices(&self, all: &[(&str, usize)], k: usize) -> Result<Table> {
+        let mut tensors = Vec::new();
+        for &(name, rows) in all {
+            let t = self.model.require(name)?;
+            check(t, rows, k)?;
+            ensure!(tensors.first().is_none_or(|f: &&TensorInfo| f.ty == t.ty), "{name}: not in the format of its pair");
+            tensors.push(t);
+        }
+        let format = match Format::of(tensors[0].ty.id()) {
             Some(Format::Q8) => Format::Q8,
             Some(Format::Split(id) | Format::Stored(id)) => Format::Stored(id),
-            Some(Format::Nvfp4) | None => bail!("{name}: no kernel for a matrix in {}", t.ty),
+            Some(Format::Nvfp4) | None => bail!("{}: no kernel for a matrix in {}", all[0].0, tensors[0].ty),
         };
-        self.table(&[t], format, true)
+        self.table(&tensors, format, true)
     }
 
     fn scale(&self, name: &str) -> Result<Option<Scale>> {

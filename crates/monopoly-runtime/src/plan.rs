@@ -45,6 +45,11 @@ pub struct Footprint<'a> {
     pub longest: usize,
     /// Whether its experts can be in RAM for the CPU, and on the disk.
     pub places: &'static [Place],
+    /// The layers in the order in which their experts go to the CPU. Evenly over the depth if not given: the GPU then
+    /// has work between them during which the experts of the next one can be copied.
+    pub order: Option<Vec<usize>>,
+    /// VRAM through which experts in RAM get to the GPU, with the bytes of the largest such layer.
+    pub buffer: Box<dyn Fn(usize) -> usize + 'a>,
 }
 
 /// What the user asks for; the rest is chosen.
@@ -78,10 +83,21 @@ pub struct Plan {
 }
 
 impl Footprint<'_> {
-    /// VRAM for the experts. Those in RAM share a buffer that holds one layer's.
+    /// `n` layers for the CPU.
+    fn on_cpu(&self, n: usize) -> Vec<Place> {
+        let layers = self.experts.len();
+        let mut places = vec![Place::Gpu; layers];
+        match &self.order {
+            Some(order) => order[..n].iter().for_each(|&l| places[l] = Place::Cpu),
+            None => (0..n).for_each(|i| places[(2 * i + 1) * layers / (2 * n)] = Place::Cpu),
+        }
+        places
+    }
+
+    /// VRAM for the experts and for the buffer that those in RAM share.
     fn in_vram(&self, places: &[Place]) -> usize {
         let of = |place| self.experts.iter().zip(places).filter(move |(_, p)| **p == place).map(|(bytes, _)| *bytes);
-        of(Place::Gpu).sum::<usize>() + of(Place::Cpu).max().unwrap_or(0)
+        of(Place::Gpu).sum::<usize>() + of(Place::Cpu).max().map_or(0, &self.buffer)
     }
 
     fn in_ram(&self, places: &[Place]) -> usize {
@@ -118,7 +134,7 @@ impl Footprint<'_> {
             plans.extend(all.map(|(chunk, head)| (chunk, head, vec![Place::Gpu; layers])));
         }
         if known(Place::Cpu) {
-            plans.extend((1..=layers).filter(on_cpu).map(|n| (chunk, last_head, spread(layers, n))));
+            plans.extend((1..=layers).filter(on_cpu).map(|n| (chunk, last_head, self.on_cpu(n))));
         }
         let vram = |(chunk, head, places): &(usize, bool, Vec<Place>)| {
             (self.rest)(context, *chunk, *head) + self.in_vram(places)
@@ -182,14 +198,6 @@ impl Plan {
     }
 }
 
-/// `n` of `layers` layers for the CPU, evenly over the depth: the GPU then has work between them during which the
-/// experts of the next one can be copied.
-fn spread(layers: usize, n: usize) -> Vec<Place> {
-    let mut places = vec![Place::Gpu; layers];
-    (0..n).for_each(|i| places[(2 * i + 1) * layers / (2 * n)] = Place::Cpu);
-    places
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -199,16 +207,33 @@ mod tests {
     /// 10 for the weights that stay, 5 for the head, 1 for 256 tokens of a chunk or 1024 of context.
     fn footprint(places: &'static [Place]) -> Footprint<'static> {
         let rest = |context, chunk, head| 10 + context / 1024 + chunk / 256 + if head { 5 } else { 0 };
-        Footprint { experts: vec![20; 4], rest: Box::new(rest), chunks: [1024, 512], longest: 1 << 18, places, ram: 0 }
+        Footprint {
+            experts: vec![20; 4],
+            rest: Box::new(rest),
+            chunks: [1024, 512],
+            longest: 1 << 18,
+            places,
+            ram: 0,
+            order: None,
+            buffer: Box::new(|bytes| bytes),
+        }
     }
 
     #[test]
-    fn layers_are_spread() {
-        for n in 0..=40 {
-            assert_eq!(spread(40, n).iter().filter(|&&l| l == Place::Cpu).count(), n);
-        }
-        let chosen: Vec<usize> = (0..40).filter(|&l| spread(40, 4)[l] == Place::Cpu).collect();
-        assert_eq!(chosen, [5, 15, 25, 35]);
+    fn which_layers_go_to_the_cpu() {
+        let mut model = footprint(EVERYWHERE);
+        model.experts = vec![20; 40];
+        let chosen = |model: &Footprint, n| -> Vec<usize> {
+            let places = model.on_cpu(n);
+            (0..40).filter(|&l| places[l] == Place::Cpu).collect()
+        };
+        assert!((0..=40).all(|n| chosen(&model, n).len() == n));
+        assert_eq!(chosen(&model, 4), [5, 15, 25, 35]);
+        model.order = Some((0..40).rev().collect());
+        assert_eq!(chosen(&model, 3), [37, 38, 39]);
+        // a buffer for a part of a layer
+        model.buffer = Box::new(|bytes| bytes / 4);
+        assert_eq!(model.in_vram(&model.on_cpu(3)), 37 * 20 + 5);
     }
 
     #[test]

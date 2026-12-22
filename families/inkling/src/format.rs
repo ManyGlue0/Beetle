@@ -54,6 +54,17 @@ impl Format {
         }
     }
 
+    /// Bytes of `values` values: the values, and their scales if they are apart.
+    pub fn sizes(self, values: usize) -> (usize, usize) {
+        match self {
+            Self::Stored(id) => {
+                let (per_block, bytes) = block(id);
+                (values / per_block * bytes, 0)
+            }
+            _ => split_sizes(self.id(), values),
+        }
+    }
+
     /// Whether the kernels that do a token's experts in one go take it.
     pub fn is_fused(self) -> bool {
         matches!(self, Self::Q8 | Self::Nvfp4)

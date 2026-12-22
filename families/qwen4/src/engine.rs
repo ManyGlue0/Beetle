@@ -192,6 +192,8 @@ fn footprint<'a>(model: &'a Header, cfg: &'a Config, options: &Options) -> Resul
         chunks: [CHUNK, SMALL_CHUNK],
         longest: cfg.context_length,
         places: &[Place::Gpu, Place::Cpu],
+        order: None,
+        buffer: Box::new(|bytes| bytes),
     })
 }
 

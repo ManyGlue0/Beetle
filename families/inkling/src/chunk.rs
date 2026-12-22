@@ -10,6 +10,7 @@ use crate::args::*;
 use crate::config::{CHOSEN, Config, EXPERT, HEAD, HEADS, HEADS_KV, KV, QUERIES, RELATIVE, TAPS, Visit, WIDTH};
 use crate::decode::{Blocks, Kept, ROW, expert_weights};
 use crate::format::Format;
+use crate::offload::CPU_TOKENS;
 use crate::state::{CHUNK, Cache, Scratch, State};
 use crate::weights::{Experts, Layer, Loop, Table, Weights};
 
@@ -136,6 +137,12 @@ impl Room {
         })
     }
 
+    /// Memory that is free once a chunk is through the layers.
+    pub fn spare(&self) -> Spare {
+        let (wide, narrow) = (self.hidden.q8(), self.normed_q8.q8());
+        Spare { rows: self.mixed.ptr, keys_values: self.queries.ptr, wide, narrow }
+    }
+
     /// Set the tokens of the next chunk and the position of the first.
     pub fn set(&self, gpu: &Gpu, tokens: &[u32], position: usize) -> Result<()> {
         ensure!(tokens.len() <= CHUNK, "{} tokens are more than a chunk", tokens.len());
@@ -144,6 +151,19 @@ impl Room {
         gpu.write(self.first.ptr, &[0i32, position as i32, 0, 0])
     }
 }
+
+/// `CHUNK` rows each.
+pub struct Spare {
+    /// Of `WIDTH` floats.
+    pub rows: u64,
+    /// Of twice `KV` floats.
+    pub keys_values: u64,
+    /// Of four times `WIDTH` values as q8, and of `WIDTH`.
+    pub wide: Q8,
+    pub narrow: Q8,
+}
+
+const _: () = assert!(QUERY_ROW >= 2 * KV && CHOSEN * EXPERT >= 4 * WIDTH);
 
 /// The inputs of a layer's four convolutions, kept to move their states on later: for keys, values, the attention's
 /// output and the experts'.
@@ -215,14 +235,7 @@ impl Chunk<'_> {
     }
 
     pub fn embed(&self) -> Result<()> {
-        let (w, b, eps) = (self.weights, self.b, self.cfg.rms_eps);
-        let (rows, norm, width) = (w.embeddings.ptr(), w.embeddings_norm.ptr, WIDTH as i32);
-        if w.embeddings_format == Q8_0 {
-            let args = args![rows, b.tokens.ptr, norm, b.x.ptr, width, eps];
-            return self.gpu.launch("ink_embed_b", self.n, 256, args);
-        }
-        let args = args![rows, w.embeddings_format as i32, b.tokens.ptr, norm, b.x.ptr, width, eps];
-        self.gpu.launch("ink_embed_gen", self.n, 256, args)
+        embed(self.gpu, self.cfg, self.weights, self.b.tokens.ptr, self.n, self.b.x.ptr)
     }
 
     /// Everything after the embeddings, which are in `b.x`.
@@ -248,7 +261,7 @@ impl Chunk<'_> {
     /// The logits of `n` tokens from the one at `first` on, before the soft cap.
     pub fn head(&self, first: usize, n: usize, logits: u64) -> Result<()> {
         let x = self.b.experts_in_q8.q8().at(first * WIDTH);
-        self.products_of(n, &[(&self.weights.output, x, logits, self.cfg.n_vocab)], WIDTH)
+        products(self.gpu, n, &[(&self.weights.output, x, logits, self.cfg.n_vocab)], WIDTH)
     }
 
     /// Bytes of a chunk's streams.
@@ -291,7 +304,7 @@ impl Chunk<'_> {
         blocks.seen.extend(start);
         let keep = history.map(|h| h[2]);
         self.convolve(projected, w.attention_conv.ptr, memory.convs[2], start.is_none(), keep, &memory)?;
-        self.experts(w, looped, &blocks.seen, &memory, history.map(|h| h[3]))
+        self.experts(visit.layer, looped, &blocks.seen, &memory, history.map(|h| h[3]))
     }
 
     /// Up to the projection of its output.
@@ -413,13 +426,13 @@ impl Chunk<'_> {
     /// From the streams to the streams, with the experts' output added.
     fn experts(
         &self,
-        w: &Layer,
+        layer: usize,
         looped: Option<&Loop>,
         blocks: &[u64],
         m: &Memory,
         history: Option<u64>,
     ) -> Result<()> {
-        let (b, c, gpu, n) = (self.b, self.cfg, self.gpu, self.n);
+        let (b, c, gpu, n, w) = (self.b, self.cfg, self.gpu, self.n, &self.weights.layers[layer]);
         let (query, norm) = (w.experts_query.ptr, w.experts_norm.ptr);
         let (normed, x) = (b.experts_in.ptr, b.experts_in_q8.q8());
         match looped {
@@ -443,9 +456,14 @@ impl Chunk<'_> {
         let args = args![scores, bias, chosen, shares, c.n_expert as i32, CHOSEN as i32, c.expert_scale];
         gpu.launch("ink_topk_b", n, 32, args)?;
 
+        let (taps, conv, table) = (w.experts_conv.ptr, m.convs[3], self.streams.unwrap_or(0));
+        let offload = self.weights.offload.as_ref().filter(|o| o.holds(layer));
+        if let Some(offload) = offload.filter(|_| n <= CPU_TOKENS) {
+            let sums = offload.compute(gpu, layer, n, x, chosen, shares)?;
+            return self.convolve(sums, taps, conv, true, history, m);
+        }
         let Experts { gate_up, down, gate_up_scale, down_scale } = &w.experts;
         let (w_gate_up, w_down) = (expert_weights(gate_up, gate_up_scale), expert_weights(down, down_scale));
-        let (taps, conv, table) = (w.experts_conv.ptr, m.convs[3], self.streams.unwrap_or(0));
         let (hidden, tokens, parts) = (b.hidden.q8(), n as i32, b.expert_parts.ptr);
         let kept = history.unwrap_or(0);
         if n <= FEW && gate_up.format.is_fused() && down.format.is_fused() {
@@ -474,12 +492,19 @@ impl Chunk<'_> {
         let rows = n * CHOSEN;
         gpu.launch("ink_moe_route", 1, 1024, args![chosen, rows as i32, sorted, places, tiles, n_tiles])?;
         let most = rows / 64 + c.n_expert;
-        let args = args![
-            w_gate_up, x.values, x.scales, sorted, tiles, n_tiles, hidden.values, hidden.scales, c.act_gate, c.act_linear,
-        ];
-        gpu.launch("ink_moe_gate_up_g", (EXPERT / 32, most), 128, args)?;
-        let args = args![w_down, hidden.values, hidden.scales, tiles, n_tiles, parts];
-        gpu.launch("ink_moe_down_g", (WIDTH / 64, most), 128, args)?;
+        let run = |w_gate_up: ExpertWeights, w_down: ExpertWeights| {
+            let args = args![
+                w_gate_up, x.values, x.scales, sorted, tiles, n_tiles, hidden.values, hidden.scales, c.act_gate,
+                c.act_linear,
+            ];
+            gpu.launch("ink_moe_gate_up_g", (EXPERT / 32, most), 128, args)?;
+            let args = args![w_down, hidden.values, hidden.scales, tiles, n_tiles, parts];
+            gpu.launch("ink_moe_down_g", (WIDTH / 64, most), 128, args)
+        };
+        match offload {
+            None => run(w_gate_up, w_down)?,
+            Some(offload) => offload.in_groups(gpu, c, &w.experts, run)?,
+        }
         let out = b.experts_out.ptr;
         let args = args![parts, places, chosen, shares, w_down.factors, out, WIDTH as i32];
         gpu.launch("ink_moe_combine", (WIDTH.div_ceil(256), n), 256, args)?;
@@ -501,8 +526,7 @@ impl Chunk<'_> {
     }
 
     fn normalize(&self, vectors: &[(u64, u64, u64, Q8)]) -> Result<()> {
-        let a = crate::decode::normalize(vectors);
-        self.gpu.launch("ink_rmsnorm_q2", (vectors.len(), self.n), 768, args![a, WIDTH as i32, self.cfg.rms_eps])
+        normalize(self.gpu, self.cfg, self.n, vectors)
     }
 
     /// Let the messages of the earlier passes into inputs of a looped layer: which of its four, input, output.
@@ -539,38 +563,7 @@ impl Chunk<'_> {
 
     /// Matrices times every token's vector of `width` values: matrix, input, output, values between output rows.
     fn products(&self, all: &[(&Table, Q8, u64, usize)], width: usize) -> Result<()> {
-        self.products_of(self.n, all, width)
-    }
-
-    fn products_of(&self, n: usize, all: &[(&Table, Q8, u64, usize)], width: usize) -> Result<()> {
-        let tiles = all.iter().map(|(w, ..)| w.rows.div_ceil(64)).sum::<usize>();
-        let (count, vectors, width) = (all.len() as i32, n as i32, width as i32);
-        let grid = (tiles, n.div_ceil(64));
-        if all.len() <= 4 && all.iter().all(|(w, ..)| w.format == Format::Q8) {
-            let mut products = [ProductQ8Rows::default(); 4];
-            for (p, &(w, x, out, stride)) in products.iter_mut().zip(all) {
-                let Q8 { values, scales } = x;
-                let (weights, weight_scales, rows) = (w.values(), w.scales(), w.rows as i32);
-                *p = ProductQ8Rows { weights, weight_scales, values, scales, out, rows, stride: stride as i32 };
-            }
-            if n <= 6 {
-                // every row of a matrix is read once for all tokens
-                let blocks = all.iter().map(|(w, ..)| w.rows).sum::<usize>().div_ceil(8);
-                let a = ProductsQ8Few { products, n: count, width, vectors };
-                return self.gpu.launch("ink_mv_q8q_b", blocks, 256, args![a]);
-            }
-            let a = ProductsQ8Rows { products, n: count, vectors, width };
-            return self.gpu.launch("ink_gemm_q8", grid, 128, args![a]);
-        }
-        let mut a = ProductsRows { n: count, vectors, width, ..ProductsRows::default() };
-        ensure!(all.len() <= a.products.len(), "{} products are more than the kernel does", all.len());
-        for (p, &(w, x, out, stride)) in a.products.iter_mut().zip(all) {
-            let Q8 { values, scales } = x;
-            let (weights, weight_scales, format) = (w.values(), w.scales(), w.format.code());
-            let (rows, stride) = (w.rows as i32, stride as i32);
-            *p = ProductRows { weights, weight_scales, values, scales, out, rows, stride, format, unused: 0 };
-        }
-        self.gpu.launch("ink_gemm_gen", grid, 128, args![a])
+        products(self.gpu, self.n, all, width)
     }
 
     /// Small float matrices times streams: matrix, input, output, rows.
@@ -632,6 +625,54 @@ impl Chunk<'_> {
             Some(to) => self.gpu.copy(to, x, self.n * width * F32),
         }
     }
+}
+
+/// The normalized embeddings of the `n` tokens (i32) at `tokens`.
+pub fn embed(gpu: &Gpu, c: &Config, w: &Weights, tokens: u64, n: usize, out: u64) -> Result<()> {
+    let (rows, norm, width) = (w.embeddings.ptr(), w.embeddings_norm.ptr, WIDTH as i32);
+    if w.embeddings_format == Q8_0 {
+        return gpu.launch("ink_embed_b", n, 256, args![rows, tokens, norm, out, width, c.rms_eps]);
+    }
+    let args = args![rows, w.embeddings_format as i32, tokens, norm, out, width, c.rms_eps];
+    gpu.launch("ink_embed_gen", n, 256, args)
+}
+
+/// Normalize `n` rows of streams: input, norm, output, the output as q8.
+pub fn normalize(gpu: &Gpu, c: &Config, n: usize, vectors: &[(u64, u64, u64, Q8)]) -> Result<()> {
+    let a = crate::decode::normalize(vectors);
+    gpu.launch("ink_rmsnorm_q2", (vectors.len(), n), 768, args![a, WIDTH as i32, c.rms_eps])
+}
+
+/// Matrices times `n` vectors of `width` values: matrix, input, output, values between output rows.
+pub fn products(gpu: &Gpu, n: usize, all: &[(&Table, Q8, u64, usize)], width: usize) -> Result<()> {
+    let tiles = all.iter().map(|(w, ..)| w.rows.div_ceil(64)).sum::<usize>();
+    let (count, vectors, width) = (all.len() as i32, n as i32, width as i32);
+    let grid = (tiles, n.div_ceil(64));
+    if all.len() <= 4 && all.iter().all(|(w, ..)| w.format == Format::Q8) {
+        let mut products = [ProductQ8Rows::default(); 4];
+        for (p, &(w, x, out, stride)) in products.iter_mut().zip(all) {
+            let Q8 { values, scales } = x;
+            let (weights, weight_scales, rows) = (w.values(), w.scales(), w.rows as i32);
+            *p = ProductQ8Rows { weights, weight_scales, values, scales, out, rows, stride: stride as i32 };
+        }
+        if n <= 6 {
+            // every row of a matrix is read once for all tokens
+            let blocks = all.iter().map(|(w, ..)| w.rows).sum::<usize>().div_ceil(8);
+            let a = ProductsQ8Few { products, n: count, width, vectors };
+            return gpu.launch("ink_mv_q8q_b", blocks, 256, args![a]);
+        }
+        let a = ProductsQ8Rows { products, n: count, vectors, width };
+        return gpu.launch("ink_gemm_q8", grid, 128, args![a]);
+    }
+    let mut a = ProductsRows { n: count, vectors, width, ..ProductsRows::default() };
+    ensure!(all.len() <= a.products.len(), "{} products are more than the kernel does", all.len());
+    for (p, &(w, x, out, stride)) in a.products.iter_mut().zip(all) {
+        let Q8 { values, scales } = x;
+        let (weights, weight_scales, format) = (w.values(), w.scales(), w.format.code());
+        let (rows, stride) = (w.rows as i32, stride as i32);
+        *p = ProductRows { weights, weight_scales, values, scales, out, rows, stride, format, unused: 0 };
+    }
+    gpu.launch("ink_gemm_gen", grid, 128, args![a])
 }
 
 /// Rows of floats, `stride` values apart.

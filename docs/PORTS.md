@@ -82,3 +82,16 @@ Inkling-2-Mini UD-Q4_K_XL (16.4 GiB, whole in VRAM), greedy, q6 KV cache, Decemb
 
 - **Tokens:** the same text as InklingEngine for the prompts above, also past the sliding window's ring of 3072 tokens.
 - **Streams:** three at once write what each writes alone, except where two tokens are as good as equal.
+
+With the experts of some layers in RAM, computed by a Ryzen 9 5950X with DDR4-3200:
+
+| | InklingEngine | Monopoly |
+|---|---|---|
+| 4 layers in RAM (4.0 GiB): 128 tokens | 63.9 tok/s | 64.0 tok/s |
+| 14 layers in RAM (9.4 GiB): 128 tokens | 32.8 tok/s | 32.9 tok/s |
+| 14 layers in RAM: prompt of 85 tokens | 147 tok/s | 145 tok/s |
+| 14 layers in RAM: prompt of 5344 tokens | 2143 tok/s | 2324 tok/s |
+
+- **Tokens:** the same text as InklingEngine in each case. After the long prompt both write another text with 14 layers
+  in RAM than with none, and it is the same other text.
+- **Planner:** `--vram 16`, `12` and `10` keep 3, 10 and 14 layers in RAM and write 72, 45 and 33 tok/s.

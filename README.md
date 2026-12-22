@@ -6,9 +6,9 @@ on the CPU or stream them from an SSD.
 **Status: early development.** Qwen4 is complete and [as fast as in FlashQwen](docs/PORTS.md): in the terminal and as a
 server, with images, parallel requests and speculative decoding by its drafting head. If a model does not fit in VRAM,
 the experts of some layers stay in RAM, where the CPU computes them. GLM-5.3-Flash, with 89 GiB of experts streamed from
-an SSD, is as fast as in GLM-SSD and gives the same tokens. Inkling 2 runs if it fits in VRAM, in the terminal and as a
-server; its drafters, images, LoRA and training come next. For DeepSeek the base is there: GGUF files, tokenizers, and
-weight formats on CPU and GPU. The plan is in [docs/DESIGN.md](docs/DESIGN.md).
+an SSD, is as fast as in GLM-SSD and gives the same tokens. Inkling 2 runs in the terminal and as a server, with experts
+in RAM if VRAM is short; its drafters, images, LoRA and training come next. For DeepSeek the base is there: GGUF files,
+tokenizers, and weight formats on CPU and GPU. The plan is in [docs/DESIGN.md](docs/DESIGN.md).
 
 Monopoly will bring these engines together:
 

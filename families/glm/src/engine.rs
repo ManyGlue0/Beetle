@@ -129,6 +129,8 @@ pub(crate) fn plan(model: &Header, cfg: &Config, options: &Options, free: Free) 
         chunks: [chunk; 2],
         longest,
         places: &[Place::Disk],
+        order: None,
+        buffer: Box::new(|bytes| bytes),
     };
     let wishes = Wishes {
         context: options.context,

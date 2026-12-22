@@ -1,6 +1,7 @@
 //! A loaded model: its buffers, and the passes over one stream. What the streams do with them is in `stream`.
 
 use std::cell::RefCell;
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -15,6 +16,7 @@ use crate::chunk::{Chunk, FEW, Room};
 use crate::config::Config;
 use crate::decode::{Step, soft_cap};
 use crate::kv::KvFormats;
+use crate::offload::{Offload, group_bytes};
 use crate::state::{CHUNK, Scratch, State};
 use crate::stream::Stream;
 use crate::weights::{Weights, expert_bytes};
@@ -33,13 +35,16 @@ pub struct Options {
     pub chunk: Option<usize>,
     /// VRAM to use, in bytes; all that is free if not given.
     pub vram: Option<usize>,
+    /// Layers whose experts stay in RAM; as few as possible if not given.
+    pub cpu_layers: Option<usize>,
     /// Record the passes that are repeated and replay them. Without, every kernel is launched on its own.
     pub record: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { context: None, kv: KvFormats::default(), streams: 1, chunk: None, vram: None, record: true }
+        let kv = KvFormats::default();
+        Self { context: None, kv, streams: 1, chunk: None, vram: None, cpu_layers: None, record: true }
     }
 }
 
@@ -92,7 +97,8 @@ pub struct Engine {
 
 impl Options {
     fn wishes(&self) -> Wishes {
-        Wishes { context: self.context, chunk: self.chunk, head: Some(false), cpu_layers: None, ram: None }
+        let &Self { context, chunk, cpu_layers, .. } = self;
+        Wishes { context, chunk, head: Some(false), cpu_layers, ram: None }
     }
 }
 
@@ -106,13 +112,18 @@ fn footprint<'a>(model: &'a Header, cfg: &'a Config, options: &Options) -> Resul
     let experts: Vec<usize> = (0..cfg.n_layer).map(|l| expert_bytes(model, l)).collect();
     let all: usize = model.tensors.iter().map(|t| t.n_bytes as usize).sum();
     let others = all - experts.iter().sum::<usize>();
+    // A token visits the looped layers several times, so they are the last to leave the GPU. Large ones go first.
+    let mut order: Vec<usize> = (0..cfg.n_layer).collect();
+    order.sort_by_key(|&l| (cfg.looped.contains(&l), Reverse(experts[l]), Reverse(l)));
     Ok(Footprint {
         experts,
         rest: Box::new(move |context, _, _| others + reserve() + streams * State::bytes_per_stream(cfg, kv, context)),
         ram: 0,
         chunks: [CHUNK; 2],
         longest: cfg.context_length,
-        places: &[Place::Gpu],
+        places: &[Place::Gpu, Place::Cpu],
+        order: Some(order),
+        buffer: Box::new(|bytes| group_bytes(cfg, bytes)),
     })
 }
 
@@ -223,6 +234,7 @@ impl Engine {
             for i in 0..chunk.len() {
                 all.extend(self.gpu.read::<f32>(logits.at(i * self.cfg.n_vocab * 4), self.cfg.n_tokens)?);
             }
+            self.check_cpu()?;
         }
         Ok(all)
     }
@@ -250,6 +262,7 @@ impl Engine {
     /// The best token after the last step.
     pub fn best(&mut self) -> Result<u32> {
         let token = self.gpu.read::<u32>(self.next.ptr, 1)?[0];
+        self.check_cpu()?;
         self.staged = self.stepped.map(|_| token);
         Ok(token)
     }
@@ -276,7 +289,19 @@ impl Engine {
 
     /// The logits after the last step.
     pub fn logits(&self) -> Result<Vec<f32>> {
-        self.gpu.read(self.single.logits.ptr, self.cfg.n_tokens)
+        let logits = self.gpu.read(self.single.logits.ptr, self.cfg.n_tokens)?;
+        self.check_cpu()?;
+        Ok(logits)
+    }
+
+    /// An error if the CPU could not do its part of the passes so far, whose results have just been read.
+    pub(crate) fn check_cpu(&self) -> Result<()> {
+        self.weights.offload.as_ref().map_or(Ok(()), Offload::check)
+    }
+
+    /// Layers whose experts are in RAM.
+    pub fn cpu_layers(&self) -> usize {
+        self.weights.offload.as_ref().map_or(0, Offload::layers)
     }
 
     pub(crate) fn check(&self, stream: usize, tokens: &[u32]) -> Result<()> {

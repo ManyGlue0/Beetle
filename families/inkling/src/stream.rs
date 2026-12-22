@@ -125,6 +125,7 @@ impl Engine {
             }
         }
         let mut chosen: Vec<u32> = gpu.read(b.next.ptr, t)?;
+        self.check_cpu()?;
         for (i, row) in rows.iter().enumerate() {
             if let Some(allowed) = row.allowed {
                 let history = &self.streams[row.stream].tokens;

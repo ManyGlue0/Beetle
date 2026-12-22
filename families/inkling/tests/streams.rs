@@ -23,7 +23,8 @@ fn same(a: &[u32], b: &[u32]) -> usize {
 fn streams_do_not_disturb_each_other() {
     let path = std::env::var("INKLING_MODEL").expect("INKLING_MODEL names a GGUF file");
     let model = Gguf::open(Path::new(&path)).unwrap();
-    let options = Options { context: Some(16384), streams: 3, ..Options::default() };
+    let cpu_layers = std::env::var("CPU_LAYERS").ok().map(|n| n.parse().unwrap());
+    let options = Options { context: Some(16384), streams: 3, cpu_layers, ..Options::default() };
     let mut engine = Engine::load(model, &options, &mut |_, _| {}).unwrap();
     let greedy = Sampling::GREEDY;
 
