@@ -79,6 +79,8 @@ pub struct DeviceInfo {
     /// Streaming multiprocessors.
     pub sm_count: usize,
     pub l2_bytes: usize,
+    /// The most shared memory a block can have, with `launch_shared`.
+    pub shared: usize,
 }
 
 /// The most memory the engine's buffers may take, in bytes.
@@ -161,6 +163,7 @@ impl Gpu {
             total_vram: ctx.total_mem()?,
             sm_count: ctx.attribute(Attr::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize,
             l2_bytes: ctx.attribute(Attr::CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE)? as usize,
+            shared: ctx.attribute(Attr::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as usize,
         };
         let (major, minor) = info.compute_capability;
         ensure!(

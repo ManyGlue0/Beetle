@@ -78,7 +78,7 @@ impl Constraint {
     }
 
     pub fn call(thinking: bool, markers: &Markers, n_vocab: usize) -> Self {
-        let opening = [&markers.close[1..], &[markers.call]].concat();
+        let opening = [&markers.close[1..], &markers.before_call, &[markers.call]].concat();
         Self::new(Answer::Call { opening, done: 0 }, thinking, markers, n_vocab)
     }
 
@@ -164,13 +164,24 @@ mod tests {
     #[test]
     fn a_call_must_come() {
         let ends = vec![END];
-        let mut markers = Markers { think: THINK, think_end: CLOSE, close: vec![CLOSE], text: None, call: CALL, ends };
+        let (close, before_call) = (vec![CLOSE], Vec::new());
+        let mut markers = Markers { think: THINK, think_end: CLOSE, close, text: None, call: CALL, before_call, ends };
         let mut c = Constraint::call(true, &markers, 32);
         assert_eq!(allowed(&mut c), [THINK, CLOSE, TEXT, CALL, OPEN]);
         c.push(CLOSE).unwrap();
         assert_eq!(allowed(&mut c), [CALL]);
         c.push(CALL).unwrap();
         assert_eq!(allowed(&mut c).len(), 6);
+
+        // where the call's token does not come first
+        markers.before_call = vec![TEXT, OPEN];
+        let mut c = Constraint::call(false, &markers, 32);
+        for token in [TEXT, OPEN, CALL] {
+            assert_eq!(allowed(&mut c), [token]);
+            c.push(token).unwrap();
+        }
+        assert_eq!(allowed(&mut c).len(), 6);
+        markers.before_call.clear();
 
         // where the model opens each part itself
         markers.text = Some(Block { open: TEXT, close: CLOSE });

@@ -20,6 +20,7 @@ monopoly-store = { path = "crates/monopoly-store" }
 monopoly-train = { path = "crates/monopoly-train" }
 monopoly-server = { path = "crates/monopoly-server" }
 monopoly-families = { path = "crates/monopoly-families" }
+monopoly-deepseek = { path = "families/deepseek" }
 monopoly-glm = { path = "families/glm" }
 monopoly-inkling = { path = "families/inkling" }
 monopoly-qwen4 = { path = "families/qwen4" }

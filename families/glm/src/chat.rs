@@ -49,6 +49,7 @@ impl Chat {
             close: vec![id("</think>")?],
             text: None,
             call: id("<tool_call>")?,
+            before_call: Vec::new(),
             ends: vec![id("<|user|>")?, id("<|observation|>")?, id("<|endoftext|>")?],
         };
         Ok(Self { call_end: id("</tool_call>")?, markers, tokenizer })

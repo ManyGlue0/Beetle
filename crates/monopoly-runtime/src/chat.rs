@@ -20,6 +20,8 @@ pub struct Markers {
     pub text: Option<Block>,
     /// Opens a tool call.
     pub call: u32,
+    /// What the format has right before it, in formats where the token does not come first.
+    pub before_call: Vec<u32>,
     /// End a turn; the first is the one the format writes.
     pub ends: Vec<u32>,
 }

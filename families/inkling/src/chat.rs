@@ -63,6 +63,7 @@ impl Chat {
             close: vec![ids.end, ids.model],
             text: Some(Block { open: ids.text, close: ids.end }),
             call: ids.call,
+            before_call: Vec::new(),
             ends: vec![ids.end_turn],
         };
         Ok(Self { tokenizer, markers, images, ids })

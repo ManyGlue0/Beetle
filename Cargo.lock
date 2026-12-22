@@ -1102,6 +1102,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "monopoly-core",
+ "monopoly-deepseek",
  "monopoly-glm",
  "monopoly-inkling",
  "monopoly-qwen4",
