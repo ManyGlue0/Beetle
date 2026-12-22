@@ -26,6 +26,7 @@ monopoly-families = { path = "crates/monopoly-families" }
 monopoly-deepseek = { path = "families/deepseek" }
 monopoly-glm = { path = "families/glm" }
 monopoly-inkling = { path = "families/inkling" }
+monopoly-lfm = { path = "families/lfm" }
 monopoly-muse = { path = "families/muse" }
 monopoly-qwen35 = { path = "families/qwen35" }
 monopoly-qwen4 = { path = "families/qwen4" }

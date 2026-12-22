@@ -4,6 +4,7 @@ mod beside;
 mod chat;
 mod family;
 pub mod function_tags;
+pub mod python_calls;
 mod image;
 mod model;
 mod pace;

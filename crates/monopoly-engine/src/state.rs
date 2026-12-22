@@ -1,6 +1,7 @@
 //! What a pass reads and writes on the GPU besides the weights: the state of the streams and the scratch.
 
 use anyhow::Result;
+use monopoly_core::{Gguf, codecs};
 use monopoly_cuda::attention::{self, SPAN, rope_table};
 use monopoly_cuda::kv::KvFormats;
 use monopoly_cuda::ops::Q8Buf;
@@ -58,20 +59,31 @@ impl Rooms {
         if window == 0 || ring >= self.positions { (self.positions, false) } else { (ring, true) }
     }
 
+    /// The cells for something that is kept by position, whether they are a ring, and how many of the last positions are
+    /// needed; nothing if it changes with every token.
+    pub fn of(self, memory: Memory) -> Option<(usize, bool, usize)> {
+        match memory {
+            Memory::Changing(_) => None,
+            Memory::Rows { window, .. } => {
+                let (cells, ring) = self.cells(window);
+                Some((cells, ring, window))
+            }
+            Memory::Last { reach, .. } => {
+                let cells = reach + BACK;
+                Some(if cells < self.positions { (cells, true, reach) } else { (self.positions, false, reach) })
+            }
+        }
+    }
+
     /// Bytes for a stream.
     fn bytes(self, memory: Memory) -> usize {
-        match memory {
-            Memory::Changing(bytes) => bytes,
-            Memory::Rows { bytes, window } => self.cells(window).0 * bytes,
-        }
+        let (Memory::Changing(bytes) | Memory::Rows { bytes, .. } | Memory::Last { bytes, .. }) = memory;
+        self.of(memory).map_or(1, |(cells, ..)| cells) * bytes
     }
 
     /// Whether what follows can undo what was there, so that going back takes a copy.
     fn overwritten(self, memory: Memory) -> bool {
-        match memory {
-            Memory::Changing(_) => true,
-            Memory::Rows { window, .. } => self.cells(window).1,
-        }
+        self.of(memory).is_none_or(|(_, ring, _)| ring)
     }
 }
 
@@ -84,6 +96,7 @@ impl Rope {
 impl State {
     pub(crate) fn new(
         gpu: &Gpu,
+        model: &Gguf,
         shape: &Shape,
         drafter: Option<&DrafterShape>,
         kv: KvFormats,
@@ -96,7 +109,14 @@ impl State {
         };
         let layer = |memories: &Vec<Memory>| memories.iter().map(keep).collect::<Result<Vec<_>>>();
         let rope = |rope: &Rope| {
-            let mut table = rope_table(rope.base, rope.n_rot, rope.sections, rope.neighbours)?;
+            let factors = match rope.factors {
+                Some(name) => {
+                    let t = model.require(name)?;
+                    codecs::dequant_row(t.ty.id(), model.data(t), t.row_len())
+                }
+                None => Vec::new(),
+            };
+            let mut table = rope_table(rope.base, rope.n_rot, rope.sections, rope.neighbours, &factors)?;
             let places = if rope.has_places() { PLACE * rooms.positions } else { 0 };
             table.resize(table.len() + places, 0.0);
             let all = PerStream::new(gpu, streams, table.len() * F32)?;
@@ -135,12 +155,8 @@ impl State {
     /// Whether a stream that has had `written` tokens can go back to the first `n` of them.
     pub fn holds(&self, written: usize, n: usize) -> bool {
         n == written
-            || self.all().all(|k| match k.memory {
-                Memory::Changing(_) => false,
-                Memory::Rows { window, .. } => {
-                    let (cells, ring) = self.rooms.cells(window);
-                    !ring || n + cells >= written + window
-                }
+            || self.all().all(|k| {
+                self.rooms.of(k.memory).is_some_and(|(cells, ring, needed)| !ring || n + cells >= written + needed)
             })
     }
 

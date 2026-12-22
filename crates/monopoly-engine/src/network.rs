@@ -66,6 +66,9 @@ pub enum Memory {
     /// A row of so many bytes per position. With a window only the last so many positions matter, and there are rows for
     /// little more than those.
     Rows { bytes: usize, window: usize },
+    /// The same for a layer that writes its rows only after it has read those of the last `reach` positions: there are
+    /// far fewer.
+    Last { bytes: usize, reach: usize },
 }
 
 /// A table of rotations.
@@ -77,6 +80,8 @@ pub struct Rope {
     pub sections: [u32; 4],
     /// The values that turn together are neighbours, instead of half of `n_rot` apart.
     pub neighbours: bool,
+    /// The tensor with a number for each pair, by which it turns slower.
+    pub factors: Option<&'static str>,
 }
 
 /// A model that guesses tokens ahead, as the planner sees it.

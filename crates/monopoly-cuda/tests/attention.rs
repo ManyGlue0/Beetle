@@ -62,6 +62,8 @@ enum Kind {
     PerHead,
     Behind,
     Own,
+    /// One value for each head: here the first of those the others have.
+    Heads,
 }
 
 struct Case {
@@ -95,7 +97,7 @@ fn attention_of(case: Case) {
         noise(T * kv * size, 3),
     );
     let (q_norm, k_norm) = (noise(size, 4), noise(size, 5));
-    let table = rope_table(1e6, n_rot, [0; 4], neighbours).unwrap();
+    let table = rope_table(1e6, n_rot, [0; 4], neighbours, &[]).unwrap();
     let prepared = |x: &[f32], w: &[f32], position: usize| -> Vec<f32> {
         let rms = (x.iter().map(|v| v * v).sum::<f32>() / size as f32 + h.eps).sqrt();
         let x: Vec<f32> = x.iter().zip(w).map(|(x, w)| x / rms * w).collect();
@@ -124,6 +126,7 @@ fn attention_of(case: Case) {
         let sum: f32 = weights.iter().sum();
         let value = |i: usize| {
             let v: f32 = (from..=token).zip(&weights).map(|(c, w)| w * values[row(c)][i]).sum();
+            let i = if kind == Kind::Heads { 0 } else { i };
             let gate = gate[(token * queries + head) * size + i];
             v / sum * if kind == Kind::Plain { 1.0 } else { sigmoid(gate) }
         };
@@ -142,6 +145,7 @@ fn attention_of(case: Case) {
             Kind::PerHead => Gate::PerHead,
             Kind::Behind => Gate::Behind,
             Kind::Own => Gate::Own(matrix()),
+            Kind::Heads => Gate::Heads(matrix()),
         },
         k: matrix(),
         v: matrix(),
@@ -177,6 +181,7 @@ fn attention_of(case: Case) {
             Kind::PerHead => mixed(size),
             Kind::Behind => mixed(h.values()),
             Kind::Own => [qs, gates].concat(),
+            Kind::Heads => [qs, gates.iter().step_by(size).copied().collect()].concat(),
         };
         gpu.write(m.q_gate, &both).unwrap();
         gpu.write(m.k, &rows(&k, kv * size)).unwrap();
@@ -252,13 +257,14 @@ fn every_cache_format() {
     for formats in ["f16", "q8", "q6", "q4", "q8:q4"] {
         attention_of(Case { formats, ..CASE });
         attention_of(Case { formats, size: 128, n_rot: 128, ..CASE });
+        attention_of(Case { formats, size: 64, ..CASE });
     }
 }
 
 /// Also numbers of query heads that do not divide the rows of a block.
 #[test]
 fn every_grouping() {
-    for (size, groups) in [(256, vec![1, 2, 6, 8]), (128, vec![1, 2, 4, 8, 16])] {
+    for (size, groups) in [(256, vec![1, 2, 6, 8]), (128, vec![1, 2, 4, 8, 16]), (64, vec![1, 2, 4, 8])] {
         for group in groups {
             attention_of(Case { size, queries: 2 * group, ..CASE });
         }
@@ -267,7 +273,7 @@ fn every_grouping() {
 
 #[test]
 fn every_kind_of_gate_and_rope() {
-    for kind in [Kind::Plain, Kind::PerHead, Kind::Behind, Kind::Own] {
+    for kind in [Kind::Plain, Kind::PerHead, Kind::Behind, Kind::Own, Kind::Heads] {
         attention_of(Case { kind, neighbours: true, size: 128, queries: 32, n_rot: 128, ..CASE });
     }
 }

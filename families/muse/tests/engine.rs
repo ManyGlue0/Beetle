@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use monopoly_core::{Gguf, Value};
 use monopoly_muse::{Engine, Options};
 use monopoly_runtime::{Model, Row};
-use monopoly_testing::{Build, GREEDY, ROUNDING, adapters, alone, apart, around, ask, begin, go_on, input, picture};
+use monopoly_testing::{Build, GREEDY, ROUNDING, adapters, alone, apart, around, ask, begin, go_on, going_back, input, picture};
 
 const D: usize = 384;
 const HEADS: usize = 4;
@@ -151,103 +151,35 @@ fn text(n: usize, seed: u64) -> Vec<u32> {
     monopoly_testing::text(n, seed, VOCAB)
 }
 
-/// A prompt gives the same logits in chunks of any size and token by token, and every token counts.
 #[test]
 fn chunks_and_steps() {
     let _alone = alone();
     for mixed in [false, true] {
-        let mut engines = [3, 8, 50, 512].map(|n| load(mixed, Options { chunk: Some(n), ..Options::default() }));
-        for n in [1, 2, 9, 70, 400] {
-            let tokens = text(n, 1);
-            let e = &mut engines[0];
-            e.reset(0).unwrap();
-            tokens.iter().for_each(|&token| e.step(0, token).unwrap());
-            let steps = e.logits().unwrap();
-            let read = |e: &mut Engine, tokens: &[u32]| {
-                e.reset(0).unwrap();
-                assert!(e.prefill(0, tokens, &mut |_| true).unwrap());
-                e.logits().unwrap()
-            };
-            for e in &mut engines {
-                let apart = apart(&steps, &read(e, &tokens));
-                assert!(apart < ROUNDING, "{n} tokens in chunks, mixed {mixed}: {apart}");
-            }
-            let mut other = tokens.clone();
-            other[n - 1] = (other[n - 1] + 1) % VOCAB as u32;
-            assert!(apart(&steps, &read(&mut engines[3], &other)) > 0.5);
-        }
+        let load = |chunk| load(mixed, Options { chunk: Some(chunk), ..Options::default() });
+        monopoly_testing::chunks_and_steps(load, VOCAB);
     }
 }
 
-/// Recorded steps are the same steps, also when another stream comes between them.
 #[test]
 fn recorded() {
     let _alone = alone();
-    let texts = [true, false].map(|record| {
-        let mut e = load(true, Options { record, streams: 2, ..Options::default() });
-        begin(&mut e, 0, &text(60, 4));
-        begin(&mut e, 1, &text(5, 5));
-        let mut out = go_on(&mut e, 0, 10);
-        out.extend(go_on(&mut e, 1, 50));
-        out.extend(go_on(&mut e, 0, 10));
-        (out, e.logits().unwrap())
-    });
-    assert_eq!(texts[0], texts[1]);
+    monopoly_testing::recorded(|record| load(true, Options { record, streams: 2, ..Options::default() }), VOCAB);
 }
 
-/// Streams write the same together as alone, while the windows of some go around.
+/// The windows of some go around.
 #[test]
 fn streams() {
     let _alone = alone();
-    let prompts = [text(100, 5), text(3, 6), text(170, 7)];
     let mut e = load(false, Options { streams: 3, chunk: Some(16), ..Options::default() });
-    let alone = [0, 1, 2].map(|s| {
-        let first = begin(&mut e, 0, &prompts[s]).1;
-        let all = [vec![first], go_on(&mut e, 0, 40)].concat();
-        e.reset(0).unwrap();
-        all
-    });
-    let rows = [2, 0, 1].map(|stream| Row { stream, ..GREEDY });
-    let mut together = rows.map(|row| vec![begin(&mut e, row.stream, &prompts[row.stream]).1]);
-    for _ in 0..40 {
-        e.decode(&rows, &mut |i, token| {
-            together[i].push(token);
-            true
-        })
-        .unwrap();
-    }
-    for (row, tokens) in rows.iter().zip(&together) {
-        assert_eq!(tokens, &alone[row.stream], "stream {}", row.stream);
-    }
+    monopoly_testing::streams(&mut e, [100, 3, 170], VOCAB);
 }
 
-/// A stream goes on from wherever a prompt leaves what it has, if the windows still hold what is before that, and
-/// otherwise from the copy after its last prompt.
 #[test]
 fn prompts_go_on_from_what_is_known() {
     let _alone = alone();
     let mut e = load(false, Options { chunk: Some(16), ..Options::default() });
-    let first = text(200, 8);
-    let fork = |n: usize, seed: u64| [&first[..n], &text(20, seed)].concat();
-    let fresh = |e: &mut Engine, prompt: &[u32]| {
-        e.reset(0).unwrap();
-        assert_eq!(begin(e, 0, prompt).0, 0);
-        (e.logits().unwrap(), go_on(e, 0, 5))
-    };
-    // (how much is written after the first prompt, where the next one leaves it, how much of it is known)
-    for (written, at, known) in [(0, 180, 180), (0, 150, 150), (0, 100, 0), (30, 190, 190), (100, 200, 200), (100, 190, 0)] {
-        let next = fork(at, 9);
-        let (want, after) = fresh(&mut e, &next);
-        begin(&mut e, 0, &[1]);
-        assert_eq!(begin(&mut e, 0, &first).0, 0);
-        go_on(&mut e, 0, written);
-        let what = format!("{written} tokens after the prompt, and back to {at}");
-        assert_eq!(e.reusable(0, &input(&next)), known, "{what}");
-        assert_eq!(begin(&mut e, 0, &next).0, known, "{what}");
-        let apart = apart(&want, &e.logits().unwrap());
-        assert!(apart < ROUNDING, "{what}: {apart}");
-        assert_eq!(go_on(&mut e, 0, 5), after, "{what}");
-    }
+    let cases = [(0, 180, 180), (0, 150, 150), (0, 100, 0), (30, 190, 190), (100, 200, 200), (100, 190, 0)];
+    going_back(&mut e, VOCAB, &cases);
 }
 
 /// The drafter guesses the same whatever way it got to know the text (rounding can change some, as the candidates of a

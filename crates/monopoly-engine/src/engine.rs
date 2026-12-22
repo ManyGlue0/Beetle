@@ -133,7 +133,7 @@ impl<N: Network> Engine<N> {
         let net = N::load(&loader, &cfg, &mut |done| progress(done, shape.layers.len()))?;
         let most = options.drafts(drafter.as_ref());
         let (head, rooms) = (drafter.as_ref(), Rooms::new(context, chunk.max(short)));
-        let state = State::new(&gpu, &shape, head, options.kv, rooms, options.streams)?;
+        let state = State::new(&gpu, &model, &shape, head, options.kv, rooms, options.streams)?;
         let drafting = head.map(|d| {
             let drafter = N::drafter(&loader, &cfg, options)?;
             let (slots, drafts) = (Slots::new(&gpu, &state, most)?, gpu.alloc(short * 4)?);

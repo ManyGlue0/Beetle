@@ -41,7 +41,8 @@ const PRE_TOKENIZERS: &[PreTokenizer] = &[
         whole_tokens: false,
     },
     PreTokenizer {
-        names: &["glm4", "glm5"],
+        // as Llama 3 does it
+        names: &["glm4", "glm5", "lfm2"],
         splits: &[concat!(
             r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}",
             r"| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",

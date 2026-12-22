@@ -68,7 +68,7 @@ impl State {
                 }
             })
         };
-        let mut table = rope_table(c.rope_base, c.n_rot, c.rope_sections, false)?;
+        let mut table = rope_table(c.rope_base, c.n_rot, c.rope_sections, false, &[])?;
         table.resize(table.len() + 3 * positions, 0.0);
         let rope = part(table.len() * F32)?;
         (0..streams).try_for_each(|s| gpu.write(rope.of(s), &table))?;

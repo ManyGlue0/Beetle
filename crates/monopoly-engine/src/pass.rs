@@ -9,6 +9,7 @@ use anyhow::Result;
 use monopoly_cuda::attention::{Attention, Cache, Cells, Heads, Places, Prefix};
 use monopoly_cuda::gated::{self, Step};
 use monopoly_cuda::ops;
+use monopoly_cuda::shortconv::{Rows, ShortConv};
 use monopoly_cuda::{DevBuf, Gpu, args, attention};
 use monopoly_runtime::ImageRows;
 
@@ -156,6 +157,16 @@ impl<N: Network> Pass<'_, N> {
             Some(end) => step.attend_prefix(w, h, cache, Prefix { position, end, window }, m, b.y.ptr),
             None => step.attend(w, h, cache, Cells::Spans(b.spans(window)), m, b.y.ptr),
         }
+    }
+
+    /// A short convolution over `b.x`, with its output in `b.y`. `kept`: the layer's rows; `scratch`: room for
+    /// `ShortConv::scratch`.
+    pub fn short_conv(&self, w: &ShortConv, kept: &[Kept], scratch: &[u64]) -> Result<()> {
+        let (b, &[ref kept]) = (self.b, kept) else { unreachable!("a short convolution has one memory") };
+        let (cells, ring, _) = self.state.rooms.of(kept.memory).expect("it is kept by position");
+        let &[product, out] = scratch else { unreachable!("a short convolution has two buffers") };
+        let rows = Rows { all: &kept.all, cells, ring };
+        self.step().short_conv(w, rows, b.position.ptr, [product, out], b.x.ptr, b.y.ptr)
     }
 
     /// How the output before layer `l` is added.

@@ -156,11 +156,15 @@ MP_ATTN_SPLIT(128, 2)
 MP_ATTN_SPLIT(128, 4)
 MP_ATTN_SPLIT(128, 8)
 MP_ATTN_SPLIT(128, 16)
+MP_ATTN_SPLIT(64, 1)
+MP_ATTN_SPLIT(64, 2)
+MP_ATTN_SPLIT(64, 4)
+MP_ATTN_SPLIT(64, 8)
 
 // Grid (n_head, tokens), hd threads: merges the partials of head h of token z (the chunks in use for its cells, at most
 // 64; cells and n_cells as in mp_attn_split_HD_G), out[h] = attention * sigmoid(gate), if there is one: gate + z g_row +
-// h g_head.
-MP_KERNEL void mp_attn_combine(const float* __restrict__ part, const float* __restrict__ ml, const float* __restrict__ gate, int g_row, int g_head,
+// h g_head, and g_value values on for each of a head's.
+MP_KERNEL void mp_attn_combine(const float* __restrict__ part, const float* __restrict__ ml, const float* __restrict__ gate, int g_row, int g_head, int g_value,
                                float* __restrict__ out, int n_head, int n_kv, int NS, int hd, const int* __restrict__ cells,
                                const int* __restrict__ n_cells) {
     const int h = blockIdx.x, G = n_head / n_kv, kvh = h / G, g = h % G, i = threadIdx.x, z = blockIdx.y;
@@ -197,5 +201,5 @@ MP_KERNEL void mp_attn_combine(const float* __restrict__ part, const float* __re
 #pragma unroll 16
     for (int sp = 0; sp < nc; ++sp) a += part[(o0 + (size_t)sp * G) * hd + i] * wsp[sp];
     const float v = a / Ls;
-    out[h * hd + i] = gate ? v / (1.0f + expf(-gate[(size_t)z * g_row + (size_t)h * g_head + i])) : v;
+    out[h * hd + i] = gate ? v / (1.0f + expf(-gate[(size_t)z * g_row + (size_t)h * g_head + i * g_value])) : v;
 }

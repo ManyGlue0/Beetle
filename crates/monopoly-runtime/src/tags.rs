@@ -17,8 +17,8 @@ pub type ParameterTypes = HashMap<String, HashMap<String, String>>;
 pub struct CallForm {
     /// The token that closes one.
     pub end: u32,
-    /// Reads what is between the tokens; `None` if it does not have the family's form.
-    pub parse: fn(&str, &ParameterTypes) -> Option<ToolCall>,
+    /// Reads what is between the tokens; nothing if it does not have the family's form.
+    pub parse: fn(&str, &ParameterTypes) -> Vec<ToolCall>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -103,7 +103,11 @@ impl TagParser {
     fn enter(&mut self, next: Part, out: &mut Vec<Event>) {
         if self.part == Part::Call {
             let body = String::from_utf8_lossy(&std::mem::take(&mut self.body)).trim().to_owned();
-            out.push((self.form.parse)(&body, &self.types).map_or(Event::BadCall(body), Event::Call));
+            let calls = (self.form.parse)(&body, &self.types);
+            if calls.is_empty() {
+                out.push(Event::BadCall(body));
+            }
+            out.extend(calls.into_iter().map(Event::Call));
         } else {
             let rest = self.text.finish();
             self.emit(rest, out);

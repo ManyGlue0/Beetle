@@ -19,6 +19,9 @@ use monopoly_cuda::{Gpu, Limits, check};
 use monopoly_runtime::{Image, Input, Options, Place};
 use monopoly_server::Server;
 
+/// How many of the last tokens a penalty is for, as in llama.cpp.
+const PENALIZED: usize = 64;
+
 /// One inference engine for several families of large models.
 #[derive(Parser)]
 #[command(version)]
@@ -146,8 +149,13 @@ impl SamplingArgs {
     fn get(&self, model: &Header) -> Sampling {
         let recommended = |key: &str| model.f64(&format!("general.sampling.{key}")).ok();
         let now = || std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_nanos() as u64);
+        let temperature = self.temperature.or(recommended("temp").map(|v| v as f32)).unwrap_or(0.0);
+        // who asks for the most likely token gets that
+        let penalty = recommended("penalty_repeat").filter(|&v| v > 0.0 && temperature > 0.0);
         Sampling {
-            temperature: self.temperature.or(recommended("temp").map(|v| v as f32)).unwrap_or(0.0),
+            temperature,
+            repeat_penalty: penalty.map_or(1.0, |v| v as f32),
+            window: PENALIZED,
             top_p: self.top_p.or(recommended("top_p").map(|v| v as f32)).unwrap_or(1.0),
             top_k: self.top_k.or(recommended("top_k").map(|v| v as u32)).unwrap_or(0),
             seed: self.seed.unwrap_or_else(now),
@@ -451,7 +459,7 @@ fn serve(load: &Load, parallel: usize, args: ServerArgs, sampling: &SamplingArgs
         open: args.open,
         cors: args.cors,
         name: args.name.unwrap_or_else(|| model_name(&load.model)),
-        sampling: Sampling { window: 64, ..sampling.get(&Header::read_part(&load.model)?) },
+        sampling: sampling.get(&Header::read_part(&load.model)?),
         seed: sampling.seed,
         reasoning_budget: args.reasoning_budget,
         loop_guard: !args.no_loop_guard,

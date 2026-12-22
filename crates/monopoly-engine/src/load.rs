@@ -8,6 +8,7 @@ use monopoly_core::{Gguf, Header, Lora, TensorInfo, codecs};
 use monopoly_cuda::attention::{Attention, Gate, Heads};
 use monopoly_cuda::lora::{self, Change};
 use monopoly_cuda::ops::Matrix;
+use monopoly_cuda::shortconv::ShortConv;
 use monopoly_cuda::{DevBuf, Gpu};
 
 use crate::network::Shape;
@@ -47,6 +48,8 @@ pub struct FeedForward {
 
 const EMBEDDINGS: &str = "token_embd.weight";
 const OUTPUT: &str = "output.weight";
+/// The norm before it, with either name.
+const OUTPUT_NORMS: [&str; 2] = ["output_norm.weight", "token_embd_norm.weight"];
 const MIB: usize = 1 << 20;
 
 /// Bytes that some tensors take in VRAM. CUDA rounds large buffers up.
@@ -138,7 +141,8 @@ impl<'a> Loader<'a> {
             check(m, vocab, width, EMBEDDINGS)?;
         }
         let output = self.quantized(if tied { EMBEDDINGS } else { OUTPUT }, vocab, width)?;
-        let norm = self.vector("output_norm.weight", width)?;
+        let norm = OUTPUT_NORMS.iter().find(|name| self.model.tensor(name).is_some()).unwrap_or(&OUTPUT_NORMS[0]);
+        let norm = self.vector(norm, width)?;
         Ok(Trunk { embeddings, norm, output, eps, embed: Embed::Nothing, logits: None })
     }
 
@@ -197,13 +201,15 @@ impl<'a> Loader<'a> {
         let (queries, kv) = (h.values(), h.kv * h.size);
         let has = |s: &str| self.model.tensor(&name(s)).is_some();
         let norm = |s: &str| has(s).then(|| self.vector(&name(s), h.size)).transpose();
-        let (q, gate) = match has("gate") {
-            false => (self.matrix(&name("q"), queries, width)?, Gate::None),
-            true => match self.stacked([&name("q"), &name("gate")], [queries; 2], width)? {
+        let q = || self.matrix(&name("q"), queries, width);
+        let (q, gate) = match self.model.tensor(&name("gate")).map(|t| t.n_rows()) {
+            None => (q()?, Gate::None),
+            Some(n) if n == h.queries => (q()?, Gate::Heads(self.matrix(&name("gate"), n, width)?)),
+            Some(_) => match self.stacked([&name("q"), &name("gate")], [queries; 2], width)? {
                 Some(both) => (both, Gate::Behind),
                 None => {
                     let gate = self.matrix(&name("gate"), queries, width)?;
-                    (self.matrix(&name("q"), queries, width)?, Gate::Own(gate))
+                    (q()?, Gate::Own(gate))
                 }
             },
         };
@@ -215,6 +221,17 @@ impl<'a> Loader<'a> {
             q_norm: norm("q_norm")?,
             k_norm: norm("k_norm")?,
             out: self.matrix(&name("output"), width, queries)?,
+        })
+    }
+
+    /// The short convolution of layer `l`, whose tensors have their usual names, over `kernel` tokens.
+    pub fn short_conv(&self, l: usize, width: usize, kernel: usize) -> Result<ShortConv> {
+        let name = |s: &str| format!("blk.{l}.shortconv.{s}.weight");
+        Ok(ShortConv {
+            input: self.matrix(&name("in_proj"), 3 * width, width)?,
+            conv: self.vector(&name("conv"), width * kernel)?,
+            kernel,
+            out: self.quantized(&name("out_proj"), width, width)?,
         })
     }
 

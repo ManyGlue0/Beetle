@@ -1120,6 +1120,7 @@ dependencies = [
  "monopoly-deepseek",
  "monopoly-glm",
  "monopoly-inkling",
+ "monopoly-lfm",
  "monopoly-muse",
  "monopoly-qwen35",
  "monopoly-qwen4",
@@ -1163,6 +1164,20 @@ dependencies = [
  "monopoly-cuda",
  "monopoly-nvcc",
  "monopoly-runtime",
+ "monopoly-vision",
+ "serde_json",
+]
+
+[[package]]
+name = "monopoly-lfm"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "monopoly-core",
+ "monopoly-cuda",
+ "monopoly-engine",
+ "monopoly-runtime",
+ "monopoly-testing",
  "monopoly-vision",
  "serde_json",
 ]

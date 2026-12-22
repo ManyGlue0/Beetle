@@ -104,6 +104,7 @@ impl Config {
                 base: float("rope.freq_base").context("no rope base")?,
                 n_rot: size,
                 sections: [0; 4],
+                factors: None,
                 neighbours: false,
             },
             soften: Soften {

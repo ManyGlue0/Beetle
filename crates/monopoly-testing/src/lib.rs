@@ -1,14 +1,18 @@
 //! What the families' tests share: writing small models with random weights, and driving an engine with them.
 
+mod checks;
+
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use half::f16;
 use monopoly_core::sampling::Rng;
-use monopoly_core::{Gguf, Header, Sampling, Value, Writer, codecs};
-use monopoly_engine::{Engine, Network, Options};
+use monopoly_core::{Sampling, Value, Writer, codecs};
+use monopoly_engine::{Engine, Network};
 use monopoly_runtime::{Image, ImageReader, Input, Model, Placed, Row};
+
+pub use checks::{adapters, chunks_and_steps, every_logit, going_back, recorded, streams};
 
 /// A GGUF file in the making.
 pub struct Build {
@@ -178,57 +182,4 @@ pub fn around(reader: &dyn ImageReader, before: &[u32], image: &Image, after: &[
 pub fn ask<N: Network>(e: &mut Engine<N>, stream: usize, prompt: &Input) -> (usize, u32, Vec<f32>) {
     let begun = e.begin(Row { stream, ..GREEDY }, prompt, true, &mut |_| true).unwrap().unwrap();
     (begun.reused, begun.token, e.logits().unwrap())
-}
-
-/// An adapter for all of a model's matrices with layers of their own, of several ranks, against the model with the same
-/// changes in its weights, which `merged` writes: in chunks, token by token, and with two streams at once.
-pub fn adapters<N: Network>(model: &Path, merged: impl Fn(HashMap<String, Vec<f32>>) -> PathBuf) {
-    let header = Header::read(model).unwrap();
-    let matrices = header.tensors.iter().filter(|t| [codecs::F16, codecs::Q8_0].contains(&t.ty.id()));
-    let targets: Vec<_> = matrices
-        .filter(|t| t.name != "token_embd.weight")
-        .zip([5, 16, 40, 100].iter().cycle())
-        .map(|(t, &rank)| (t.name.clone(), t.row_len(), t.n_rows(), rank))
-        .collect();
-    let path = model.with_extension("lora.gguf");
-    let merged = merged(adapter(&path, header.arch().unwrap(), &targets));
-    let load = |file: &Path, lora: Option<&PathBuf>, chunk| {
-        let (context, chunk, drafts, lora) = (Some(512), Some(chunk), Some(0), lora.cloned());
-        let options = Options { context, chunk, drafts, lora, streams: 2, ..Options::default() };
-        Engine::<N>::load(Gguf::open(file).unwrap(), &options, &mut |_, _| {}).unwrap()
-    };
-    let tokens = text(150, 21, 256);
-    let ask = |e: &mut Engine<N>| ask(e, 0, &input(&tokens)).2;
-    let want = ask(&mut load(model, Some(&path), 512));
-    // changed weights are rounded again, which made a difference of up to 0.08
-    let off = apart(&want, &ask(&mut load(&merged, None, 512)));
-    assert!(off < 3.0 * ROUNDING, "in the weights: {off}");
-    let unchanged = apart(&want, &ask(&mut load(model, None, 512)));
-    assert!(unchanged > 6.0 * ROUNDING, "without: {unchanged}");
-    for chunk in [6, 40] {
-        let mut e = load(model, Some(&path), chunk);
-        assert_eq!(e.adapted_by(), Some(path.file_stem().unwrap().to_str().unwrap()));
-        let off = apart(&want, &ask(&mut e));
-        assert!(off < ROUNDING, "chunks of {chunk}: {off}");
-    }
-    let mut e = load(model, Some(&path), 32);
-    tokens.iter().for_each(|&token| e.step(0, token).unwrap());
-    let steps = apart(&want, &e.logits().unwrap());
-    assert!(steps < ROUNDING, "steps: {steps}");
-    // both streams at once, against each on its own
-    let short = [&tokens[..40], &tokens[60..90]];
-    let alone = short.map(|tokens| {
-        let first = begin(&mut e, 0, tokens).1;
-        [vec![first], go_on(&mut e, 0, 8)].concat()
-    });
-    let mut together = [0, 1].map(|s| vec![begin(&mut e, s, short[s]).1]);
-    for _ in 0..8 {
-        let rows = [0, 1].map(|stream| Row { stream, ..GREEDY });
-        e.decode(&rows, &mut |i, token| {
-            together[i].push(token);
-            true
-        })
-        .unwrap();
-    }
-    assert_eq!(together, alone);
 }

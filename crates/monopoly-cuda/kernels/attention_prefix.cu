@@ -196,11 +196,16 @@ MP_ATTN_PREFIX(128, 2)
 MP_ATTN_PREFIX(128, 4)
 MP_ATTN_PREFIX(128, 8)
 MP_ATTN_PREFIX(128, 16)
+MP_ATTN_PREFIX(64, 1)
+MP_ATTN_PREFIX(64, 2)
+MP_ATTN_PREFIX(64, 4)
+MP_ATTN_PREFIX(64, 8)
 
 // Grid (n_head, T), hd threads: token z (position *posp + z) merges its chunks of mp_attn_prefix_HD_G,
-// out[z][h] = attention * sigmoid(gate), if there is one: gate + z g_row + h g_head.
+// out[z][h] = attention * sigmoid(gate), if there is one: gate + z g_row + h g_head, and g_value
+// values on for each of a head's.
 MP_KERNEL void mp_attn_prefix_combine(const float* __restrict__ part, const float* __restrict__ ml, const float* __restrict__ gate, int g_row,
-                                      int g_head, float* __restrict__ out, const int* __restrict__ posp, int n_head, int NS, int CH, int hd,
+                                      int g_head, int g_value, float* __restrict__ out, const int* __restrict__ posp, int n_head, int NS, int CH, int hd,
                                       int window) {
     const int h = blockIdx.x, z = blockIdx.y, i = threadIdx.x;
     const int first = prefix_first(*posp, window), pos = *posp + z;
@@ -215,5 +220,5 @@ MP_KERNEL void mp_attn_prefix_combine(const float* __restrict__ part, const floa
         a += w * part[(o0 + sp) * hd + i];
     }
     const float v = a / L;
-    out[((size_t)z * n_head + h) * hd + i] = gate ? v / (1.0f + expf(-gate[(size_t)z * g_row + (size_t)h * g_head + i])) : v;
+    out[((size_t)z * n_head + h) * hd + i] = gate ? v / (1.0f + expf(-gate[(size_t)z * g_row + (size_t)h * g_head + i * g_value])) : v;
 }

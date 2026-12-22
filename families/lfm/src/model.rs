@@ -1,0 +1,104 @@
+//! The model's tensors on the GPU, and its layers.
+
+use std::sync::Arc;
+
+use anyhow::{Result, ensure};
+use monopoly_core::{Header, Tokenizer};
+use monopoly_cuda::DevBuf;
+use monopoly_cuda::attention::Attention;
+use monopoly_cuda::shortconv::ShortConv;
+use monopoly_engine::{After, FeedForward, Loader, Network, Pass, Trunk};
+use monopoly_runtime::ChatFormat;
+use monopoly_vision::Reader;
+
+use crate::chat::Chat;
+use crate::config::{Config, Mixer};
+
+pub struct Model {
+    cfg: Config,
+    trunk: Trunk,
+    layers: Vec<Layer>,
+}
+
+struct Layer {
+    norm_mixer: DevBuf,
+    mixer: Weights,
+    /// Of the mixer's output, before it is added; LFM3 has it.
+    after_mixer: Option<DevBuf>,
+    norm_ff: DevBuf,
+    ff: FeedForward,
+    after_ff: Option<DevBuf>,
+}
+
+enum Weights {
+    Conv(ShortConv),
+    Attention(Attention),
+}
+
+impl Layer {
+    fn load(loader: &Loader, c: &Config, l: usize) -> Result<Self> {
+        let name = |s: &str| format!("blk.{l}.{s}.weight");
+        let norm = |s: &str| loader.vector(&name(s), c.n_embd);
+        let after = |s: &str| loader.model.tensor(&name(s)).map(|_| norm(s)).transpose();
+        let mixer = match c.mixers[l] {
+            Mixer::Conv => Weights::Conv(loader.short_conv(l, c.n_embd, c.conv)?),
+            Mixer::Attention { kv, .. } => Weights::Attention(loader.attention(l, c.n_embd, c.heads_of(kv))?),
+        };
+        let layer = Self {
+            norm_mixer: norm("attn_norm")?,
+            mixer,
+            after_mixer: after("post_attention_norm")?,
+            norm_ff: norm("ffn_norm")?,
+            ff: loader.feed_forward(l, c.n_embd, c.n_ff)?,
+            after_ff: after("post_ffw_norm")?,
+        };
+        ensure!(layer.after_mixer.is_some() == layer.after_ff.is_some(), "layer {l} has one of two norms after blocks");
+        Ok(layer)
+    }
+}
+
+impl Network for Model {
+    type Config = Config;
+
+    fn load(loader: &Loader, cfg: &Config, progress: &mut dyn FnMut(usize)) -> Result<Self> {
+        let trunk = loader.trunk(cfg.n_vocab, cfg.n_embd, cfg.rms_eps)?;
+        let mut layers = Vec::with_capacity(cfg.mixers.len());
+        for l in 0..cfg.mixers.len() {
+            layers.push(Layer::load(loader, cfg, l)?);
+            progress(l + 1);
+        }
+        Ok(Self { cfg: cfg.clone(), trunk, layers })
+    }
+
+    fn trunk(&self) -> &Trunk {
+        &self.trunk
+    }
+
+    fn layer(&self, p: &Pass<Self>, l: usize) -> Result<()> {
+        let (layer, kept) = (&self.layers[l], &p.state.layers[l]);
+        p.enter(l, &layer.norm_mixer)?;
+        match (&layer.mixer, self.cfg.mixers[l]) {
+            (Weights::Attention(w), Mixer::Attention { kv, window }) => {
+                p.attention(w, self.cfg.heads_of(kv), kept, self.cfg.rope_of(window), p.b.list(1))?
+            }
+            (Weights::Conv(w), _) => p.short_conv(w, kept, p.b.list(0))?,
+            _ => unreachable!("the weights are those of the mixer"),
+        }
+        p.norm(&layer.norm_ff, 0, p.t, self.added(&layer.after_mixer))?;
+        p.feed_forward(&layer.ff, p.b.list(2))
+    }
+
+    fn after(&self, l: usize) -> After<'_> {
+        self.added(&self.layers[l].after_ff)
+    }
+
+    fn chat(model: &Header, tokenizer: Arc<Tokenizer>, images: Option<&Reader>) -> Result<Arc<dyn ChatFormat>> {
+        Ok(Arc::new(Chat::new(model, tokenizer, images.cloned())?))
+    }
+}
+
+impl Model {
+    fn added<'a>(&self, norm: &'a Option<DevBuf>) -> After<'a> {
+        norm.as_ref().map_or(After::Add, |w| After::AddNormed { w, eps: self.cfg.rms_eps })
+    }
+}

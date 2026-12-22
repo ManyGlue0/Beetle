@@ -21,7 +21,7 @@ pub struct Attention {
     pub out: Matrix,
 }
 
-/// What the output is multiplied by, after a sigmoid: a value for each of its own.
+/// What the output is multiplied by, after a sigmoid: a value for each of its own, but for `Heads`.
 pub enum Gate {
     None,
     /// The matrix of the queries has the rows of the gate too: after those of each head,
@@ -29,6 +29,8 @@ pub enum Gate {
     /// or after those of all heads.
     Behind,
     Own(Matrix),
+    /// One value for all of a head's.
+    Heads(Matrix),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -61,6 +63,7 @@ impl Heads {
         let groups: &[usize] = match self.size {
             256 => &[1, 2, 4, 6, 8],
             128 => &[1, 2, 4, 8, 16],
+            64 => &[1, 2, 4, 8],
             size => anyhow::bail!("heads of {size} values are not supported"),
         };
         let supported = self.queries % self.kv == 0 && groups.contains(&self.group());
@@ -149,11 +152,12 @@ pub struct Prefix {
     pub window: usize,
 }
 
-/// Rows of the queries or the gate: `ptr + y * row + head * stride`, in values.
+/// Rows of the queries or the gate: value i of a head is at `ptr + y * row + h * head + i * value`, in values.
 struct HeadRows {
     ptr: u64,
     row: i32,
     head: i32,
+    value: i32,
 }
 
 /// Where the queries and the gate are after their products, for `t` tokens.
@@ -163,12 +167,14 @@ fn layout(w: &Attention, h: Heads, m: &Scratch, t: usize) -> (HeadRows, HeadRows
         ptr: m.q_gate + (at * 4) as u64,
         row: row as i32,
         head: head as i32,
+        value: 1,
     };
     match w.gate {
-        Gate::None => (rows(0, n, size), HeadRows { ptr: 0, row: 0, head: 0 }),
+        Gate::None => (rows(0, n, size), HeadRows { ptr: 0, row: 0, head: 0, value: 0 }),
         Gate::PerHead => (rows(0, 2 * n, 2 * size), rows(size, 2 * n, 2 * size)),
         Gate::Behind => (rows(0, 2 * n, size), rows(n, 2 * n, size)),
         Gate::Own(_) => (rows(0, n, size), rows(t * n, n, size)),
+        Gate::Heads(_) => (rows(0, n, size), HeadRows { value: 0, ..rows(t * n, h.queries, 1) }),
     }
 }
 
@@ -176,7 +182,7 @@ impl Step<'_> {
     /// The products that attention over `x` starts with.
     pub fn attention_in<'a>(&self, w: &'a Attention, h: Heads, m: &Scratch) -> Vec<(&'a Matrix, u64)> {
         let mut products = vec![(&w.q, m.q_gate), (&w.k, m.k), (&w.v, m.v)];
-        if let Gate::Own(gate) = &w.gate {
+        if let Gate::Own(gate) | Gate::Heads(gate) = &w.gate {
             products.push((gate, layout(w, h, m, self.t).1.ptr));
         }
         products
@@ -228,8 +234,8 @@ impl Step<'_> {
         ])?;
         let (_, gate) = layout(w, h, m, t);
         gpu.launch("mp_attn_prefix_combine", (h.queries, t), hd, args![
-            m.partial, m.partial_sums, gate.ptr, gate.row, gate.head, m.out, p.position, h.queries as i32,
-            m.chunks as i32, width as i32, hd as i32, window,
+            m.partial, m.partial_sums, gate.ptr, gate.row, gate.head, gate.value, m.out, p.position,
+            h.queries as i32, m.chunks as i32, width as i32, hd as i32, window,
         ])?;
         self.attention_out(w, h, m, y)
     }
@@ -270,8 +276,8 @@ impl Step<'_> {
         ])?;
         let (_, gate) = layout(w, h, m, self.t);
         self.gpu.launch("mp_attn_combine", (h.queries, self.t), hd, args![
-            m.partial, m.partial_sums, gate.ptr, gate.row, gate.head, m.out, heads, kv, chunks as i32, hd as i32,
-            list, count,
+            m.partial, m.partial_sums, gate.ptr, gate.row, gate.head, gate.value, m.out, heads, kv, chunks as i32,
+            hd as i32, list, count,
         ])?;
         self.attention_out(w, h, m, y)
     }
@@ -294,12 +300,20 @@ pub const MOST_CHUNKS: usize = 64;
 
 /// What the kernels' `rope_at` reads: the frequency of each rotated pair as ggml computes it, then as integers the
 /// position (0 time, 1 height, 2 width) each pair turns with, then a header that says there are no images, and whether
-/// pairs are `neighbours` or half of the rotated values apart.
-pub fn rope_table(base: f32, n_rot: usize, sections: [u32; 4], neighbours: bool) -> Result<Vec<f32>> {
+/// pairs are `neighbours` or half of the rotated values apart. `factors`: what each frequency is divided by, if not empty.
+pub fn rope_table(
+    base: f32,
+    n_rot: usize,
+    sections: [u32; 4],
+    neighbours: bool,
+    factors: &[f32],
+) -> Result<Vec<f32>> {
     let scale = base.powf(-2.0 / n_rot as f32);
     let pairs = n_rot / 2;
     // not powi, which rounds differently
     let mut table: Vec<f32> = (0..pairs).map(|p| scale.powf(p as f32)).collect();
+    ensure!(factors.is_empty() || factors.len() == pairs, "{} factors for {pairs} frequencies", factors.len());
+    table.iter_mut().zip(factors).for_each(|(frequency, factor)| *frequency /= factor);
     let plain = sections.iter().all(|&s| s == 0);
     for p in 0..pairs {
         let section = p % 3;

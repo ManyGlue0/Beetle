@@ -118,94 +118,48 @@ fn text(n: usize, seed: u64) -> Vec<u32> {
     monopoly_testing::text(n, seed, VOCAB).iter().map(|t| t % THINK as u32).collect()
 }
 
-/// A prompt gives the same logits in chunks of any size and token by token, and every token counts.
 #[test]
 fn chunks_and_steps() {
     let _alone = alone();
     for mixed in [false, true] {
-        let mut engines = [3, 8, 50, 512].map(|n| load(mixed, Options { chunk: Some(n), ..Options::default() }));
-        for n in [1, 2, 9, 70, 400] {
-            let tokens = text(n, 1);
-            let e = &mut engines[0];
-            e.reset(0).unwrap();
-            tokens.iter().for_each(|&token| e.step(0, token).unwrap());
-            let steps = e.logits().unwrap();
-            let read = |e: &mut Engine, tokens: &[u32]| {
-                e.reset(0).unwrap();
-                assert!(e.prefill(0, tokens, &mut |_| true).unwrap());
-                e.logits().unwrap()
-            };
-            for e in &mut engines {
-                let apart = apart(&steps, &read(e, &tokens));
-                assert!(apart < ROUNDING, "{n} tokens in chunks, mixed {mixed}: {apart}");
-            }
-            // what is long ago fades
-            for changed in if n < 20 { vec![0, n / 2, n - 1] } else { vec![n - 1] } {
-                let mut other = tokens.clone();
-                other[changed] = (other[changed] + 1) % VOCAB as u32;
-                let apart = apart(&steps, &read(&mut engines[3], &other));
-                assert!(apart > 0.5, "token {changed} of {n} changes the logits by {apart}");
-            }
+        let load = |chunk| load(mixed, Options { chunk: Some(chunk), ..Options::default() });
+        monopoly_testing::chunks_and_steps(load, THINK);
+    }
+}
+
+/// Every token counts, but what is long ago fades.
+#[test]
+fn tokens_count() {
+    let _alone = alone();
+    let mut e = load(false, Options::default());
+    for n in [1, 2, 9] {
+        let tokens = text(n, 1);
+        let want = ask(&mut e, 0, &input(&tokens)).2;
+        for changed in [0, n / 2, n - 1] {
+            let mut other = tokens.clone();
+            other[changed] = (other[changed] + 1) % THINK as u32;
+            let apart = apart(&want, &ask(&mut e, 0, &input(&other)).2);
+            assert!(apart > 0.5, "token {changed} of {n} changes the logits by {apart}");
         }
     }
 }
 
-/// All logits are those after each prefix.
 #[test]
 fn every_logit() {
     let _alone = alone();
-    let mut e = load(false, Options::default());
-    let tokens = text(100, 3);
-    let all = e.prefill_logits(&tokens).unwrap();
-    for n in [1, 64, 65, 100] {
-        e.reset(0).unwrap();
-        e.prefill(0, &tokens[..n], &mut |_| true).unwrap();
-        let apart = apart(&e.logits().unwrap(), &all[(n - 1) * VOCAB..n * VOCAB]);
-        assert!(apart < ROUNDING, "after {n}: {apart}");
-    }
+    monopoly_testing::every_logit(&mut load(false, Options::default()), VOCAB);
 }
 
-/// Recorded steps are the same steps, also when another stream or another prompt comes between them.
 #[test]
 fn recorded() {
     let _alone = alone();
-    let prompt = text(30, 4);
-    let texts = [true, false].map(|record| {
-        let mut e = load(true, Options { record, streams: 2, ..Options::default() });
-        begin(&mut e, 0, &prompt);
-        begin(&mut e, 1, &text(5, 5));
-        let mut out = go_on(&mut e, 0, 10);
-        out.extend(go_on(&mut e, 1, 10));
-        out.extend(go_on(&mut e, 0, 10));
-        (out, e.logits().unwrap())
-    });
-    assert_eq!(texts[0], texts[1]);
+    monopoly_testing::recorded(|record| load(true, Options { record, streams: 2, ..Options::default() }), THINK);
 }
 
-/// Streams write the same together as alone.
 #[test]
 fn streams() {
     let _alone = alone();
-    let prompts = [text(40, 5), text(3, 6), text(70, 7)];
-    let mut e = load(false, Options { streams: 3, ..Options::default() });
-    let alone = [0, 1, 2].map(|s| {
-        let first = begin(&mut e, 0, &prompts[s]).1;
-        let all = [vec![first], go_on(&mut e, 0, 24)].concat();
-        e.reset(0).unwrap();
-        all
-    });
-    let rows = [2, 0, 1].map(|stream| Row { stream, ..GREEDY });
-    let mut together = rows.map(|row| vec![begin(&mut e, row.stream, &prompts[row.stream]).1]);
-    for _ in 0..24 {
-        e.decode(&rows, &mut |i, token| {
-            together[i].push(token);
-            true
-        })
-        .unwrap();
-    }
-    for (row, tokens) in rows.iter().zip(&together) {
-        assert_eq!(tokens, &alone[row.stream], "stream {}", row.stream);
-    }
+    monopoly_testing::streams(&mut load(false, Options { streams: 3, ..Options::default() }), [40, 3, 70], THINK);
 }
 
 /// A stream goes on from its last token or from the copy after its last prompt.
