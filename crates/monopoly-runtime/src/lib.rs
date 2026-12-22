@@ -3,7 +3,9 @@
 mod chat;
 mod image;
 mod model;
+mod tags;
 
 pub use chat::{AnswerParser, ChatFormat, Markers};
 pub use image::{Image, ImageReader, Input, Placed, Prepared};
 pub use model::{Begun, Drafted, Model, Row};
+pub use tags::{CallForm, ParameterTypes, TagParser, parameter_types, parse_value};

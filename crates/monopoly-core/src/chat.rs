@@ -229,6 +229,25 @@ impl Prompt {
     }
 }
 
+/// Tool results in the order of the calls they answer, if every one in the run names one of them.
+pub fn in_call_order(messages: &[Message]) -> Vec<&Message> {
+    let mut out: Vec<&Message> = Vec::with_capacity(messages.len());
+    let mut calls: &[ToolCall] = &[];
+    for run in messages.chunk_by(|a, b| a.role == Role::Tool && b.role == Role::Tool) {
+        let place = |m: &Message| calls.iter().position(|c| m.call_id.is_some() && c.id == m.call_id);
+        let start = out.len();
+        out.extend(run);
+        if run[0].role == Role::Tool {
+            if run.iter().all(|m| place(m).is_some()) {
+                out[start..].sort_by_key(|m| place(m));
+            }
+        } else if run[0].role == Role::Assistant {
+            calls = &run[0].calls;
+        }
+    }
+    out
+}
+
 /// Joins the bytes of tokens into text: a token can end in the middle of a character.
 #[derive(Default)]
 pub struct Utf8Stream(Vec<u8>);
@@ -338,5 +357,18 @@ mod tests {
         // a byte that cannot start a character, then one that waits for the rest
         assert_eq!(s.push(b"\xffb\xc3"), "\u{fffd}b");
         assert_eq!((s.finish(), s.finish()), ("\u{fffd}".into(), String::new()));
+    }
+
+    #[test]
+    fn tool_results_follow_their_calls() {
+        let call = |id: &str| ToolCall { id: Some(id.into()), name: id.into(), arguments: Map::new() };
+        let result = |id: &str| Message { call_id: Some(id.into()), ..Message::new(Role::Tool, id) };
+        let calls = Message { calls: vec![call("1"), call("2")], ..Message::new(Role::Assistant, "") };
+        let order = |ids: [&str; 2]| {
+            let messages = [calls.clone(), result(ids[0]), result(ids[1]), Message::new(Role::User, "x")];
+            in_call_order(&messages).iter().map(|m| m.text.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(order(["2", "1"]), ["", "1", "2", "x"]);
+        assert_eq!(order(["2", "3"]), ["", "2", "3", "x"]);
     }
 }

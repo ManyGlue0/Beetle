@@ -933,6 +933,7 @@ dependencies = [
  "anyhow",
  "half",
  "monopoly-core",
+ "monopoly-cpu",
  "monopoly-cuda",
  "monopoly-nvcc",
  "monopoly-runtime",

@@ -5,11 +5,12 @@
 //! so far, or from that copy: in a chat the last answer often comes back a little different from how it was written.
 
 use anyhow::{Context, Result, ensure};
+use monopoly_core::sampling::sample_allowed;
 use monopoly_cuda::DevBuf;
 use monopoly_runtime::{Begun, Drafted, ImageReader, Input, Model, Placed, Row};
 
 use crate::draft::Rarity;
-use crate::engine::{Engine, Work, choose_allowed};
+use crate::engine::{Engine, Work};
 use crate::pass::Tokens;
 use crate::vision::Span;
 
@@ -188,7 +189,7 @@ impl Engine {
         for (i, row) in rows.iter().enumerate() {
             if let Some(allowed) = row.allowed {
                 let history = &self.streams[row.stream].tokens;
-                chosen[i] = choose_allowed(&mut gpu.read(logits(i), n)?, row.sampling, history, allowed);
+                chosen[i] = sample_allowed(&mut gpu.read(logits(i), n)?, row.sampling, history, allowed);
             }
         }
         for (i, (row, token)) in rows.iter().zip(chosen).enumerate() {

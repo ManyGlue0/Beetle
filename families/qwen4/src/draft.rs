@@ -9,11 +9,12 @@ use std::sync::atomic::{Ordering, fence};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
+use monopoly_core::sampling::sample_allowed;
 use monopoly_cuda::{DevBuf, Gpu, HostBuf, args};
 use monopoly_runtime::Row;
 
 use crate::config::Config;
-use crate::engine::{Engine, Work, choose_allowed};
+use crate::engine::{Engine, Work};
 use crate::pass::{Pass, Tokens};
 use crate::state::{LayerState, Slots, State};
 
@@ -272,7 +273,7 @@ impl Engine {
             // the drafts are from before there was a limit
             let history = &self.streams[s].tokens;
             let mut logits = self.gpu.read(self.short.logits.ptr, self.cfg.n_vocab)?;
-            return Ok((0, choose_allowed(&mut logits, sampling, &history[..history.len() - drafts.len()], allowed)));
+            return Ok((0, sample_allowed(&mut logits, sampling, &history[..history.len() - drafts.len()], allowed)));
         }
         if sampling.is_greedy() {
             let best: Vec<u32> = self.gpu.read(self.short.next.ptr, t)?;

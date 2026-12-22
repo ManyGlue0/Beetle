@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use monopoly_core::codecs;
-use monopoly_core::sampling::{Rng, Sampling, sample};
+use monopoly_core::sampling::{Sampling, sample_allowed};
 use monopoly_core::{Gguf, Tokenizer};
 use monopoly_cuda::sampler::Sampler;
 use monopoly_cuda::{DevBuf, Gpu, Graph, Limits};
@@ -440,7 +440,7 @@ impl Engine {
         if let Some(allowed) = allowed {
             let mut logits = self.logits()?;
             self.staged = None;
-            return Ok(choose_allowed(&mut logits, s, history, allowed));
+            return Ok(sample_allowed(&mut logits, s, history, allowed));
         }
         if s.is_greedy() && s.penalized(history).is_empty() && s.ban.is_none() {
             return self.best();
@@ -460,12 +460,6 @@ impl Engine {
     pub fn wait_ready(&self) {
         self.model.wait_warm();
     }
-}
-
-/// Draw one of the `allowed` tokens after `history`. The outcome depends on the seed and the length of `history`.
-pub(crate) fn choose_allowed(logits: &mut [f32], s: &Sampling, history: &[u32], allowed: &[u32]) -> u32 {
-    let mut rng = Rng::new(s.seed ^ (history.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    sample(logits, s, history, Some(allowed), &mut rng)
 }
 
 impl Engine {

@@ -1,5 +1,5 @@
-//! How the next token is chosen from the logits. The GPU sampler (monopoly-cuda) follows the same rules; this one is its
-//! reference, and it samples under a mask (structured output).
+//! How the next token is chosen from the logits. The GPU sampler (monopoly-cuda) follows the same rules; this one is
+//! its reference, and it samples under a mask (structured output).
 
 use std::collections::BTreeMap;
 
@@ -103,6 +103,13 @@ pub fn sample(logits: &mut [f32], s: &Sampling, history: &[u32], mask: Option<&[
         }
     }
     tokens[tokens.len() - 1].0
+}
+
+/// Draw one of the `allowed` tokens, a bit each. As with the GPU sampler, the outcome depends on the seed and the
+/// length of `history`. Changes `logits`.
+pub fn sample_allowed(logits: &mut [f32], s: &Sampling, history: &[u32], allowed: &[u32]) -> u32 {
+    let mut rng = Rng::new(s.seed ^ (history.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    sample(logits, s, history, Some(allowed), &mut rng)
 }
 
 /// The tokens `sample` chooses from and their probabilities, most likely first.

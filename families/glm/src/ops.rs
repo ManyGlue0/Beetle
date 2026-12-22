@@ -454,12 +454,13 @@ pub fn index_pool(gpu: &Gpu, p: Pools, keys: u64, gates: u64, at: usize, t: usiz
         let args = args![keys, gates, p.ring_keys, p.ring_gates, p.positions, p.pools, at, first, dim, pool];
         gpu.launch("glm_idx_pool", (wide, last - first as usize), 128, args)?;
     }
-    let rest = at.max(last * p.pool);
-    if end > rest {
-        let args = args![keys, gates, p.ring_keys, p.ring_gates, at as i32, rest as i32, end as i32, dim, pool];
-        gpu.launch("glm_idx_ring_store", (wide, end - rest), 128, args)?;
+    // also those of a pool that is complete: its last token may be a draft that is taken back
+    let kept = at.max(end.saturating_sub(p.pool));
+    if end == kept {
+        return Ok(());
     }
-    Ok(())
+    let args = args![keys, gates, p.ring_keys, p.ring_gates, at as i32, kept as i32, end as i32, dim, pool];
+    gpu.launch("glm_idx_ring_store", (wide, end - kept), 128, args)
 }
 
 /// score[t][p] = how much token `at + t` wants pool p, from its queries `q` [t][heads][dim] and their weights.

@@ -75,8 +75,9 @@ pub struct Shape {
 pub struct State {
     pub shape: Shape,
     pub layers: Vec<Memory>,
-    /// With the layer that drafts: the normed states after tokens it has not read yet.
-    pub waiting: Option<PerStream>,
+    /// Up to `SHORT` normed states after the last tokens: of all that the layer that drafts has not read yet, or
+    /// without it of the last one.
+    pub waiting: PerStream,
 }
 
 impl State {
@@ -103,7 +104,7 @@ impl State {
         Ok(Self {
             shape,
             layers: (0..c.n_layer + head as usize).map(layer).collect::<Result<_>>()?,
-            waiting: if head { Some(buffer(SHORT * c.n_embd * F32)?) } else { None },
+            waiting: buffer(SHORT * c.n_embd * F32)?,
         })
     }
 
@@ -123,11 +124,19 @@ impl State {
         let (values, scales) = s.latents.bytes();
         let pools = (s.positions / c.idx_pool + 1 + 2 * c.idx_pool) * c.idx_dim * F32;
         let latent = s.positions * (values + scales) + pools;
-        let waiting = if s.head { SHORT * c.n_embd * F32 } else { 0 };
         s.streams
             * (recurrent * copies * (Self::matrices(c) + Self::convolutions(c))
                 + (layers.len() - recurrent) * latent
-                + waiting)
+                + SHORT * c.n_embd * F32)
+    }
+
+    /// RAM for a copy of what `changing` gives.
+    pub fn copy_bytes(c: &Config, head: bool) -> usize {
+        let layers = &c.is_recurrent[..c.n_layer + head as usize];
+        let recurrent = layers.iter().filter(|&&r| r).count();
+        recurrent * (Self::matrices(c) + Self::convolutions(c))
+            + (layers.len() - recurrent) * 2 * c.idx_pool * c.idx_dim * F32
+            + SHORT * c.n_embd * F32
     }
 
     /// The pieces of a stream's state that later tokens change: an address and a number of bytes each.
@@ -136,7 +145,7 @@ impl State {
             Memory::Delta { state, conv, .. } => [state, conv],
             Memory::Latent { ring_keys, ring_gates, .. } => [ring_keys, ring_gates],
         });
-        pieces.chain(&self.waiting).map(|p| (p.of(stream), p.part)).collect()
+        pieces.chain([&self.waiting]).map(|p| (p.of(stream), p.part)).collect()
     }
 
     /// Take back the token after the one whose state was saved.
