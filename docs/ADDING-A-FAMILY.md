@@ -1,0 +1,207 @@
+# Adding a family
+
+A family is a set of models with the same structure, run by one crate in `families/`. Everything around the forward
+pass is there already: files, tokenizer, planner, server, chat, downloads. A family brings the forward pass, how the
+model writes conversations, and what it needs in memory. Nothing else in the repository changes but five lines.
+
+A model whose `general.architecture` is already in `FAMILIES` (`crates/monopoly-families`) needs none of this: it runs
+by path, and gets a short name with a line in the catalogue ([step 8](#8-a-name-to-download-it-by)).
+
+[DESIGN.md](DESIGN.md) says why things are as they are. The families differ in what they are an example of:
+
+| crate | look there for |
+|---|---|
+| `families/deepseek` | the plainest engine: no recorded graphs, no drafts, everything in the order of the steps below |
+| `families/glm` | experts from the disk with drafts, kernels compiled and linked in two steps |
+| `families/qwen4` | recorded graphs, experts in all three places, images, drafts, parallel requests |
+| `families/inkling` | layers that run several times, separate drafters, LoRA, training |
+
+## 0. Know the model
+
+Before any code, look at a real file:
+
+```
+monopoly dev inspect model.gguf --tensors     # metadata, names, shapes and formats of the tensors
+monopoly dev codecs model.gguf                # every tensor decodes the same on the CPU and the GPU
+monopoly dev tokenize model.gguf text.txt     # fails if the tokenizer is not known yet
+monopoly dev inspect model.gguf --key tokenizer.chat_template
+```
+
+Then find something to compare with: the engine the family comes from, llama.cpp, or the authors' code. Write down its
+logits and its greedy text for a short and for a long prompt first. Without them there is no telling a bug from
+rounding.
+
+**A tokenizer that is not known** is a new entry in `PRE_TOKENIZERS` in `crates/monopoly-core/src/tokenizer.rs`: the
+names `tokenizer.ggml.pre` has, llama.cpp's split patterns for them, and whether a piece that is a token itself is taken
+whole. Only byte-level BPE is there (`tokenizer.ggml.model` = `gpt2`).
+
+**A weight format that is not known** has to be added to `codecs.rs` in `monopoly-core` and to `codecs.cuh` in
+`monopoly-cuda`. `cargo test` compares the two.
+
+## 1. The crate
+
+The workspace takes every folder in `families/` as a member. Copy `Cargo.toml` from `families/deepseek`, without
+`monopoly-store` and `monopoly-cpu` if no experts leave the VRAM. `build.rs` is one line:
+
+| | |
+|---|---|
+| `monopoly_nvcc::build()` | the usual one: fast math, every `kernels/*.cu` a program of its own |
+| `monopoly_nvcc::build_exact()` | without fast math, if the logits have to match an engine that is built so |
+| `monopoly_nvcc::build_linked()` | compile and link apart, which gives large kernels more registers |
+
+It compiles `kernels/*.cu` and writes a `KERNELS` constant, which `lib.rs` includes and opens the GPU with:
+
+```rust
+pub fn gpu(limits: monopoly_cuda::Limits) -> anyhow::Result<monopoly_cuda::Gpu> {
+    monopoly_cuda::Gpu::new(0, KERNELS, limits)
+}
+
+include!(concat!(env!("OUT_DIR"), "/kernels.rs"));
+```
+
+The shared kernels are always loaded too. Kernels are `extern "C" __global__` functions with a prefix of the family's
+own, since all names share one table. They can include the shared `common.cuh`, `codecs.cuh` and `matmul.cuh`.
+
+The files most families have, in the order to write them:
+
+| file | |
+|---|---|
+| `config.rs` | the numbers from the metadata |
+| `weights.rs` | tensors to the GPU |
+| `state.rs` | what a stream remembers, and the buffers of a pass |
+| `kernels/*.cu`, `pass.rs` | tokens through the layers |
+| `engine.rs` | load, plan, read, logits, choose |
+| `stream.rs` | the `Model` trait: prompts, what is reused of them, writing |
+| `chat.rs` | the `ChatFormat` trait |
+| `family.rs` | the `Family` and `Engine` traits |
+
+## 2. Config and weights
+
+`Config::from_gguf(&Header)` reads the numbers with `model.u64(key)` and `f64`, which name a key that is missing. Check
+here what the code takes for granted, such as multiples of 32: a variant of the model then fails with a sentence, not
+with nonsense. It must not need the tensors' data, because `monopoly plan` has only the header.
+
+`Matrix::load(gpu, model, tensor)` in `monopoly_cuda::ops` puts a tensor on the GPU in the file's own format. After each
+layer call `model.release(tensor)` for what was uploaded, or the file stays in RAM. A table that a pass takes a few rows
+from, such as embeddings, can stay in RAM with `Matrix::pin`.
+
+A function that tells how much VRAM the weights take, from the header alone, belongs beside the one that loads them, and
+so for the state and the buffers: the planner needs them.
+
+## 3. The pass
+
+A pass takes some tokens of some streams through all layers. A prompt is a pass per chunk of one stream; writing is a
+pass with one token of each stream that writes. Write one that can do both. A second one, fused and recorded, for single
+tokens can come later if it is worth it.
+
+What `monopoly_cuda` has for it:
+
+| | |
+|---|---|
+| `ops::matvec`, `matvecs` | weights times one token |
+| `ops::matmul` | quantized weights times a batch; `matmul_float` for float weights |
+| `ops::Q8`, `Q8Buf` | activations as 8-bit integers, 32 to a scale, which all quantized weights are multiplied with |
+| `ops::gather_rows` | rows of a table, such as embeddings |
+| `ops::experts`, `matmul_experts`, `GroupBuf` | routed experts of one token, and of a batch |
+| `sampler::Sampler` | `greedy` and `draw`, on the GPU |
+| `Gpu::launch(name, grid, block, args![..])` | any kernel; the number and sizes of the arguments are checked |
+| `Gpu::record`, `replay` | a pass as one CUDA graph; nothing in it may allocate, read or write from the host |
+| `PerStream` | a buffer with a part for each stream |
+
+Norms, attention and what else a model has of its own are the family's kernels. If another family has the same one, move
+it to `monopoly-cuda` instead of copying it.
+
+What has cost time before:
+
+- Quantized products read `Q8` activations, float ones read the f32 values. A file can mix both in one layer.
+- `Gpu::alloc` clears memory, in order with the launches.
+- Fast math changes the last bit. Where activations are rounded to 8 bits afterwards, that shows in the logits.
+- Leave some 800 MiB of VRAM free. Windows moves memory out to RAM before the GPU is full, and everything gets slow
+  without an error.
+- `monopoly bench <model> --profile` lists the time of each kernel.
+
+## 4. The engine and the planner
+
+`Family::plan` answers from a `Header`, before anything is loaded, and `load` uses the same function. It fills in a
+`Footprint` (`crates/monopoly-runtime/src/plan.rs`) and calls `footprint.plan(&wishes, free)`:
+
+- `rest(context, chunk, head)`: the bytes of VRAM of everything but the routed experts: weights, state, buffers.
+- `experts`: the bytes of the routed experts of each layer. A dense model has none.
+- `places`: where the family can have them: `Gpu`, `Cpu`, `Disk`.
+- `chunks`: how many tokens of a prompt to process at once, and a smaller number for when room is short.
+- `longest`: the most tokens a context can have.
+
+The plan says how long a context there is room for, what chunk to take, and where each layer's experts go.
+
+`load` then opens the GPU with a budget (`Limits`), plans, loads weights and allocates everything a pass needs. Nothing
+is allocated later.
+
+## 5. Streams
+
+`Model` (`crates/monopoly-runtime/src/model.rs`) is what the server and the terminal use. A stream is a sequence of
+tokens with a state of its own. `begin` makes a prompt the sequence of a stream, reading only what is new, and chooses
+the token after it. `decode` reads the last chosen token of several streams and chooses the next ones.
+
+What to get right:
+
+- The token that `begin` or `decode` returned has not been read yet. The stream keeps it, and the next `decode` reads it.
+- `reusable` must tell what `begin` would do, since the server chooses a stream by it.
+- After a prompt whose start is known, the logits after the last token are needed even if every token of it is.
+- What only grows by position, such as a KV cache, can be cut back to any length. Recurrent state and windows cannot:
+  after a prompt with `keep`, store a copy to come back to.
+- When a pass fails halfway, forget the stream. Some layers have read a token that others have not.
+- If `reading` returns false, stop and return `None`. The tokens read so far stay valid.
+- A grammar gives `row.allowed`, a bit for each token. `sample_allowed` in `monopoly-core` chooses with it.
+
+## 6. The chat format
+
+`ChatFormat` (`crates/monopoly-runtime/src/chat.rs`) writes prompts and reads answers. The model's own chat template is
+the reference: render some conversations with it (a system message, tools, a tool's answer, several turns, reasoning on
+and off), and compare with `monopoly dev render`.
+
+- Build a prompt with `Prompt::format` for the template's text and `Prompt::words` for what people wrote. Only the first
+  can contain special tokens, so nobody can write one into a message.
+- `Markers` are the tokens around reasoning and tool calls. The server uses them to limit reasoning and for grammars.
+- `next_turn` is what follows an answer the model has just written. Together with the tokens it wrote it must read like
+  what the template gives, or the prompt cache has nothing to reuse.
+- `TagParser` in `tags.rs` reads answers with `<think>` and tool calls in XML.
+
+## 7. The family
+
+`Family` has the name, the architectures, `plan`, `load` and `chat`. `options` lists the flags it knows of those that
+not every family has; all others are refused with an error, so list only what works. Flags every family gets, such as
+`--draft`, it has to refuse itself if they mean nothing to it. `Engine` is mostly getters; `all_logits` and
+`last_logits` are for `monopoly dev` and for tests.
+
+To make it known:
+
+1. `Cargo.toml` of the workspace: the crate among `[workspace.dependencies]`.
+2. `crates/monopoly-families/Cargo.toml`: the dependency.
+3. `crates/monopoly-families/src/lib.rs`: a line in `FAMILIES`.
+
+## 8. A name to download it by
+
+4. A line in `CATALOGUE` in `crates/monopoly-hub/src/catalogue.rs`: the short name, the repository on Hugging Face, what
+   the names of the files start with, the quantization to take by default, and the image encoder's file.
+5. The family in the README's table.
+
+`monopoly pull <name> --dry-run` shows what it would download.
+
+## 9. Tests
+
+In the order in which they help:
+
+1. **Kernels** against a plain Rust version of the same sums, on random data (`families/deepseek/tests/kernels.rs`).
+2. **The engine against itself**, on a small model with random weights that the test writes with
+   `monopoly_core::Writer` (`families/deepseek/tests/engine.rs`). A prompt in one chunk, in several and token by token;
+   several streams together and each alone; a prompt after another one with the same start; drafts and none. All must
+   give the same tokens, and logits that differ by rounding only.
+3. **The real model against the reference**: `monopoly dev logits model.gguf text.txt out` writes the logits after each
+   token as `.npy`, with `--steps` token by token. Compare the top token, and the largest and the mean difference. A
+   long prompt finds what a short one does not, such as windows and positions beyond the first chunk.
+4. **Greedy text** of a few hundred tokens: `monopoly run model.gguf "..." -n 300 --temperature 0`. Where it leaves the
+   reference's, the two best logits have to be close.
+5. **The programs**: `chat` over several turns, `serve` with tools, JSON output and `--parallel`.
+
+Tests 1 and 2 run with `cargo test` and need a GPU but no files. Speeds and differences measured with 3 and 4 go into
+[PORTS.md](PORTS.md).

@@ -196,7 +196,7 @@ GLM-SSD's benchmark suite, which locks budgets and requires identical tokens bet
    disk, so the speed of the reads is not known.
 6. **Inkling 2.** With the DFlash2 and DSpark drafters, images, LoRA and training. Done; InklingEngine can be archived.
 7. **DeepSeek V4 Flash.** Host side rewritten in Rust. Done; DeepSeek-SSD can be archived.
-8. **A small dense model**, written from the "adding a family" guide alone, to test that the guide and the core hold up.
+8. **A small dense model**, written from the [guide](ADDING-A-FAMILY.md) alone, to test that the guide and the core hold up.
 
 ## Risks
 
