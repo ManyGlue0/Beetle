@@ -3,6 +3,7 @@ mod generate;
 mod npy;
 
 use std::collections::BTreeMap;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -77,6 +78,15 @@ enum Command {
         /// Time every kernel instead, with the first prompt
         #[arg(long)]
         profile: bool,
+    },
+    /// Copy the experts of a model that is read from the disk while it runs into one file beside it, from which they
+    /// load faster
+    Pack {
+        /// A GGUF file; any part of a split one
+        model: PathBuf,
+        /// Where to write them; only a file beside the model is found when it is loaded
+        #[arg(short)]
+        output: Option<PathBuf>,
     },
     /// Tools for working on Monopoly itself
     #[command(subcommand)]
@@ -341,6 +351,7 @@ fn main() -> Result<()> {
             }
             generate::bench(&mut *engine, &prompts, n, runs as usize)
         }
+        Command::Pack { model, output } => pack(&model, output),
         Command::Dev(command) => dev(command),
     }
 }
@@ -364,6 +375,38 @@ fn serve(load: &Load, parallel: usize, args: ServerArgs, sampling: &SamplingArgs
     println!("listening on http://{}/v1, Ctrl+C ends the server", server.address()?);
     server.run(&mut *engine, format, tokenizer)?;
     engine.remember()
+}
+
+fn pack(model: &Path, output: Option<PathBuf>) -> Result<()> {
+    let model = Header::read(model)?;
+    let family = monopoly_families::of(&model)?;
+    let Some(names) = family.streamed() else {
+        bail!("{} models are loaded whole, so packing their experts gains nothing", family.name())
+    };
+    let layers = monopoly_store::layers(&model, names)?;
+    if output.is_none()
+        && let Some(packed) = monopoly_store::find(&model, &layers)?
+    {
+        println!("the experts are already packed, in {}", packed.path.display());
+        return Ok(());
+    }
+    let path = output.unwrap_or_else(|| monopoly_store::packed_path(&model.paths[0]));
+    ensure!(!path.exists(), "{} exists already", path.display());
+    let (start, shown) = (Instant::now(), std::io::stderr().is_terminal());
+    let gib = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+    let mut size = 0;
+    let result = monopoly_store::pack(&model, &layers, &path, |done, all| {
+        size = all;
+        if shown {
+            eprint!("\r{:.1} of {:.1} GiB ", gib(done), gib(all));
+        }
+    });
+    if shown {
+        eprint!("\r{:30}\r", "");
+    }
+    result?;
+    println!("{}: {:.1} GiB in {:.0} s", path.display(), gib(size), start.elapsed().as_secs_f64());
+    Ok(())
 }
 
 /// The name of a model's file, without the number of its part.

@@ -20,4 +20,5 @@ monopoly-cuda.workspace = true
 monopoly-families.workspace = true
 monopoly-runtime.workspace = true
 monopoly-server.workspace = true
+monopoly-store.workspace = true
 serde_json.workspace = true

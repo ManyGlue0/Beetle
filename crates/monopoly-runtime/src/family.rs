@@ -19,6 +19,12 @@ pub trait Family: Sync {
     /// The options below that it knows, of those that not every family does.
     fn options(&self) -> &[&str];
 
+    /// The names of the tensors with the gate, up and down matrices of all experts of a layer, if the family reads
+    /// single experts from the disk.
+    fn streamed(&self) -> Option<[&str; 3]> {
+        None
+    }
+
     /// `progress` is called with what is being loaded, how much of it is done and how much there is. The options are
     /// ones it knows.
     fn load(

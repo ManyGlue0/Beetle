@@ -150,7 +150,7 @@ monopoly serve qwen4-35b --parallel 4
 monopoly run   qwen4-35b "The three largest moons of Jupiter are" -n 64
 monopoly bench qwen4-35b
 monopoly train inkling-2-mini data.jsonl
-monopoly list | plan <model> | repack <model>
+monopoly list | plan <model> | pack <model>
 ```
 
 - `<model>` is a catalogue name, a folder or a `.gguf` file. The family always comes from the file's metadata, so an

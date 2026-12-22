@@ -893,6 +893,7 @@ dependencies = [
  "monopoly-families",
  "monopoly-runtime",
  "monopoly-server",
+ "monopoly-store",
  "serde_json",
 ]
 

@@ -11,6 +11,7 @@ use crate::chat::Chat;
 use crate::config::ARCHITECTURE;
 use crate::pass::Routing;
 use crate::state::LatentFormat;
+use crate::weights::EXPERTS;
 use crate::{Engine, Options};
 
 /// The file beside a model with the experts that were used.
@@ -29,6 +30,10 @@ impl Family for Glm {
 
     fn options(&self) -> &[&str] {
         &["kv", "sweep", "ram", "margin", "forget", "repeatable"]
+    }
+
+    fn streamed(&self) -> Option<[&str; 3]> {
+        Some(EXPERTS)
     }
 
     fn load(

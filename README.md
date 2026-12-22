@@ -41,6 +41,8 @@ lists the options, with those that only some families have apart.
 
 GLM's experts are kept where they are used most: in VRAM, in RAM (`--ram` GiB) or on the SSD. Which ones those are is
 noted in `hot-experts.txt` beside the model, so that the next run starts with them; `--forget` leaves the file alone.
+`monopoly pack model.gguf` copies all experts into one file beside the model, once: each then takes one read instead of
+three. It takes as much room as the experts do in the model, 89 GiB for GLM-5.3-Flash.
 
 `--images` loads the image encoder, an `mmproj-*.gguf` in the model's folder or the one above, or the file named with
 `--images=FILE`. In `chat`, `/image FILE` then shows the model a picture.
