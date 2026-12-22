@@ -15,7 +15,7 @@ use monopoly_runtime::{Begun, ChatFormat, Drafted, Input, Model, Pace, Rarity, R
 
 use crate::draft::PassRows;
 use crate::engine::{Engine, Work};
-use crate::network::{Network, Vision};
+use crate::network::Network;
 use crate::pass::Tokens;
 
 /// How far from the end of a prompt the reasoning can start: what an answer without any begins with is longer.
@@ -56,7 +56,7 @@ impl<N: Network> Engine<N> {
         state.tokens.clear();
         (state.next, state.copied, state.written) = (None, 0, 0);
         if !std::mem::take(&mut state.images).is_empty() {
-            N::Vision::place(&self.gpu, &self.state, stream, &[])?;
+            N::place_images(&self.gpu, &self.state, stream, &[])?;
         }
         self.leave_step();
         // positions not written yet are never read, so only the recurrent state is cleared
@@ -164,7 +164,7 @@ impl<N: Network> Engine<N> {
         let reused = self.rewind(s, prompt)?;
         let images: Vec<Span> = prompt.spans().collect();
         if self.streams[s].images != images {
-            N::Vision::place(&self.gpu, &self.state, s, &images)?;
+            N::place_images(&self.gpu, &self.state, s, &images)?;
             self.streams[s].images = images;
         }
         if reused < prompt.len() {

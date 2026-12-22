@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use monopoly_core::{Gguf, Value};
 use monopoly_muse::{Engine, Options};
 use monopoly_runtime::{Model, Row};
-use monopoly_testing::{Build, GREEDY, ROUNDING, alone, apart, begin, go_on, input};
+use monopoly_testing::{Build, GREEDY, ROUNDING, alone, apart, around, ask, begin, go_on, input, picture};
 
 const D: usize = 384;
 const HEADS: usize = 4;
@@ -16,6 +16,8 @@ const FF: usize = 640;
 const LAYERS: usize = 5;
 const VOCAB: usize = 288;
 const WINDOW: usize = 40;
+/// The token for a part of an image.
+const IMAGE: usize = 280;
 /// Rows of the drafter's blocks.
 const BLOCK: usize = 8;
 
@@ -51,7 +53,7 @@ fn write(mixed: bool) -> PathBuf {
     ] {
         b.float(&format!("muse-glimmer.{key}"), v);
     }
-    b.vocabulary("inkling2", VOCAB, &[]);
+    b.vocabulary("inkling2", VOCAB, &[(IMAGE, "<|patch|>")]);
 
     b.matrix("token_embd.weight", D, VOCAB, false);
     b.matrix("output.weight", D, VOCAB, false);
@@ -299,4 +301,34 @@ fn limits() {
     assert!(none(Options { drafts: Some(BLOCK), drafter: Some(drafter()), ..Options::default() }));
     assert!(none(Options { drafter: Some(model(false)), ..Options::default() }));
     assert!(none(Options { context: Some(5000), ..Options::default() }));
+}
+
+/// Images over several chunks and in several streams, with a drafter too.
+#[test]
+fn images() {
+    let _alone = alone();
+    let encoder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("small-muse-vision.gguf");
+    monopoly_vision::tiny::write(&encoder, &monopoly_vision::tiny::MUSE, D).unwrap();
+    let load = |chunk, streams, drafter| {
+        let images = Some(encoder.clone());
+        load(false, Options { images, chunk: Some(chunk), streams, drafter, ..Options::default() })
+    };
+    let spare = load(64, 1, None);
+    let reader = spare.images().unwrap();
+    let words: Vec<u32> = text(60, 13).into_iter().filter(|&t| t != IMAGE as u32).collect();
+    let [one, other] =
+        [1, 2].map(|seed| around(reader, &words[..30], &picture(140, 196, seed), &words[30..]));
+    assert_eq!(one.len(), words.len() + 5 * 7);
+
+    let mut e = load(64, 2, None);
+    let (_, first, want) = ask(&mut e, 0, &one);
+    let (_, _, differs) = ask(&mut e, 1, &other);
+    assert!(apart(&want, &differs) > 2.0 * ROUNDING);
+    let written = [vec![first], go_on(&mut e, 0, 5)].concat();
+    assert!(apart(&want, &ask(&mut load(33, 1, None), 0, &one).2) < ROUNDING);
+    // the same again is known
+    assert_eq!(e.reusable(1, &other), other.len());
+    let mut drafting = load(64, 1, Some(drafter()));
+    assert_eq!(ask(&mut drafting, 0, &one).1, first);
+    assert_eq!(go_on(&mut drafting, 0, 5), written[1..]);
 }

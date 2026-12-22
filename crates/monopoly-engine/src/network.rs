@@ -1,13 +1,13 @@
 //! What a family brings.
 
-use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
 use monopoly_core::{Header, Tokenizer};
 use monopoly_cuda::kv::KvFormats;
 use monopoly_cuda::{Gpu, Limits};
-use monopoly_runtime::{ChatFormat, ImageReader, ImageRows, Placed, Span};
+use monopoly_runtime::{ChatFormat, Span};
+use monopoly_vision::Reader;
 
 use crate::draft::Drafter;
 use crate::load::{Loader, Trunk};
@@ -100,10 +100,14 @@ pub struct DrafterShape {
 /// A model on the GPU.
 pub trait Network: Sized + 'static {
     type Config: Config;
-    type Vision: Vision;
+
+    /// The token that stands for a part of an image, if the family takes any.
+    const IMAGE: Option<&str> = None;
 
     /// The first GPU, with every kernel the family uses.
-    fn gpu(limits: Limits) -> Result<Gpu>;
+    fn gpu(limits: Limits) -> Result<Gpu> {
+        crate::gpu(limits)
+    }
 
     /// `progress` is called with the number of layers loaded.
     fn load(loader: &Loader, cfg: &Self::Config, progress: &mut dyn FnMut(usize)) -> Result<Self>;
@@ -118,7 +122,13 @@ pub trait Network: Sized + 'static {
         After::Add
     }
 
-    fn chat(model: &Header, tokenizer: Arc<Tokenizer>, vision: Option<&Self::Vision>) -> Result<Arc<dyn ChatFormat>>;
+    /// `images` tells how the model's encoder reads images, if it is loaded.
+    fn chat(model: &Header, tokenizer: Arc<Tokenizer>, images: Option<&Reader>) -> Result<Arc<dyn ChatFormat>>;
+
+    /// Say where the images of a stream are, if the model's positions depend on it.
+    fn place_images(_gpu: &Gpu, _state: &State, _stream: usize, _images: &[Span]) -> Result<()> {
+        Ok(())
+    }
 
     /// What can draft for a model with these options, if anything can.
     fn drafter_shape(_model: &Header, _cfg: &Self::Config, _options: &Options) -> Result<Option<DrafterShape>> {
@@ -128,44 +138,5 @@ pub trait Network: Sized + 'static {
     /// The drafter of that shape.
     fn drafter(_loader: &Loader, _cfg: &Self::Config, _options: &Options) -> Result<Box<dyn Drafter<Self>>> {
         bail!("this family has no drafters")
-    }
-}
-
-/// The part of a model that turns images into rows of embeddings.
-pub trait Vision: Sized {
-    fn load(gpu: &Gpu, path: &Path, tokenizer: &Tokenizer, shape: &Shape) -> Result<Self>;
-
-    /// About how much VRAM the file's encoder takes.
-    fn vram_bytes(path: &Path) -> Result<usize>;
-
-    fn reader(&self) -> &dyn ImageReader;
-
-    /// The rows of the images that are not wholly within the first `known` tokens.
-    fn encode_new(&self, gpu: &Gpu, images: &[Placed], known: usize) -> Result<Vec<ImageRows>>;
-
-    /// Say where the images of a stream are, if the model's positions depend on it.
-    fn place(_gpu: &Gpu, _state: &State, _stream: usize, _images: &[Span]) -> Result<()> {
-        Ok(())
-    }
-}
-
-/// For families without images.
-pub enum NoVision {}
-
-impl Vision for NoVision {
-    fn load(_: &Gpu, _: &Path, _: &Tokenizer, _: &Shape) -> Result<Self> {
-        bail!("this family takes no images")
-    }
-
-    fn vram_bytes(_: &Path) -> Result<usize> {
-        bail!("this family takes no images")
-    }
-
-    fn reader(&self) -> &dyn ImageReader {
-        match *self {}
-    }
-
-    fn encode_new(&self, _: &Gpu, _: &[Placed], _: usize) -> Result<Vec<ImageRows>> {
-        match *self {}
     }
 }

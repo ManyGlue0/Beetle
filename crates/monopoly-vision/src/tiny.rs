@@ -7,27 +7,46 @@ use monopoly_core::codecs::{BF16, F32, random_rows};
 use monopoly_core::sampling::Rng;
 use monopoly_core::{Value, Writer};
 
-/// Values and heads of the encoder, and the values between the matrices of its MLPs.
-pub const SIZE: (usize, usize, usize) = (128, 2, 200);
-pub const LAYERS: usize = 2;
-/// Places along a side of its grid.
-pub const GRID: usize = 5;
+/// An encoder's name in the file and its dimensions.
+#[derive(Clone, Copy)]
+pub struct Tiny {
+    pub name: &'static str,
+    pub d: usize,
+    pub heads: usize,
+    /// Values between the matrices of an MLP.
+    pub hidden: usize,
+    pub layers: usize,
+    /// Places along a side of the grid of learned embeddings.
+    pub grid: usize,
+    /// Pixels along a side of a patch.
+    pub patch: usize,
+}
 
-/// Write the encoder for a text model with embeddings of `width` values.
-pub fn write(path: &Path, width: usize) -> Result<()> {
+pub const QWEN3: Tiny =
+    Tiny { name: "qwen3vl_merger", d: 128, heads: 2, hidden: 200, layers: 2, grid: 5, patch: 16 };
+pub const MUSE: Tiny =
+    Tiny { name: "muse-glimmer-1.5", d: 192, heads: 2, hidden: 280, layers: 6, grid: 4, patch: 14 };
+
+pub const INKLING: Tiny =
+    Tiny { name: "inkling2v", d: 128, heads: 2, hidden: 256, layers: 2, grid: 4, patch: 20 };
+
+/// Write an encoder for a text model with embeddings of `width` values.
+pub fn write(path: &Path, tiny: &Tiny, width: usize) -> Result<()> {
     let mut file = Writer::default();
-    let (d, heads, hidden) = SIZE;
+    let &Tiny { name, d, heads, hidden, layers, grid, patch } = tiny;
+    let [muse, qwen, inkling] = [MUSE, QWEN3, INKLING].map(|t| t.name == name);
+    let area = 4 * patch * patch;
     file.kv("general.architecture", Value::Str("clip".into()));
-    file.kv("clip.projector_type", Value::Str("qwen3vl_merger".into()));
+    file.kv("clip.projector_type", Value::Str(name.into()));
     let numbers = [
         ("embedding_length", d),
         ("attention.head_count", heads),
         ("feed_forward_length", hidden),
-        ("block_count", LAYERS),
-        ("patch_size", 16),
+        ("block_count", layers),
+        ("patch_size", patch),
         ("spatial_merge_size", 2),
-        ("image_min_pixels", 4 * 32 * 32),
-        ("image_max_pixels", 64 * 32 * 32),
+        ("image_min_pixels", 4 * area),
+        ("image_max_pixels", 64 * area),
     ];
     for (key, value) in numbers {
         file.kv(format!("clip.vision.{key}"), Value::U32(value as u32));
@@ -49,27 +68,60 @@ pub fn write(path: &Path, width: usize) -> Result<()> {
     };
     let block = |l: usize| {
         let name = move |s: &str| format!("v.blk.{l}.{s}");
-        [
-            (name("attn_qkv"), BF16, d, 3 * d),
+        let attention = match qwen {
+            false => ["attn_q", "attn_k", "attn_v"].map(|s| (name(s), BF16, d, d)).to_vec(),
+            true => vec![(name("attn_qkv"), BF16, d, 3 * d)],
+        };
+        let others = [
             (name("attn_out"), BF16, d, d),
             (name("ffn_up"), BF16, d, hidden),
             (name("ffn_down"), BF16, hidden, d),
-        ]
+        ];
+        attention.into_iter().chain(others)
     };
-    let mut linear = vec![
-        ("v.patch_embd".to_owned(), F32, 3 * 16 * 16, d),
-        ("mm.0".to_owned(), BF16, 4 * d, 4 * d),
-        ("mm.2".to_owned(), F32, 4 * d, width),
-    ];
-    linear.extend((0..LAYERS).flat_map(block));
+    let pixels = 3 * patch * patch;
+    let mut linear: Vec<_> = (0..layers).flat_map(block).collect();
+    // without biases
+    let mut plain = vec![("v.patch_embd".to_owned(), F32, pixels, d)];
+    if muse {
+        plain.push(("mm.0".to_owned(), BF16, 4 * d, 3 * d));
+        plain.push(("mm.1".to_owned(), BF16, 3 * d, 2 * d));
+        plain.push(("mm.2".to_owned(), BF16, 2 * d, width));
+    } else if inkling {
+        plain.push(("mm.1".to_owned(), F32, 4 * d, 4 * d));
+        plain.push(("mm.2".to_owned(), F32, 4 * d, width));
+    } else {
+        linear.push(("mm.0".to_owned(), BF16, 4 * d, 4 * d));
+        linear.push(("mm.2".to_owned(), F32, 4 * d, width));
+        linear.append(&mut plain);
+    }
+    for (name, fmt, k, n) in &plain {
+        matrix(&mut file, &format!("{name}.weight"), *fmt, *k, *n);
+    }
     for (name, fmt, k, n) in linear {
         matrix(&mut file, &format!("{name}.weight"), fmt, k, n);
         vector(&mut file, format!("{name}.bias"), n, 0.0);
     }
-    matrix(&mut file, "v.patch_embd.weight.1", F32, 3 * 16 * 16, d);
-    matrix(&mut file, "v.position_embd.weight", F32, d, GRID * GRID);
-    let norms = (0..LAYERS).flat_map(|l| [format!("v.blk.{l}.ln1"), format!("v.blk.{l}.ln2")]);
-    for norm in norms.chain(["v.post_ln".to_owned()]) {
+    if !inkling {
+        matrix(&mut file, "v.patch_embd.weight.1", F32, pixels, d);
+    }
+    matrix(&mut file, "v.position_embd.weight", F32, d, grid * grid);
+    let mut norms: Vec<_> = (0..layers).flat_map(|l| [format!("v.blk.{l}.ln1"), format!("v.blk.{l}.ln2")]).collect();
+    if !inkling {
+        norms.push("v.post_ln".to_owned());
+    }
+    if !qwen {
+        norms.push("v.pre_ln".to_owned());
+    }
+    if inkling {
+        vector(&mut file, "v.class_embd".to_owned(), d, 0.0);
+        vector(&mut file, "v.class_position_embd.weight".to_owned(), d, 0.0);
+        for l in 0..layers {
+            vector(&mut file, format!("v.blk.{l}.ls1.weight"), d, 0.5);
+            vector(&mut file, format!("v.blk.{l}.ls2.weight"), d, 0.7);
+        }
+    }
+    for norm in norms {
         vector(&mut file, format!("{norm}.weight"), d, 1.0);
         vector(&mut file, format!("{norm}.bias"), d, 0.0);
     }

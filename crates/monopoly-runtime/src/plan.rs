@@ -8,7 +8,7 @@ const CONTEXT: usize = 32768;
 /// Contexts are whole multiples of this when they are as long as fits.
 const CONTEXT_STEP: usize = 4096;
 /// RAM to leave to the system and to other programs.
-const SPARE_RAM: usize = 2 << 30;
+pub const SPARE_RAM: usize = 2 << 30;
 /// The same when experts from the disk may take all the rest.
 const SPARE_BESIDE_DISK: usize = 4 << 30;
 
@@ -80,6 +80,8 @@ pub struct Plan {
     pub in_ram: usize,
     /// Bytes of VRAM and of RAM for the experts that are on the disk.
     pub cache: [usize; 2],
+    /// Bytes of the image encoder's weights, if they stay in RAM.
+    pub encoder_in_ram: usize,
 }
 
 impl Footprint<'_> {
@@ -189,7 +191,7 @@ impl Footprint<'_> {
         } else {
             [0; 2]
         };
-        Ok(Plan { context, chunk, head, rest, in_vram, in_ram, cache, places })
+        Ok(Plan { context, chunk, head, rest, in_vram, in_ram, cache, places, encoder_in_ram: 0 })
     }
 }
 

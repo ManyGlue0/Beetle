@@ -1,35 +1,88 @@
-// The image encoder (mmproj): a Qwen3-VL ViT. Patches are kept in the merger's order: the 2 x 2 patches of each
-// merged token are consecutive (row r: merged token r / 4 in raster order over a grid of wp / 2 columns, then
-// (dy, dx) = ((r % 4) / 2, r % 2)), so the final merge is a plain reshape of 4 rows into one.
+// Vision transformers. Rows between the kernels are f16, but for the sums that every block adds to, which are f32;
+// matrices are f16 rows of K values, K a multiple of 32. A row belongs to the patch whose (y, x) in the grid `at`
+// tells; the 2 x 2 patches of a token follow each other, so that the final merge is a plain reshape of 4 rows into one.
 #include "common.cuh"
 
-// patch coordinates (y, x) of row r for wp patches per row
-__device__ __forceinline__ void vit_yx(int r, int wp, int& y, int& x) {
-    const int blk = r >> 2, gw = wp >> 1;
-    y = (blk / gw) * 2 + ((r >> 1) & 1);
-    x = (blk % gw) * 2 + (r & 1);
+namespace {
+__device__ __forceinline__ void mma_f16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    // Turing: k 0..7 (a0, a1, b0) then k 8..15 (a2, a3, b1)
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(b0));
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[2]), "r"(a[3]), "r"(b1));
+#endif
+}
+__device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], const void* p) {
+    const unsigned s = static_cast<unsigned>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
+}
+__device__ __forceinline__ void ldsm_x4_t(uint32_t (&r)[4], const void* p) {
+    const unsigned s = static_cast<unsigned>(__cvta_generic_to_shared(p));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
+}
+__device__ __forceinline__ uint32_t pack2(float a, float b) {
+    const __half2 h = __floats2half2_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+__device__ __forceinline__ void cp_async16(void* smem, const void* gmem, bool pred) {
+#if __CUDA_ARCH__ >= 800
+    const unsigned s = static_cast<unsigned>(__cvta_generic_to_shared(smem));
+    const int n = pred ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(s), "l"(gmem), "r"(n));
+#else
+    *reinterpret_cast<uint4*>(smem) = pred ? *reinterpret_cast<const uint4*>(gmem) : make_uint4(0, 0, 0, 0);
+#endif
+}
+__device__ __forceinline__ void cp_commit() {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;");
+#endif
+}
+template <int N>
+__device__ __forceinline__ void cp_wait() {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;" ::"n"(N));
+#endif
 }
 
-// pix [3][H][W] (normalized) -> rows of 3 * ps * ps values (channel, ky, kx; kx fastest: the conv weight's layout).
-// Grid N patches, 256 threads.
-MP_KERNEL void vit_patch(const float* __restrict__ pix, int W, int H, int ps, float* __restrict__ out) {
-    const int r = blockIdx.x, kk = ps * ps, n = 3 * kk;
-    int py, px;
-    vit_yx(r, W / ps, py, px);
-    for (int j = threadIdx.x; j < n; j += blockDim.x) {
+__device__ __forceinline__ float gelu_tanh(float x) {
+    return 0.5f * x * (1.0f + tanhf(0.7978845608028654f * (x + 0.044715f * x * x * x)));
+}
+__device__ __forceinline__ float gelu(float x) { return 0.5f * x * (1.0f + erff(x * 0.7071067811865476f)); }
+
+enum Mode { HALVES, GELU, GELU_TANH, ADD, FLOATS };
+}  // namespace
+
+// pix [3][H][W] (normalized) -> rows of 3 * ps * ps values (channel, ky, kx; kx fastest: the conv weight's layout) and
+// zeros up to ld. Grid N patches, 256 threads.
+MP_KERNEL void vit_patch(const float* __restrict__ pix, int W, int H, int ps, const int2* __restrict__ at, __half* __restrict__ out, int ld) {
+    const int r = blockIdx.x, kk = ps * ps, n = 3 * kk, py = at[r].x, px = at[r].y;
+    for (int j = threadIdx.x; j < ld; j += blockDim.x) {
         const int c = j / kk, ky = (j % kk) / ps, kx = j % ps;
-        out[(size_t)r * n + j] = pix[((size_t)c * H + py * ps + ky) * W + px * ps + kx];
+        const float v = j < n ? pix[((size_t)c * H + py * ps + ky) * W + px * ps + kx] : 0.0f;
+        out[(size_t)r * ld + j] = __float2half_rn(v);
     }
 }
 
-// x[r] += bias + the learned position embedding (side x side rows of D, row y * side + x) bilinearly resampled to
-// hp x wp patches with aligned corners. Grid N, 256 threads.
-MP_KERNEL void vit_pos(float* __restrict__ x, const float* __restrict__ bias, const float* __restrict__ pe, int side, int hp, int wp, int D) {
+// where patch p of n is on a side of `side` places
+__device__ __forceinline__ float vit_place(int p, int n, int side, bool corners) {
+    if (corners) return n > 1 ? (float)p * (float)(side - 1) / (float)(n - 1) : 0.0f;
+    return fminf(fmaxf(((float)p + 0.5f) * (float)side / (float)n - 0.5f, 0.0f), (float)(side - 1));
+}
+
+// x[r] += bias (if any) + the learned position embedding (side x side rows of D, row y * side + x) bilinearly
+// resampled to hp x wp patches, with aligned corners or with aligned edges. Grid N, 256 threads.
+MP_KERNEL void vit_pos(float* __restrict__ x, const float* __restrict__ bias, const float* __restrict__ pe, int side, int hp, int wp,
+                       const int2* __restrict__ at, int corners, int D) {
     const int r = blockIdx.x;
-    int py, px;
-    vit_yx(r, wp, py, px);
-    const float sy = hp > 1 ? (float)py * (float)(side - 1) / (float)(hp - 1) : 0.0f;
-    const float sx = wp > 1 ? (float)px * (float)(side - 1) / (float)(wp - 1) : 0.0f;
+    const float sy = vit_place(at[r].x, hp, side, corners), sx = vit_place(at[r].y, wp, side, corners);
     const int y0 = min((int)floorf(sy), side - 1), x0 = min((int)floorf(sx), side - 1);
     const int y1 = min(y0 + 1, side - 1), x1 = min(x0 + 1, side - 1);
     const float fy = sy - (float)y0, fx = sx - (float)x0;
@@ -37,12 +90,14 @@ MP_KERNEL void vit_pos(float* __restrict__ x, const float* __restrict__ bias, co
     const float *p00 = pe + (size_t)(y0 * side + x0) * D, *p01 = pe + (size_t)(y0 * side + x1) * D;
     const float *p10 = pe + (size_t)(y1 * side + x0) * D, *p11 = pe + (size_t)(y1 * side + x1) * D;
     for (int i = threadIdx.x; i < D; i += blockDim.x)
-        x[(size_t)r * D + i] += bias[i] + w00 * p00[i] + w01 * p01[i] + w10 * p10[i] + w11 * p11[i];
+        x[(size_t)r * D + i] += (bias ? bias[i] : 0.0f) + w00 * p00[i] + w01 * p01[i] + w10 * p10[i] + w11 * p11[i];
 }
 
-// y[r] = LayerNorm(x[r]) * w + b over D values. Grid N, 256 threads.
-MP_KERNEL void vit_norm(const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ b, float* __restrict__ y, int D, float eps) {
-    const float* xr = x + (size_t)blockIdx.x * D;
+// LayerNorm(x[r]) * w + b over D values, to f16 (`halves`) or to f32 (`floats`, which may be x). Grid N, 256 threads.
+MP_KERNEL void vit_norm(const float* x, const float* __restrict__ w, const float* __restrict__ b, __half* __restrict__ halves, float* floats, int D,
+                        float eps) {
+    const size_t row = (size_t)blockIdx.x * D;
+    const float* xr = x + row;
     float s = 0.0f;
     for (int i = threadIdx.x; i < D; i += blockDim.x) s += xr[i];
     const float mean = block_sum(s) / (float)D;
@@ -52,122 +107,275 @@ MP_KERNEL void vit_norm(const float* __restrict__ x, const float* __restrict__ w
         v += d * d;
     }
     const float inv = rsqrtf(block_sum(v) / (float)D + eps);
-    for (int i = threadIdx.x; i < D; i += blockDim.x) y[(size_t)blockIdx.x * D + i] = (xr[i] - mean) * inv * w[i] + b[i];
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        const float y = (xr[i] - mean) * inv * w[i] + b[i];
+        if (halves) halves[row + i] = __float2half_rn(y);
+        else floats[row + i] = y;
+    }
 }
 
-__device__ __forceinline__ float gelu_tanh(float x) {
-    return 0.5f * x * (1.0f + tanhf(0.7978845608028654f * (x + 0.044715f * x * x * x)));
-}
-__device__ __forceinline__ float gelu_erf(float x) { return 0.5f * x * (1.0f + erff(x * 0.7071067811865476f)); }
-
-// out[t][c] = act(y[t][c] + b[c]) (+ res[t][c]) for c < n: act 0 none, 1 GELU (tanh), 2 GELU (erf). Rows ld apart
-// (y, res and out alike; out may be y or res). Grid (ceil(n / 256), T), 256 threads.
-MP_KERNEL void vit_bias(const float* y, int ld, int n, const float* __restrict__ b, int act, const float* res, float* out) {
-    const int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= n) return;
-    const size_t o = (size_t)blockIdx.y * ld + c;
-    float v = y[o] + b[c];
-    if (act == 1) v = gelu_tanh(v);
-    else if (act == 2) v = gelu_erf(v);
-    if (res) v += res[o];
-    out[o] = v;
+// out[i] = x[i] for i < n. Grid ceil(n / 256), 256 threads.
+MP_KERNEL void vit_halves(const float* __restrict__ x, __half* __restrict__ out, long long n) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < (size_t)n) out[i] = __float2half_rn(x[i]);
 }
 
-// qkv [N][3 D] += bias, then the 2D rope on q and k (heads of hd values; pairs (i, i + hd / 2); the first hd / 4
-// frequencies turn with the patch row, the rest with the column; freq[p] = base^(-4p / hd)). Grid N, 256 threads.
-MP_KERNEL void vit_qkv(float* __restrict__ qkv, const float* __restrict__ b, int D, int hd, int wp, const float* __restrict__ freq) {
+// Y = X W^T + bias (if any) for M rows, and then by mode: f16 out, as it is or after a GELU (exact or with tanh); or
+// f32 out, times `scale` (if any), added to what is there or not. X rows are ldx apart, those of out ldo; N is even.
+// Grid (ceil(N / 128), ceil(M / 128)), 256 threads: 8 warps as 2 (m) x 4 (n), with a tile of 64 x 32 each.
+MP_KERNEL void __launch_bounds__(256) vit_mm(const __half* __restrict__ X, int ldx, const __half* __restrict__ W, const float* __restrict__ bias,
+                                             const float* __restrict__ scale, void* out, int ldo, int M, int N, int K, int mode) {
+    constexpr int BM = 128, BN = 128, BK = 32, SS = 40;  // SS: shared row stride in halves (80 B, ldmatrix conflict-free)
+    __shared__ __align__(16) __half as[2][BM * SS];
+    __shared__ __align__(16) __half ws[2][BN * SS];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
+    const int wm = warp >> 2, wn = warp & 3;
+    const int m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
+
+    // each thread copies 2 x 16 B of A and of W per stage (128 rows x 4 chunks of 8 halves)
+    auto stage = [&](int buf, int k0) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int idx = tid + 256 * i, r = idx >> 2, c = (idx & 3) * 8;
+            const int m = m0 + r;
+            cp_async16(&as[buf][r * SS + c], X + (size_t)min(m, M - 1) * ldx + k0 + c, m < M);
+            cp_async16(&ws[buf][r * SS + c], W + (size_t)min(n0 + r, N - 1) * K + k0 + c, n0 + r < N);
+        }
+        cp_commit();
+    };
+
+    float acc[4][4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.0f;
+
+    const int nk = K / BK;
+    stage(0, 0);
+    for (int kt = 0; kt < nk; ++kt) {
+        const int buf = kt & 1;
+        if (kt + 1 < nk) {
+            stage(buf ^ 1, (kt + 1) * BK);
+            cp_wait<1>();
+        } else {
+            cp_wait<0>();
+        }
+        __syncthreads();
+        const __half* A = as[buf];
+        const __half* B = ws[buf];
+#pragma unroll
+        for (int kk = 0; kk < BK; kk += 16) {
+            uint32_t af[4][4], bf[2][4];
+#pragma unroll
+            for (int mt = 0; mt < 4; ++mt) ldsm_x4(af[mt], A + (wm * 64 + mt * 16 + (lane & 15)) * SS + kk + (lane >> 4) * 8);
+#pragma unroll
+            for (int np = 0; np < 2; ++np) {
+                const int mi = lane >> 3, row = lane & 7;
+                ldsm_x4(bf[np], B + (wn * 32 + np * 16 + (mi >> 1) * 8 + row) * SS + kk + (mi & 1) * 8);
+            }
+#pragma unroll
+            for (int mt = 0; mt < 4; ++mt)
+#pragma unroll
+                for (int np = 0; np < 2; ++np) {
+                    mma_f16(acc[mt][2 * np], af[mt], bf[np][0], bf[np][1]);
+                    mma_f16(acc[mt][2 * np + 1], af[mt], bf[np][2], bf[np][3]);
+                }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int mt = 0; mt < 4; ++mt) {
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            const int n = n0 + wn * 32 + nt * 8 + 2 * tig;
+            if (n >= N) continue;
+            const float b0 = bias ? bias[n] : 0.0f, b1 = bias ? bias[n + 1] : 0.0f;
+            const float s0 = scale ? scale[n] : 1.0f, s1 = scale ? scale[n + 1] : 1.0f;
+#pragma unroll
+            for (int hh = 0; hh < 2; ++hh) {
+                const int m = m0 + wm * 64 + mt * 16 + g + 8 * hh;
+                if (m >= M) continue;
+                const size_t o = (size_t)m * ldo + n;
+                const float v0 = acc[mt][nt][2 * hh] + b0, v1 = acc[mt][nt][2 * hh + 1] + b1;
+                if (mode <= GELU_TANH) {
+                    const __half2 h = mode == HALVES ? __floats2half2_rn(v0, v1) : mode == GELU ? __floats2half2_rn(gelu(v0), gelu(v1))
+                                                                                                : __floats2half2_rn(gelu_tanh(v0), gelu_tanh(v1));
+                    *reinterpret_cast<__half2*>(static_cast<__half*>(out) + o) = h;
+                } else {
+                    float2* p = reinterpret_cast<float2*>(static_cast<float*>(out) + o);
+                    const float2 before = mode == ADD ? *p : make_float2(0.0f, 0.0f);
+                    *p = make_float2(before.x + s0 * v0, before.y + s1 * v1);
+                }
+            }
+        }
+    }
+}
+
+// qkv [N][3 D]: the 2D rope on q and k. Of the hd / 2 pairs of a head the first half turns with one coordinate of the
+// patch and the rest with the other (`swap`: the column first), counted from `from`; freq[p] = base^(-4p / hd). The
+// values of a pair are hd / 2 apart, or with `near` neighbours. Grid N, 256 threads.
+MP_KERNEL void vit_rope(__half* __restrict__ qkv, int D, int hd, const int2* __restrict__ at, const float* __restrict__ freq, int swap, int from,
+                        int near) {
     const int r = blockIdx.x, half = hd / 2, q4 = hd / 4, np = 2 * (D / hd) * half;
-    float* row = qkv + (size_t)r * 3 * D;
-    int py, px;
-    vit_yx(r, wp, py, px);
+    __half* row = qkv + (size_t)r * 3 * D;
+    const float first = (float)((swap ? at[r].y : at[r].x) + from), second = (float)((swap ? at[r].x : at[r].y) + from);
     for (int p = threadIdx.x; p < np; p += blockDim.x) {
         const int which = p / (np / 2), h = (p % (np / 2)) / half, i = p % half;
-        const int o = which * D + h * hd + i;
-        const float a = row[o] + b[o], c = row[o + half] + b[o + half];
-        const float theta = (i < q4 ? (float)py * freq[i] : (float)px * freq[i - q4]);
+        const int o = which * D + h * hd + (near ? 2 * i : i), o2 = o + (near ? 1 : half);
+        const float a = __half2float(row[o]), c = __half2float(row[o2]);
+        const float theta = i < q4 ? first * freq[i] : second * freq[i - q4];
         // reduced to [-pi, pi]: the fast-math sine is only accurate on small arguments
         const float red = theta - 6.283185307179586f * rintf(theta * 0.15915494309189535f);
         float sn, cs;
         __sincosf(red, &sn, &cs);
-        row[o] = a * cs - c * sn;
-        row[o + half] = a * sn + c * cs;
+        row[o] = __float2half_rn(a * cs - c * sn);
+        row[o2] = __float2half_rn(a * sn + c * cs);
     }
-    for (int j = 2 * D + threadIdx.x; j < 3 * D; j += blockDim.x) row[j] += b[j];
 }
 
-// Non-causal attention over N patches: qkv [N][3 D] (q, k, v of H heads of HD values), out [N][D]. A thread per
-// query (128 a block, one head), keys in shared tiles of 64, scores in groups of 16 with an online softmax.
-// Grid (ceil(N / 128), H), 128 threads.
+// Non-causal attention over N patches: qkv [N][3 D] (q, k, v of H heads of HD values), out [N][D]. Heads are filled up
+// with zeros to whole 16s. Grid (ceil(N / 64), H), 128 threads, 16 queries for each warp.
 template <int HD>
-__device__ __forceinline__ void vit_attn(const float* __restrict__ qkv, float* __restrict__ out, int N, int D, float scale) {
-    constexpr int KT = 64, G = 16;
-    __shared__ __align__(16) float sk[KT][HD], sv[KT][HD];
-    const int h = blockIdx.y, qi = blockIdx.x * blockDim.x + threadIdx.x;
+__device__ __forceinline__ void vit_attn(const __half* __restrict__ qkv, __half* __restrict__ out, int N, int D) {
+    constexpr int KP = (HD + 15) / 16, B = 64, S = 16 * KP + 8;
+    __shared__ __align__(16) __half ks[B * S];
+    __shared__ __align__(16) __half vs[B * S];
+    const int h = blockIdx.y;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+    const int qw = blockIdx.x * 64 + 16 * warp;
+    const int ra = min(qw + g, N - 1), rb = min(qw + g + 8, N - 1);
     const size_t ld = 3 * (size_t)D;
-    float q[HD], o[HD];
-    const float* qr = qkv + (size_t)min(qi, N - 1) * ld + h * HD;
+    const float scale = rsqrtf((float)HD);
+
+    uint32_t qf[KP][4];
+    {
+        const __half* qa = qkv + (size_t)ra * ld + h * HD;
+        const __half* qb = qkv + (size_t)rb * ld + h * HD;
 #pragma unroll
-    for (int d = 0; d < HD; ++d) q[d] = qr[d] * scale, o[d] = 0.0f;
-    float m = -INFINITY, l = 0.0f;
-    for (int k0 = 0; k0 < N; k0 += KT) {
+        for (int k = 0; k < KP; ++k) {
+            const bool full = 16 * k + 8 < HD;
+            qf[k][0] = *reinterpret_cast<const uint32_t*>(qa + 16 * k + 2 * tig);
+            qf[k][1] = *reinterpret_cast<const uint32_t*>(qb + 16 * k + 2 * tig);
+            qf[k][2] = full ? *reinterpret_cast<const uint32_t*>(qa + 16 * k + 8 + 2 * tig) : 0;
+            qf[k][3] = full ? *reinterpret_cast<const uint32_t*>(qb + 16 * k + 8 + 2 * tig) : 0;
+        }
+    }
+    float o[2 * KP][4];
+#pragma unroll
+    for (int i = 0; i < 2 * KP; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) o[i][j] = 0.0f;
+    float ma = -INFINITY, mb = -INFINITY, la = 0.0f, lb = 0.0f;
+
+    for (int k0 = 0; k0 < N; k0 += B) {
         __syncthreads();
-        for (int e = threadIdx.x; e < KT * HD / 4; e += blockDim.x) {
-            const int j = e / (HD / 4), d = (e % (HD / 4)) * 4;
-            float4 kv = make_float4(0, 0, 0, 0), vv = kv;
-            if (k0 + j < N) {
-                const float* kr = qkv + (size_t)(k0 + j) * ld + D + h * HD + d;
-                kv = make_float4(kr[0], kr[1], kr[2], kr[3]);
-                vv = make_float4(kr[D], kr[D + 1], kr[D + 2], kr[D + 3]);
+#pragma unroll
+        for (int i = 0; i < KP; ++i) {
+            const int idx = threadIdx.x + 128 * i, rr = idx / (2 * KP), pp = idx % (2 * KP);
+            const int j = k0 + rr;
+            uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
+            if (j < N && 8 * pp < HD) {
+                kv = *reinterpret_cast<const uint4*>(qkv + (size_t)j * ld + D + h * HD + pp * 8);
+                vv = *reinterpret_cast<const uint4*>(qkv + (size_t)j * ld + 2 * D + h * HD + pp * 8);
             }
-            *reinterpret_cast<float4*>(&sk[j][d]) = kv;
-            *reinterpret_cast<float4*>(&sv[j][d]) = vv;
+            *reinterpret_cast<uint4*>(ks + rr * S + pp * 8) = kv;
+            *reinterpret_cast<uint4*>(vs + rr * S + pp * 8) = vv;
         }
         __syncthreads();
-        const int kn = min(KT, N - k0);
-        for (int g0 = 0; g0 < kn; g0 += G) {
-            float s[G];
-            float mg = m;
+
+        float s[8][4];
 #pragma unroll
-            for (int j = 0; j < G; ++j) {
-                float acc = 0.0f;
+        for (int i = 0; i < 8; ++i)
 #pragma unroll
-                for (int d = 0; d < HD; d += 4) {
-                    const float4 k4 = *reinterpret_cast<const float4*>(&sk[g0 + j][d]);
-                    acc = fmaf(q[d], k4.x, fmaf(q[d + 1], k4.y, fmaf(q[d + 2], k4.z, fmaf(q[d + 3], k4.w, acc))));
-                }
-                s[j] = g0 + j < kn ? acc : -INFINITY;
-                mg = fmaxf(mg, s[j]);
+            for (int j = 0; j < 4; ++j) s[i][j] = 0.0f;
+#pragma unroll
+        for (int k = 0; k < KP; ++k) {
+#pragma unroll
+            for (int np = 0; np < 4; ++np) {
+                const int mi = lane >> 3, row = lane & 7;
+                uint32_t b[4];
+                ldsm_x4(b, ks + (16 * np + (mi >> 1) * 8 + row) * S + 16 * k + (mi & 1) * 8);
+                mma_f16(s[2 * np], qf[k], b[0], b[1]);
+                mma_f16(s[2 * np + 1], qf[k], b[2], b[3]);
             }
-            const float corr = __expf(m - mg);
-            l *= corr;
+        }
+        float tma = -INFINITY, tmb = -INFINITY;
 #pragma unroll
-            for (int d = 0; d < HD; ++d) o[d] *= corr;
-            m = mg;
+        for (int nt = 0; nt < 8; ++nt) {
 #pragma unroll
-            for (int j = 0; j < G; ++j) {
-                const float p = __expf(s[j] - m);
-                l += p;
+            for (int e = 0; e < 2; ++e) {
+                const int j = k0 + 8 * nt + 2 * tig + e;
+                float x0 = s[nt][e] * scale, x1 = s[nt][2 + e] * scale;
+                if (j >= N) x0 = x1 = -INFINITY;
+                s[nt][e] = x0;
+                s[nt][2 + e] = x1;
+                tma = fmaxf(tma, x0);
+                tmb = fmaxf(tmb, x1);
+            }
+        }
+        tma = fmaxf(tma, __shfl_xor_sync(0xffffffffu, tma, 1));
+        tma = fmaxf(tma, __shfl_xor_sync(0xffffffffu, tma, 2));
+        tmb = fmaxf(tmb, __shfl_xor_sync(0xffffffffu, tmb, 1));
+        tmb = fmaxf(tmb, __shfl_xor_sync(0xffffffffu, tmb, 2));
+        const float na = fmaxf(ma, tma), nb = fmaxf(mb, tmb);
+        const float ca = __expf(ma - na), cb = __expf(mb - nb);
+        ma = na;
+        mb = nb;
+        float sa = 0.0f, sb = 0.0f;
 #pragma unroll
-                for (int d = 0; d < HD; d += 4) {
-                    const float4 v4 = *reinterpret_cast<const float4*>(&sv[g0 + j][d]);
-                    o[d] = fmaf(p, v4.x, o[d]);
-                    o[d + 1] = fmaf(p, v4.y, o[d + 1]);
-                    o[d + 2] = fmaf(p, v4.z, o[d + 2]);
-                    o[d + 3] = fmaf(p, v4.w, o[d + 3]);
-                }
+        for (int nt = 0; nt < 8; ++nt) {
+            s[nt][0] = __expf(s[nt][0] - na);
+            s[nt][1] = __expf(s[nt][1] - na);
+            s[nt][2] = __expf(s[nt][2] - nb);
+            s[nt][3] = __expf(s[nt][3] - nb);
+            sa += s[nt][0] + s[nt][1];
+            sb += s[nt][2] + s[nt][3];
+        }
+        la = la * ca + sa;
+        lb = lb * cb + sb;
+#pragma unroll
+        for (int i = 0; i < 2 * KP; ++i) {
+            o[i][0] *= ca;
+            o[i][1] *= ca;
+            o[i][2] *= cb;
+            o[i][3] *= cb;
+        }
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+            const uint32_t pf[4] = {pack2(s[2 * kk][0], s[2 * kk][1]), pack2(s[2 * kk][2], s[2 * kk][3]), pack2(s[2 * kk + 1][0], s[2 * kk + 1][1]),
+                                    pack2(s[2 * kk + 1][2], s[2 * kk + 1][3])};
+#pragma unroll
+            for (int dp = 0; dp < KP; ++dp) {
+                const int mi = lane >> 3, row = lane & 7;
+                uint32_t b[4];
+                ldsm_x4_t(b, vs + (16 * kk + (mi & 1) * 8 + row) * S + 16 * dp + (mi >> 1) * 8);
+                mma_f16(o[2 * dp], pf, b[0], b[1]);
+                mma_f16(o[2 * dp + 1], pf, b[2], b[3]);
             }
         }
     }
-    if (qi >= N) return;
-    const float inv = 1.0f / l;
-    float* orow = out + (size_t)qi * D + h * HD;
+    la += __shfl_xor_sync(0xffffffffu, la, 1);
+    la += __shfl_xor_sync(0xffffffffu, la, 2);
+    lb += __shfl_xor_sync(0xffffffffu, lb, 1);
+    lb += __shfl_xor_sync(0xffffffffu, lb, 2);
+    const float ia = 1.0f / la, ib = 1.0f / lb;
+    const int ta = qw + g, tb = qw + g + 8;
 #pragma unroll
-    for (int d = 0; d < HD; ++d) orow[d] = o[d] * inv;
+    for (int nt = 0; nt < HD / 8; ++nt) {
+        const int dim = h * HD + 8 * nt + 2 * tig;
+        if (ta < N) *reinterpret_cast<__half2*>(out + (size_t)ta * D + dim) = __floats2half2_rn(o[nt][0] * ia, o[nt][1] * ia);
+        if (tb < N) *reinterpret_cast<__half2*>(out + (size_t)tb * D + dim) = __floats2half2_rn(o[nt][2] * ib, o[nt][3] * ib);
+    }
 }
-
-MP_KERNEL void __launch_bounds__(128) vit_attn_72(const float* __restrict__ qkv, float* __restrict__ out, int N, int D, float scale) {
-    vit_attn<72>(qkv, out, N, D, scale);
+MP_KERNEL void __launch_bounds__(128) vit_attn_64(const __half* __restrict__ qkv, __half* __restrict__ out, int N, int D) {
+    vit_attn<64>(qkv, out, N, D);
 }
-MP_KERNEL void __launch_bounds__(128) vit_attn_64(const float* __restrict__ qkv, float* __restrict__ out, int N, int D, float scale) {
-    vit_attn<64>(qkv, out, N, D, scale);
+MP_KERNEL void __launch_bounds__(128) vit_attn_72(const __half* __restrict__ qkv, __half* __restrict__ out, int N, int D) {
+    vit_attn<72>(qkv, out, N, D);
+}
+MP_KERNEL void __launch_bounds__(128) vit_attn_96(const __half* __restrict__ qkv, __half* __restrict__ out, int N, int D) {
+    vit_attn<96>(qkv, out, N, D);
 }

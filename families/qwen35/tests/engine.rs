@@ -2,13 +2,12 @@
 //! same.
 
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 
-use monopoly_core::sampling::Rng;
 use monopoly_core::{Gguf, Header, Sampling, Value};
 use monopoly_qwen35::{Engine, Options, Qwen35};
-use monopoly_runtime::{Family, Free, Image, Input, Model, Placed, Row};
-use monopoly_testing::{Build, GREEDY, ROUNDING, alone, apart, begin, go_on, input};
+use monopoly_runtime::{Family, Free, Image, Model, Row};
+use monopoly_testing::{Build, GREEDY, ROUNDING, alone, apart, around, ask, begin, go_on, input, picture};
 
 const D: usize = 384;
 const HEADS: usize = 4;
@@ -262,17 +261,12 @@ fn conversations_go_on_without_the_reasoning() {
     }
 }
 
-fn picture(width: usize, height: usize, seed: u64) -> Image {
-    let mut rng = Rng::new(seed);
-    Image { width, height, rgb: (0..3 * width * height).map(|_| (rng.uniform() * 256.0) as u8).collect() }
-}
-
 /// Images over several chunks, in several streams, kept for the next prompt, and forgotten.
 #[test]
 fn images_in_prompts() {
     let _alone = alone();
     let encoder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("small-qwen35-vision.gguf");
-    monopoly_vision::tiny::write(&encoder, D).unwrap();
+    monopoly_vision::tiny::write(&encoder, &monopoly_vision::tiny::QWEN3, D).unwrap();
     let load = |chunk, streams, drafts| {
         let images = Some(encoder.clone());
         load(false, Options { images, chunk: Some(chunk), streams, drafts: Some(drafts), ..Options::default() })
@@ -282,15 +276,7 @@ fn images_in_prompts() {
     let (one, other) = (picture(160, 96, 1), picture(160, 96, 2));
     let spare = load(64, 1, 0);
     let reader = spare.images().unwrap();
-    let around = |before: &[u32], image: &Image, after: &[u32]| {
-        let image = Arc::new(reader.prepare(image));
-        let tokens = [before, &vec![IMAGE as u32; image.tokens()], after].concat();
-        Input { tokens, images: vec![Placed { first: before.len(), image }] }
-    };
-    let ask = |e: &mut Engine, stream: usize, input: &Input| {
-        let begun = e.begin(Row { stream, ..GREEDY }, input, true, &mut |_| true).unwrap().unwrap();
-        (begun.reused, begun.token, e.logits().unwrap())
-    };
+    let around = |before: &[u32], image: &Image, after: &[u32]| around(reader, before, image, after);
     let first = around(&words[..30], &one, &words[30..]);
     assert_eq!(first.len(), 75);
     let (_, token, want) = ask(&mut e, 0, &first);

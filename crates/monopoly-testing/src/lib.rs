@@ -1,11 +1,12 @@
 //! What the families' tests share: writing small models with random weights, and driving an engine with them.
 
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use half::f16;
 use monopoly_core::sampling::Rng;
 use monopoly_core::{Sampling, Value, Writer, codecs};
-use monopoly_runtime::{Input, Model, Row};
+use monopoly_engine::{Engine, Network};
+use monopoly_runtime::{Image, ImageReader, Input, Model, Placed, Row};
 
 /// A GGUF file in the making.
 pub struct Build {
@@ -121,3 +122,22 @@ pub fn go_on(e: &mut impl Model, stream: usize, n: usize) -> Vec<u32> {
 /// How far apart logits can be that were added up in another order: every product rounds its input to 8 bits, which
 /// makes more of a difference in the last bit. The largest seen was 0.026.
 pub const ROUNDING: f32 = 0.05;
+
+/// An image of random pixels.
+pub fn picture(width: usize, height: usize, seed: u64) -> Image {
+    let mut rng = Rng::new(seed);
+    Image { width, height, rgb: (0..3 * width * height).map(|_| (rng.uniform() * 256.0) as u8).collect() }
+}
+
+/// A prompt with an image between two texts.
+pub fn around(reader: &dyn ImageReader, before: &[u32], image: &Image, after: &[u32]) -> Input {
+    let image = Arc::new(reader.prepare(image));
+    let tokens = [before, &vec![reader.placeholder(); image.tokens()], after].concat();
+    Input { tokens, images: vec![Placed { first: before.len(), image }] }
+}
+
+/// Read a prompt. Returns how many tokens were known, the first one written, and the logits it was taken from.
+pub fn ask<N: Network>(e: &mut Engine<N>, stream: usize, prompt: &Input) -> (usize, u32, Vec<f32>) {
+    let begun = e.begin(Row { stream, ..GREEDY }, prompt, true, &mut |_| true).unwrap().unwrap();
+    (begun.reused, begun.token, e.logits().unwrap())
+}

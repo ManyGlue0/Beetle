@@ -12,6 +12,7 @@ use monopoly_core::{Gguf, Header, Tokenizer};
 use monopoly_cuda::sampler::Sampler;
 use monopoly_cuda::{DevBuf, Gpu, Graph, Limits};
 use monopoly_runtime::{Footprint, Free, ImageRows, Place, Placed, Plan, Wishes};
+use monopoly_vision::{Home, Needs, Reader, Vision};
 
 use crate::chat::image_token;
 use crate::chunk::{Chunk, FEW, Room};
@@ -24,7 +25,6 @@ use crate::lora::{self, Adapter};
 use crate::offload::{Offload, group_bytes};
 use crate::state::{CHUNK, Scratch, State};
 use crate::stream::Stream;
-use crate::vision::{self, Reader, Vision};
 use crate::weights::{Weights, expert_bytes};
 
 const MIB: usize = 1 << 20;
@@ -177,7 +177,7 @@ fn footprint<'a>(model: &'a Header, cfg: &'a Config, options: &Options) -> Resul
 
 /// How a model is loaded with so much free memory.
 pub(crate) fn plan(model: &Header, cfg: &Config, options: &Options, free: Free) -> Result<Plan> {
-    let images = options.images.as_deref().map(vision::bytes).transpose()?.unwrap_or(0);
+    let images = options.images.as_deref().map(Needs::read).transpose()?.map_or(0, |n| n.weights + n.scratch);
     let adapter = options.lora.as_deref().map(|path| lora::File::open(path, model)).transpose()?;
     let beside = images + adapter.map_or(0, |a| a.bytes());
     let vram = free.vram.min(options.vram.unwrap_or(usize::MAX)).saturating_sub(beside);
@@ -203,7 +203,7 @@ impl Engine {
         let count = options.draft.unwrap_or(DRAFTS);
         let drafting = drafter.map(|path| Drafting::load(&gpu, path, &cfg, count, context, streams)).transpose()?;
         let encoder = options.images.as_deref();
-        let vision = encoder.map(|path| Vision::load(&gpu, path, image_token(&tokenizer)?)).transpose()?;
+        let vision = encoder.map(|path| Vision::load(&gpu, path, image_token(&tokenizer)?, WIDTH, Home::Vram)).transpose()?;
         let single = Scratch::new(&gpu, &cfg)?;
         Ok(Self {
             graphs: RefCell::default(),

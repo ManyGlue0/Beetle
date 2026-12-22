@@ -14,7 +14,7 @@ use monopoly_cuda::sampler::Sampler;
 use monopoly_cuda::{DevBuf, Gpu, Graph, Limits};
 use monopoly_runtime::{Footprint, Free, ImageRows, Place, Placed, Plan, Wishes};
 use monopoly_store::Profile;
-use monopoly_vision::{Reader, Vision};
+use monopoly_vision::{Home, Needs, Reader, Vision};
 
 use crate::chat::Chat;
 use crate::config::Config;
@@ -221,7 +221,7 @@ fn footprint<'a>(model: &'a Header, cfg: &'a Config, options: &Options) -> Resul
 /// How a model is loaded with so much free memory.
 pub(crate) fn plan(model: &Header, cfg: &Config, options: &Options, free: Free) -> Result<Plan> {
     let images = match &options.images {
-        Some(path) => monopoly_vision::vram_bytes(path)?,
+        Some(path) => Needs::read(path)?.weights,
         None => 0,
     };
     let vram = free.vram.min(options.vram.unwrap_or(usize::MAX)).saturating_sub(images);
@@ -232,7 +232,7 @@ pub(crate) fn plan(model: &Header, cfg: &Config, options: &Options, free: Free) 
 pub(crate) fn encoder(gpu: &Gpu, path: &Path, cfg: &Config) -> Result<Vision> {
     let placeholder = cfg.engram.as_ref().map_or(0, |e| e.image_token);
     ensure!(placeholder != 0, "the model does not say which token stands for an image");
-    Vision::load(gpu, path, placeholder, cfg.n_embd)
+    Vision::load(gpu, path, placeholder, cfg.n_embd, Home::Vram)
 }
 
 impl Engine {

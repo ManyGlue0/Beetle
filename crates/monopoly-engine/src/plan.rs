@@ -5,14 +5,17 @@ use std::path::PathBuf;
 use anyhow::{Result, ensure};
 use monopoly_core::Header;
 use monopoly_cuda::kv::KvFormats;
-use monopoly_runtime::{Footprint, Free, Place, Plan, Wishes};
+use monopoly_runtime::{Footprint, Free, Place, Plan, SPARE_RAM, Wishes};
+use monopoly_vision::Needs;
 
 use crate::SHORT;
 use crate::load::{ram_bytes, vram_bytes};
-use crate::network::{Config, DrafterShape, Network, Shape, Vision};
+use crate::network::{Config, DrafterShape, Network, Shape};
 use crate::state::{Rooms, Scratch, State};
 
 const F32: usize = size_of::<f32>();
+/// Context that is worth more than an image encoder that is always in VRAM. From RAM it takes a moment longer.
+const ROOMY: usize = 131_072;
 const MIB: usize = 1 << 20;
 /// Tokens of a prompt that are processed at once, and as few when room is short.
 const CHUNK: usize = 1024;
@@ -110,12 +113,27 @@ fn footprint<'a, C: Config>(
 pub fn plan<N: Network>(model: &Header, cfg: &N::Config, options: &Options, free: Free) -> Result<Plan> {
     let shape = cfg.shape(options.kv);
     let drafter = N::drafter_shape(model, cfg, options)?;
-    let images = options.images.as_deref().map(N::Vision::vram_bytes).transpose()?.unwrap_or(0);
-    let vram = free.vram.min(options.vram.unwrap_or(usize::MAX)).saturating_sub(images);
+    let vram = free.vram.min(options.vram.unwrap_or(usize::MAX));
     let decided = options.drafts.is_some() || drafter.is_none();
     let head = decided.then_some(options.drafts(drafter.as_ref()) > 0);
     let wishes = Wishes { context: options.context, chunk: options.chunk, head, ..Wishes::default() };
-    footprint(model, cfg, &shape, drafter.as_ref(), options)?.plan(&wishes, Free { vram, ..free })
+    let footprint = footprint(model, cfg, &shape, drafter.as_ref(), options)?;
+    let plan = |taken: usize| footprint.plan(&wishes, Free { vram: vram.saturating_sub(taken), ..free });
+    let Some(path) = &options.images else { return plan(0) };
+
+    let Needs { weights, scratch, visiting } = Needs::read(path)?;
+    // it takes the room of the scratch for chunks
+    let scratch = |weights: usize| (scratch + weights).saturating_sub(Scratch::bytes(cfg, &shape, None, SMALL_CHUNK));
+    let with = |taken: usize| plan(taken).map(|plan| Plan { rest: plan.rest + taken, ..plan });
+    let (beside, without) = (with(weights + scratch(0)), with(scratch(visiting)));
+    let as_good = |a: &Plan, b: &Plan| (a.head, a.chunk) == (b.head, b.chunk) && a.context >= b.context.min(ROOMY);
+    match (beside, without) {
+        (Ok(beside), Ok(without)) if as_good(&beside, &without) => Ok(beside),
+        (_, Ok(without)) if free.ram.is_none_or(|ram| weights + ram_bytes(model) + SPARE_RAM <= ram) => {
+            Ok(Plan { encoder_in_ram: weights, ..without })
+        }
+        (beside, _) => beside,
+    }
 }
 
 impl TryFrom<&monopoly_runtime::Options> for Options {

@@ -20,11 +20,14 @@ use anyhow::{Context, Result, bail};
 use monopoly_core::Tokenizer;
 use monopoly_core::chat::{Effort, Event, Message, Prompt, Role, ToolCall, Utf8Stream, in_call_order, python_json};
 use monopoly_runtime::{AnswerParser, Block, ChatFormat, ImageReader, Markers, ParameterTypes};
+use monopoly_vision::Reader;
 use monopoly_runtime::{parameter_types, parse_value};
 use serde_json::{Map, Value};
 
 /// Stands for an image's tokens, whose embeddings come from the image encoder.
-const IMAGE_TOKEN: &str = "<|patch|>";
+pub const IMAGE_TOKEN: &str = "<|patch|>";
+/// An image in a prompt. The template has only the token, and the code around the original model adds the rest.
+const IMAGE: &str = "<|image_start|><|patch|><|image_end|>";
 const END: &str = "<|eom|>";
 const END_TURN: &str = "<|eot|>";
 
@@ -32,6 +35,7 @@ pub struct Chat {
     tokenizer: Arc<Tokenizer>,
     markers: Markers,
     ids: Ids,
+    images: Option<Reader>,
 }
 
 #[derive(Clone, Copy)]
@@ -44,7 +48,7 @@ struct Ids {
 }
 
 impl Chat {
-    pub fn new(tokenizer: Arc<Tokenizer>) -> Result<Self> {
+    pub fn new(tokenizer: Arc<Tokenizer>, images: Option<Reader>) -> Result<Self> {
         let id = |s: &str| tokenizer.id(s).with_context(|| format!("the tokenizer has no {s}"));
         let ids = Ids {
             start: id("<|start|>")?,
@@ -65,7 +69,7 @@ impl Chat {
             before_call: Vec::new(),
             ends: vec![ids.end_turn, ids.end_text],
         };
-        Ok(Self { tokenizer, markers, ids })
+        Ok(Self { tokenizer, markers, ids, images })
     }
 }
 
@@ -109,7 +113,7 @@ impl ChatFormat for Chat {
     }
 
     fn images(&self) -> Option<&dyn ImageReader> {
-        None
+        self.images.as_ref().map(|r| r as _)
     }
 
     fn calls(&self, tools: &[Value]) -> Vec<Vec<u32>> {
@@ -292,7 +296,7 @@ fn write_messages(p: &mut Prompt, messages: &[Message]) {
         match m.role {
             Role::System | Role::User => {
                 p.format(if m.role == Role::User { "<|start|>user<|message|>" } else { "<|start|>system<|message|>" });
-                p.content(m, IMAGE_TOKEN);
+                p.content(m, IMAGE);
                 p.format(END_TURN);
             }
             Role::Tool => {
@@ -304,7 +308,7 @@ fn write_messages(p: &mut Prompt, messages: &[Message]) {
                 p.format("<|message|><tool_output name=\"");
                 p.words(&attribute(name));
                 p.format("\">\n");
-                p.content(m, IMAGE_TOKEN);
+                p.content(m, IMAGE);
                 p.format("\n</tool_output><|eot|>");
             }
             Role::Assistant => {
@@ -326,14 +330,14 @@ fn write_answer(p: &mut Prompt, m: &Message, goes_on: bool) {
     if m.calls.is_empty() {
         if !empty || m.reasoning.is_empty() {
             p.format("<|start|>assistant to=user<|message|>");
-            p.content(m, IMAGE_TOKEN);
+            p.content(m, IMAGE);
             p.format(END_TURN);
         }
         return;
     }
     if !empty {
         p.format("<|start|>assistant to=commentary<|message|>");
-        p.content(m, IMAGE_TOKEN);
+        p.content(m, IMAGE);
         p.format(END);
     }
     for (i, call) in m.calls.iter().enumerate() {

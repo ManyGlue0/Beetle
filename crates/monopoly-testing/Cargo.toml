@@ -10,4 +10,5 @@ publish.workspace = true
 [dependencies]
 half.workspace = true
 monopoly-core.workspace = true
+monopoly-engine.workspace = true
 monopoly-runtime.workspace = true

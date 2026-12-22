@@ -6,14 +6,14 @@ use std::sync::Arc;
 use anyhow::Result;
 use monopoly_core::{Gguf, Header, Tokenizer};
 use monopoly_cuda::{Gpu, Limits};
-use monopoly_runtime::{Adapter, ChatFormat, Family, Free, ImageEncoder, ImageReader, Plan, Prepared};
+use monopoly_runtime::{Adapter, ChatFormat, Family, Free, ImageEncoder, Plan};
+use monopoly_vision::{Encoder, Home, Vision};
 
 use crate::chat::{Chat, image_token};
-use crate::config::ARCHITECTURES;
+use crate::config::{ARCHITECTURES, WIDTH};
 use crate::draft::Size;
 use crate::drafting::DRAFTS;
 use crate::train::Trainer;
-use crate::vision::Vision;
 use crate::{Config, Engine, Options};
 
 pub struct Inkling;
@@ -51,7 +51,7 @@ impl Family for Inkling {
 
     fn image_encoder(&self, model: &Header, encoder: &Path) -> Result<Box<dyn ImageEncoder>> {
         let gpu = crate::gpu(Limits::default())?;
-        let vision = Vision::load(&gpu, encoder, image_token(&Tokenizer::from_gguf(model)?)?)?;
+        let vision = Vision::load(&gpu, encoder, image_token(&Tokenizer::from_gguf(model)?)?, WIDTH, Home::Vram)?;
         Ok(Box::new(Encoder { vision, gpu }))
     }
 
@@ -63,21 +63,6 @@ impl Family for Inkling {
         progress: &mut dyn FnMut(&str, usize, usize),
     ) -> Result<Box<dyn monopoly_runtime::Trainer>> {
         Ok(Box::new(Trainer::load(model, adapter, longest, &mut |done, all| progress("layers", done, all))?))
-    }
-}
-
-struct Encoder {
-    vision: Vision,
-    gpu: Gpu,
-}
-
-impl ImageEncoder for Encoder {
-    fn reader(&self) -> &dyn ImageReader {
-        &self.vision.reader
-    }
-
-    fn encode(&self, image: &Prepared) -> Result<Vec<f32>> {
-        self.vision.encode(&self.gpu, image)
     }
 }
 

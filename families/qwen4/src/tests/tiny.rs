@@ -275,7 +275,7 @@ impl TinyFile {
     /// An image encoder for the tiny models.
     pub fn vision() -> Self {
         let file = Self::unwritten();
-        monopoly_vision::tiny::write(&file.0, D).unwrap();
+        monopoly_vision::tiny::write(&file.0, &monopoly_vision::tiny::QWEN3, D).unwrap();
         file
     }
 

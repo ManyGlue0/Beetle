@@ -1,11 +1,12 @@
 //! The family as the programs see it.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
 use monopoly_core::{Gguf, Header, Tokenizer};
 use monopoly_engine::{Config as _, Network, dflash};
-use monopoly_runtime::{ChatFormat, Family, Free, Options, Plan};
+use monopoly_runtime::{ChatFormat, Family, Free, ImageEncoder, Options, Plan};
 
 use crate::Engine;
 use crate::config::{ARCHITECTURE, Config};
@@ -23,7 +24,7 @@ impl Family for Muse {
     }
 
     fn options(&self) -> &[&str] {
-        &["drafter", "kv", "no-record"]
+        &["drafter", "kv", "images", "no-record"]
     }
 
     fn plan(&self, model: &Header, options: &Options, free: Free) -> Result<Plan> {
@@ -42,6 +43,10 @@ impl Family for Muse {
 
     fn chat(&self, model: &Header, tokenizer: Arc<Tokenizer>) -> Result<Arc<dyn ChatFormat>> {
         Model::chat(model, tokenizer, None)
+    }
+
+    fn image_encoder(&self, model: &Header, encoder: &Path) -> Result<Box<dyn ImageEncoder>> {
+        monopoly_engine::image_encoder::<Model>(model, encoder)
     }
 }
 

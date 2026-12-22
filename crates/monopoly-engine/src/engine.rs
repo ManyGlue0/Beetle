@@ -2,19 +2,22 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use monopoly_core::sampling::{Sampling, sample_allowed};
-use monopoly_core::{Gguf, Tokenizer};
+use monopoly_core::{Gguf, Header, Tokenizer};
+use monopoly_cuda::kv::KvFormats;
 use monopoly_cuda::sampler::Sampler;
 use monopoly_cuda::{DevBuf, Gpu, Graph, Limits};
-use monopoly_runtime::{ChatFormat, Free, ImageReader, ImageRows, Placed, Plan};
+use monopoly_runtime::{ChatFormat, Free, ImageEncoder, ImageReader, ImageRows, Placed, Plan};
+use monopoly_vision::{Encoder, Home, Vision};
 
 use crate::SHORT;
 use crate::draft::{Drafting, PassRows};
 use crate::load::Loader;
-use crate::network::{Config, DrafterShape, Network, Shape, Vision};
+use crate::network::{Config, DrafterShape, Network, Shape};
 use crate::pass::{Pass, Tokens};
 use crate::plan::{Options, plan};
 use crate::state::{Rooms, Scratch, Slots, State};
@@ -70,7 +73,7 @@ pub struct Engine<N: Network> {
     pub(crate) logits_of: Option<(usize, usize)>,
     pub(crate) state: State,
     pub(crate) net: N,
-    vision: Option<N::Vision>,
+    vision: Option<Vision>,
     pub(crate) gpu: Gpu,
     cfg: N::Config,
     pub(crate) shape: Shape,
@@ -89,6 +92,21 @@ pub struct Engine<N: Network> {
     staged: Option<u32>,
 }
 
+/// The image encoder in a file, alone on the GPU.
+pub fn image_encoder<N: Network>(model: &Header, path: &Path) -> Result<Box<dyn ImageEncoder>> {
+    let shape = N::Config::from_gguf(model)?.shape(KvFormats::default());
+    let gpu = N::gpu(Limits::default())?;
+    let vision = encoder::<N>(&gpu, path, &Tokenizer::from_gguf(model)?, shape.width, Home::Vram)?;
+    Ok(Box::new(Encoder { vision, gpu }))
+}
+
+/// The image encoder in a file, for a model of the family with embeddings of `width` values.
+fn encoder<N: Network>(gpu: &Gpu, path: &Path, tokenizer: &Tokenizer, width: usize, home: Home) -> Result<Vision> {
+    let token = N::IMAGE.context("this family takes no images")?;
+    let placeholder = tokenizer.id(token).with_context(|| format!("the tokenizer has no {token}"))?;
+    Vision::load(gpu, path, placeholder, width, home)
+}
+
 impl<N: Network> Engine<N> {
     /// `progress` is called with the number of layers loaded and of all layers.
     pub fn load(model: Gguf, options: &Options, progress: &mut dyn FnMut(usize, usize)) -> Result<Self> {
@@ -97,10 +115,12 @@ impl<N: Network> Engine<N> {
         let tokenizer = Arc::new(Tokenizer::from_gguf(&model)?);
         let gpu = N::gpu(Limits { vram: options.vram.unwrap_or(usize::MAX), ..Limits::default() })?;
         let free = Free { vram: gpu.free_vram()?, ram: monopoly_cpu::free_ram() };
-        let Plan { context, chunk, head, .. } = plan::<N>(&model, &cfg, options, free)?;
+        let Plan { context, chunk, head, encoder_in_ram, .. } = plan::<N>(&model, &cfg, options, free)?;
         let drafter = N::drafter_shape(&model, &cfg, options)?.filter(|_| head);
 
-        let vision = options.images.as_ref().map(|path| N::Vision::load(&gpu, path, &tokenizer, &shape)).transpose()?;
+        let home = if encoder_in_ram > 0 { Home::Ram } else { Home::Vram };
+        let vision = options.images.as_ref().map(|path| encoder::<N>(&gpu, path, &tokenizer, shape.width, home));
+        let vision = vision.transpose()?;
         let loader = Loader::new(&gpu, &model);
         let net = N::load(&loader, &cfg, &mut |done| progress(done, shape.layers.len()))?;
         let most = options.drafts(drafter.as_ref());
@@ -182,12 +202,12 @@ impl<N: Network> Engine<N> {
     }
 
     pub fn chat(&self) -> Result<Arc<dyn ChatFormat>> {
-        N::chat(&self.model, self.tokenizer.clone(), self.vision.as_ref())
+        N::chat(&self.model, self.tokenizer.clone(), self.vision.as_ref().map(|v| &v.reader))
     }
 
     /// How images are prepared, if the encoder is loaded.
     pub fn images(&self) -> Option<&dyn ImageReader> {
-        self.vision.as_ref().map(|v| v.reader())
+        self.vision.as_ref().map(|v| &v.reader as &dyn ImageReader)
     }
 
     // for drafters

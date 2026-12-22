@@ -1,15 +1,15 @@
 //! The model's layers, and its drafting head.
 
-use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use monopoly_core::{Header, Tokenizer};
 use monopoly_cuda::gated::{DeltaScratch, DeltaState};
-use monopoly_cuda::{Gpu, Limits, args, ops};
-use monopoly_engine::{After, Chain, Drafter, DrafterShape, Kept, Loader, Memory, Network, Options, Pass, Shape, State};
+use monopoly_cuda::{Gpu, args, ops};
+use monopoly_engine::{After, Chain, Drafter, DrafterShape, Kept, Loader, Memory, Network, Options, Pass, State};
 use monopoly_engine::{SHORT, Trunk};
-use monopoly_runtime::{ChatFormat, ImageReader, ImageRows, Placed, Span};
+use monopoly_runtime::{ChatFormat, Span};
+use monopoly_vision::Reader;
 
 use crate::chat::{Chat, IMAGE_TOKEN};
 use crate::config::Config;
@@ -28,11 +28,8 @@ pub struct Model {
 
 impl Network for Model {
     type Config = Config;
-    type Vision = Vision;
 
-    fn gpu(limits: Limits) -> Result<Gpu> {
-        crate::gpu(limits)
-    }
+    const IMAGE: Option<&str> = Some(IMAGE_TOKEN);
 
     fn load(loader: &Loader, cfg: &Config, progress: &mut dyn FnMut(usize)) -> Result<Self> {
         Ok(Self { cfg: cfg.clone(), weights: Weights::load(loader, cfg, progress)? })
@@ -47,8 +44,13 @@ impl Network for Model {
         self.cfg.layer(pass, &self.weights.layers[l], &pass.state.layers[l], pass.before(l), slots)
     }
 
-    fn chat(model: &Header, tokenizer: Arc<Tokenizer>, vision: Option<&Vision>) -> Result<Arc<dyn ChatFormat>> {
-        Ok(Arc::new(Chat::new(model, tokenizer, vision.map(|v| v.0.reader.clone()))?))
+    fn chat(model: &Header, tokenizer: Arc<Tokenizer>, images: Option<&Reader>) -> Result<Arc<dyn ChatFormat>> {
+        Ok(Arc::new(Chat::new(model, tokenizer, images.cloned())?))
+    }
+
+    fn place_images(gpu: &Gpu, state: &State, stream: usize, images: &[Span]) -> Result<()> {
+        let turns = &state.ropes[0];
+        monopoly_vision::place_images(gpu, turns.all.of(stream), turns.rope.n_rot, images)
     }
 
     fn drafter_shape(model: &Header, cfg: &Config, options: &Options) -> Result<Option<DrafterShape>> {
@@ -115,32 +117,5 @@ impl Config {
         }
         p.norm(&layer.norm_ff, 0, p.t, After::Add)?;
         p.feed_forward(&layer.ff, b.list(2))
-    }
-}
-
-/// The Qwen families' image encoder.
-pub struct Vision(pub monopoly_vision::Vision);
-
-impl monopoly_engine::Vision for Vision {
-    fn load(gpu: &Gpu, path: &Path, tokenizer: &Tokenizer, shape: &Shape) -> Result<Self> {
-        let placeholder = tokenizer.id(IMAGE_TOKEN).with_context(|| format!("the tokenizer has no {IMAGE_TOKEN}"))?;
-        monopoly_vision::Vision::load(gpu, path, placeholder, shape.width).map(Self)
-    }
-
-    fn vram_bytes(path: &Path) -> Result<usize> {
-        monopoly_vision::vram_bytes(path)
-    }
-
-    fn reader(&self) -> &dyn ImageReader {
-        &self.0.reader
-    }
-
-    fn encode_new(&self, gpu: &Gpu, images: &[Placed], known: usize) -> Result<Vec<ImageRows>> {
-        self.0.encode_new(gpu, images, known)
-    }
-
-    fn place(gpu: &Gpu, state: &State, stream: usize, images: &[Span]) -> Result<()> {
-        let turns = &state.ropes[0];
-        monopoly_vision::place_images(gpu, turns.all.of(stream), turns.rope.n_rot, images)
     }
 }

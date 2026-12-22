@@ -1,5 +1,6 @@
 //! Images in prompts.
 
+use std::f64::consts::PI;
 use std::fmt;
 use std::sync::Arc;
 
@@ -32,13 +33,13 @@ impl Image {
         Ok(Self { width: rgb.width() as usize, height: rgb.height() as usize, rgb: rgb.into_raw() })
     }
 
-    /// The image in another size: bicubic, and smoothed when it gets smaller, as Pillow does it.
-    pub fn resized(&self, width: usize, height: usize) -> Self {
+    /// The image in another size, smoothed when it gets smaller, as Pillow does it.
+    pub fn resized(&self, width: usize, height: usize, filter: Filter) -> Self {
         if (self.width, self.height) == (width, height) {
             return self.clone();
         }
         let mut wide = Vec::with_capacity(3 * width * self.height);
-        let columns = resampling(self.width, width);
+        let columns = resampling(self.width, width, filter);
         for row in self.rgb.chunks_exact(3 * self.width) {
             for (first, weights) in &columns {
                 let mut sum = [0f32; 3];
@@ -49,7 +50,7 @@ impl Image {
             }
         }
         let mut rgb = Vec::with_capacity(3 * width * height);
-        for (first, weights) in &resampling(self.height, height) {
+        for (first, weights) in &resampling(self.height, height, filter) {
             let mut sum = vec![0f32; 3 * width];
             for (row, w) in wide[3 * width * first..].chunks_exact(3 * width).zip(weights) {
                 sum.iter_mut().zip(row).for_each(|(sum, v)| *sum += w * f32::from(*v));
@@ -71,21 +72,45 @@ fn rounded(v: f32) -> u8 {
     v.round().clamp(0.0, 255.0) as u8
 }
 
+/// What a pixel of an image in another size is made of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Filter {
+    Cubic,
+    Lanczos,
+}
+
+impl Filter {
+    /// How many pixels away it reaches.
+    fn reach(self) -> f64 {
+        match self {
+            Self::Cubic => 2.0,
+            Self::Lanczos => 3.0,
+        }
+    }
+
+    /// The weight of a pixel at a distance.
+    fn weight(self, x: f64) -> f64 {
+        let sinc = |x: f64| if x == 0.0 { 1.0 } else { (x * PI).sin() / (x * PI) };
+        match (self, x.abs()) {
+            (_, x) if x >= self.reach() => 0.0,
+            (Self::Cubic, x) if x < 1.0 => (1.5 * x - 2.5) * x * x + 1.0,
+            (Self::Cubic, x) => (((x - 5.0) * x + 8.0) * x - 4.0) * -0.5,
+            (Self::Lanczos, x) => sinc(x) * sinc(x / 3.0),
+        }
+    }
+}
+
 /// For every pixel of a side that goes from `from` to `to` pixels: the first pixel it is made of, and the weights of
 /// that one and the next ones.
-fn resampling(from: usize, to: usize) -> Vec<(usize, Vec<f32>)> {
-    let cubic = |x: f64| match x.abs() {
-        x if x < 1.0 => (1.5 * x - 2.5) * x * x + 1.0,
-        x if x < 2.0 => (((x - 5.0) * x + 8.0) * x - 4.0) * -0.5,
-        _ => 0.0,
-    };
+fn resampling(from: usize, to: usize, filter: Filter) -> Vec<(usize, Vec<f32>)> {
     let scale = from as f64 / to as f64;
     let spread = scale.max(1.0);
+    let reach = filter.reach() * spread;
     let of_pixel = |i: usize| {
         let center = (i as f64 + 0.5) * scale;
-        let first = (center - 2.0 * spread + 0.5).floor().max(0.0) as usize;
-        let end = ((center + 2.0 * spread + 0.5).floor() as usize).min(from);
-        let weights: Vec<f64> = (first..end).map(|j| cubic((j as f64 - center + 0.5) / spread)).collect();
+        let first = (center - reach + 0.5).floor().max(0.0) as usize;
+        let end = ((center + reach + 0.5).floor() as usize).min(from);
+        let weights: Vec<f64> = (first..end).map(|j| filter.weight((j as f64 - center + 0.5) / spread)).collect();
         let sum: f64 = weights.iter().sum();
         let normal = |w: f64| (if sum == 0.0 { w } else { w / sum }) as f32;
         (first, weights.into_iter().map(normal).collect())
@@ -292,7 +317,7 @@ mod tests {
         };
         // a ramp stays one, away from the borders
         let ramp = rgb(&|x, y| (2 * x + y) as u8, 64, 48);
-        let half = ramp.resized(32, 24);
+        let half = ramp.resized(32, 24, Filter::Cubic);
         assert_eq!((half.width, half.height, half.rgb.len()), (32, 24, 3 * 32 * 24));
         for (x, y) in [(4, 4), (16, 12), (27, 19)] {
             let at = 3 * (y * 32 + x);
@@ -300,9 +325,11 @@ mod tests {
             assert!((f32::from(half.rgb[at]) - want).abs() <= 1.0, "{x}, {y}: {} for {want}", half.rgb[at]);
             assert_eq!(half.rgb[at + 1..at + 3], [7, 255]);
         }
-        assert_eq!(rgb(&|_, _| 90, 5, 9).resized(40, 3), rgb(&|_, _| 90, 40, 3));
-        for (first, weights) in resampling(100, 33) {
-            assert!(first + weights.len() <= 100 && (weights.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+        for filter in [Filter::Cubic, Filter::Lanczos] {
+            assert_eq!(rgb(&|_, _| 90, 5, 9).resized(40, 3, filter), rgb(&|_, _| 90, 40, 3));
+            for (first, weights) in resampling(100, 33, filter) {
+                assert!(first + weights.len() <= 100 && (weights.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+            }
         }
     }
 

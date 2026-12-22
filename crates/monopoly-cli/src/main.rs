@@ -222,7 +222,7 @@ struct Special {
     /// Qwen4, Inkling: layers whose experts stay in RAM, for the CPU to compute; as few as needed if not given
     #[arg(long)]
     cpu_layers: Option<usize>,
-    /// Qwen4, Qwen3.5, Inkling: take images too, with the encoder in this file (mmproj-*.gguf); the one beside the model
+    /// Qwen4, Qwen3.5, Muse, Inkling: take images too, with the encoder in this file (mmproj-*.gguf); the one beside the model
     /// if none is named
     #[arg(long, value_name = "FILE", num_args = 0..=1, require_equals = true)]
     images: Option<Option<PathBuf>>,
@@ -501,6 +501,9 @@ fn plan(load: &Load, parallel: usize) -> Result<()> {
         println!("experts   of {gpu} layers in VRAM, of {cpu} in RAM, {:.1} GiB, for the CPU", gib(plan.in_ram));
     } else if gpu > 0 {
         println!("experts   all in VRAM");
+    }
+    if plan.encoder_in_ram > 0 {
+        println!("images    with the encoder in RAM, {:.1} GiB, from where it visits the GPU", gib(plan.encoder_in_ram));
     }
     let used = plan.rest + plan.in_vram + plan.cache[0];
     let experts = match plan.places.len() {

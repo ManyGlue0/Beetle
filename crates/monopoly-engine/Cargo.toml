@@ -17,3 +17,4 @@ monopoly-core.workspace = true
 monopoly-cpu.workspace = true
 monopoly-cuda.workspace = true
 monopoly-runtime.workspace = true
+monopoly-vision.workspace = true

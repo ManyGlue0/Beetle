@@ -6,14 +6,15 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use monopoly_core::{Header, Tokenizer};
 use monopoly_cuda::attention::Attention;
-use monopoly_cuda::{DevBuf, Gpu, Limits};
+use monopoly_cuda::DevBuf;
 use monopoly_engine::{
-    After, Config as _, DFlash, Drafter, DrafterShape, Embed, FeedForward, Loader, Network, NoVision, Options, Pass, Trunk,
+    After, Config as _, DFlash, Drafter, DrafterShape, Embed, FeedForward, Loader, Network, Options, Pass, Trunk,
     dflash,
 };
 use monopoly_runtime::ChatFormat;
+use monopoly_vision::Reader;
 
-use crate::chat::Chat;
+use crate::chat::{Chat, IMAGE_TOKEN};
 use crate::config::Config;
 
 /// In the norms after a block, unlike those before one.
@@ -53,11 +54,8 @@ impl Layer {
 
 impl Network for Model {
     type Config = Config;
-    type Vision = NoVision;
 
-    fn gpu(limits: Limits) -> Result<Gpu> {
-        crate::gpu(limits)
-    }
+    const IMAGE: Option<&str> = Some(IMAGE_TOKEN);
 
     fn load(loader: &Loader, cfg: &Config, progress: &mut dyn FnMut(usize)) -> Result<Self> {
         let mut trunk = loader.trunk(cfg.n_vocab, cfg.n_embd, cfg.rms_eps)?;
@@ -86,8 +84,8 @@ impl Network for Model {
         After::AddNormed { w: &self.layers[l].after_ff, eps: AFTER_EPS }
     }
 
-    fn chat(_: &Header, tokenizer: Arc<Tokenizer>, _: Option<&NoVision>) -> Result<Arc<dyn ChatFormat>> {
-        Ok(Arc::new(Chat::new(tokenizer)?))
+    fn chat(_: &Header, tokenizer: Arc<Tokenizer>, images: Option<&Reader>) -> Result<Arc<dyn ChatFormat>> {
+        Ok(Arc::new(Chat::new(tokenizer, images.cloned())?))
     }
 
     fn drafter_shape(_: &Header, cfg: &Config, options: &Options) -> Result<Option<DrafterShape>> {

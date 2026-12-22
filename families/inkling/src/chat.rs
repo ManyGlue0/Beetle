@@ -18,9 +18,9 @@ use anyhow::{Context, Result, bail};
 use monopoly_core::Tokenizer;
 use monopoly_core::chat::{Effort, Event, Message, Prompt, Role, ToolCall, Utf8Stream, in_call_order};
 use monopoly_runtime::{AnswerParser, Block, ChatFormat, ImageReader, Markers};
+use monopoly_vision::Reader;
 use serde_json::{Map, Value, json};
 
-use crate::vision::Reader;
 
 const IMAGE: &str = "<|content_image|><|unused_200054|>";
 /// Stands for an image's tokens, whose embeddings come from the image encoder.

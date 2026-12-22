@@ -5,15 +5,12 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use monopoly_core::{Gguf, Header, Tokenizer};
-use monopoly_cuda::Limits;
-use monopoly_cuda::kv::KvFormats;
-use monopoly_engine::{Config as _, Network, Vision as _};
+use monopoly_engine::{Config as _, Network};
 use monopoly_runtime::{ChatFormat, Family, Free, ImageEncoder, Plan};
-use monopoly_vision::Encoder;
 
 use crate::Engine;
 use crate::config::{ARCHITECTURE, Config};
-use crate::pass::{Model, Vision};
+use crate::pass::Model;
 
 pub struct Qwen35;
 
@@ -48,9 +45,6 @@ impl Family for Qwen35 {
     }
 
     fn image_encoder(&self, model: &Header, encoder: &Path) -> Result<Box<dyn ImageEncoder>> {
-        let (cfg, tokenizer) = (Config::from_gguf(model)?, Tokenizer::from_gguf(model)?);
-        let gpu = crate::gpu(Limits::default())?;
-        let Vision(vision) = Vision::load(&gpu, encoder, &tokenizer, &cfg.shape(KvFormats::default()))?;
-        Ok(Box::new(Encoder { vision, gpu }))
+        monopoly_engine::image_encoder::<Model>(model, encoder)
     }
 }
