@@ -150,7 +150,7 @@ impl Drop for Gpu {
 
 impl Gpu {
     /// Open a device with the shared kernels and those of `fatbins`.
-    pub fn new(ordinal: usize, fatbins: &[&[u8]], limits: Limits) -> Result<Self> {
+    pub fn new(ordinal: usize, fatbins: &[&[&[u8]]], limits: Limits) -> Result<Self> {
         spin_on_sync(ordinal);
         let ctx = CudaContext::new(ordinal).context("opening the GPU (is an NVIDIA driver installed?)")?;
         // SAFETY: cudarc's own buffers, which the tracking is for, are not used
@@ -186,7 +186,11 @@ impl Gpu {
             ctx,
         };
         for fatbin in [KERNELS, fatbins].concat() {
-            let module = unsafe { result::module::load_data(fatbin.as_ptr().cast()) }
+            let load = |code: &&[u8]| unsafe { result::module::load_data(code.as_ptr().cast()) };
+            let mut tries = fatbin.iter().map(load);
+            let first = tries.next().context("a file without kernels")?;
+            let module = first
+                .or_else(|error| tries.find_map(Result::ok).ok_or(error))
                 .context("loading the kernels (this build may leave out your GPU: see MONOPOLY_CUDA_ARCHS)")?;
             gpu.modules.push(Module(module));
         }
