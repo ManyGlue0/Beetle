@@ -369,6 +369,13 @@ impl Gpu {
             kernel.params,
             args.iter().map(|a| size_of_val(*a)).collect::<Vec<_>>()
         );
+        if shared > 48 << 10 {
+            // more than every block may have without asking; how much there is depends on the architecture
+            let most = sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES;
+            unsafe { sys::cuFuncSetAttribute(kernel.func, most, shared as i32) }
+                .result()
+                .with_context(|| format!("{name} needs {} KiB of shared memory per block", shared.div_ceil(1024)))?;
+        }
         let mut ptrs: Vec<*mut c_void> = args.iter().map(|&a| (a as *const dyn Param).cast_mut().cast()).collect();
         let mut profile = self.profile.lock().unwrap();
         let start = profile.is_some().then(|| self.timestamp()).transpose()?;

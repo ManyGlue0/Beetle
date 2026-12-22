@@ -927,6 +927,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "monopoly-glm"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "half",
+ "monopoly-core",
+ "monopoly-cuda",
+ "monopoly-nvcc",
+ "monopoly-runtime",
+ "serde_json",
+]
+
+[[package]]
 name = "monopoly-nvcc"
 version = "0.1.0"
 dependencies = [
