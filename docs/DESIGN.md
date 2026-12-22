@@ -3,8 +3,8 @@
 One inference engine for many model families. It replaces FlashQwen, InklingEngine, GLM-SSD and DeepSeek-SSD, and
 makes adding a family a matter of writing one crate instead of one engine.
 
-Status: all milestones are done. The four ported families are as fast as in their engines, and the fifth, written for
-Monopoly, is measured against llama.cpp ([PORTS.md](PORTS.md)).
+Status: milestones 1 to 8 are done. The four ported families are as fast as in their engines, and the fifth, written for
+Monopoly, is measured against llama.cpp ([PORTS.md](PORTS.md)). The first release comes after milestone 17.
 Sections marked **open** are not decided yet.
 
 ## Decisions
@@ -201,6 +201,23 @@ GLM-SSD's benchmark suite, which locks budgets and requires identical tokens bet
 8. **A small dense model**, written from the [guide](ADDING-A-FAMILY.md), to test that the guide and the core hold up.
    Done, with Qwen3.5 to 3.8. Its layers are gated DeltaNets and attention as in Qwen4, so those and Qwen4's image
    encoder moved to the core. What the guide had left out is in it now.
+
+Before the first release, each family with text, images, drafts and LoRA adapters:
+
+9. **Muse Glimmer 1.5** and 1.0. Dense, with a sliding window in most layers, and a DFlash2 drafter like Inkling's.
+10. **LFM 2 to 3**, and Liquid AI's d1: short convolutions and attention, dense or with experts.
+11. **Dense layers on the CPU**, for all dense families, when a model does not fit in VRAM.
+12. **Gemma 4**, all sizes: dense or with experts, embeddings per layer in the small ones, and drafters in files of their
+    own.
+13. **Mistral 5 Nano**: DeltaNets, sparse attention, hyper-connections and 512 experts in a small space, in VRAM, in RAM and
+    on the SSD.
+14. **Audio input**, in the server and in `chat`.
+15. **Video input**, as a series of pictures.
+16. **Spoken answers**, for the models that can speak.
+17. **The release.** Programs for Windows and Linux that run on RTX 20 to 50 cards, a one-line installer, and
+    `docs/PERFORMANCE.md` with speeds against other engines.
+
+Training adapters for the new families comes later.
 
 ## Risks
 
