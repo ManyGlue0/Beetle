@@ -1082,6 +1082,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "monopoly-deepseek"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "half",
+ "monopoly-core",
+ "monopoly-cpu",
+ "monopoly-cuda",
+ "monopoly-nvcc",
+ "monopoly-runtime",
+ "monopoly-store",
+ "serde_json",
+]
+
+[[package]]
 name = "monopoly-families"
 version = "0.1.0"
 dependencies = [

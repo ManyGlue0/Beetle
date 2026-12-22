@@ -121,6 +121,8 @@ With a drafter, 3 guesses in each pass:
   Through the server, six requests with one or two pictures, a follow-up question and `reasoning_effort: none` get the
   same answers from both engines when neither drafts. Monopoly also drafts in conversations with pictures, which
   InklingEngine does not: 130 to 180 tok/s instead of 125.
+- **Linux** writes the same 200 tokens as Windows to the last character, with DFlash2 at 173 tok/s and with `--vram 14`,
+  which keeps 5 layers in RAM.
 - **Several requests** at once write what each writes alone, also with a drafter, an adapter and 4 layers on the CPU
   together. The one exception found was a choice between two tokens 0.07 apart.
 - **Without reasoning** (`none`, or a closed budget) and without tools to call, Monopoly opens the answer for the model.
