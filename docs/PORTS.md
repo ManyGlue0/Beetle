@@ -138,3 +138,47 @@ Training, 8 examples in each step, rank 16:
 - **Adapter:** after 6 steps on conversations it was the same to the last bit. The tweets came out as close to
   InklingEngine's as two runs of InklingEngine are to each other. Monopoly's runs are now all the same: InklingEngine
   adds up the size of the gradient in an order that changes from run to run.
+
+## DeepSeek V4 Flash, against DeepSeek-SSD (its only commit, 1f09840)
+
+DeepSeek-V4-Flash IQ2XXS (80.8 GiB) on an NVMe drive that reads 6.5 GB/s, greedy, 64 tokens written, December 2026.
+Both engines get the same memory for experts. Monopoly needs at least 0.16 GiB of RAM for them, so in the first two rows
+it has 0.2 GiB where DeepSeek-SSD has none.
+
+| Experts in VRAM + RAM | | DeepSeek-SSD | Monopoly |
+|---|---|---|---|
+| 4 GiB, prompt of 87 tokens | prompt | 7.6 tok/s | 10.1 tok/s |
+| | decoding | 4.2 tok/s | 4.1 tok/s |
+| | peak VRAM, the desktop included | 13.7 GiB | 13.0 GiB |
+| 4 GiB, prompt of 3220 tokens | prompt | 26.2 tok/s | 39.9 tok/s |
+| | decoding | 3.6 tok/s | 3.6 tok/s |
+| | peak VRAM | 13.8 GiB | 13.1 GiB |
+| 9.9 + 4 GiB, prompt of 87 tokens | prompt | 7.4 tok/s | 10.1 tok/s |
+| | decoding | 5.8 tok/s | 6.1 tok/s |
+| | peak VRAM | 19.7 GiB | 19.1 GiB |
+| 12.9 + 8 GiB, prompt of 87 tokens | prompt | 7.1 tok/s | 10.1 tok/s |
+| | decoding | 6.7 tok/s | 7.2 tok/s |
+| | peak VRAM | 23.0 GiB | 22.4 GiB |
+
+Without any options Monopoly takes 13.9 GiB of VRAM and 12.4 GiB of RAM for experts here and writes 7.5 tok/s.
+
+- **Tokens:** the same text as DeepSeek-SSD for a short question, for code and after a prompt of 3224 tokens.
+- **Logits:** identical to the last bit, on Windows, where the two were compared.
+- **Rounding:** this model is unusually sensitive, because its activations are rounded to 8 bits between the operations.
+  One different last bit before that moves the logits by 0.2 to 0.5 (root mean square), and at a near-tie the text takes
+  another turn. Three things do so:
+  - *Fast math.* The other families' kernels are compiled with `--use_fast_math`, as in their engines. DeepSeek-SSD's
+    are not, so these are built with `build_exact`.
+  - *A long prompt in one go or token by token.* Beyond 128 tokens the two add up the window's values in different
+    orders. DeepSeek-SSD does the same.
+  - *Windows or Linux.* The weights of the chosen experts come from the `exp` and `ln_1p` of the system's library, whose
+    last bits differ. Computed in 64 bits and then rounded, all logits are equal on both. The 32-bit ones stayed, since
+    they are what DeepSeek-SSD uses.
+
+What is different on purpose:
+
+- Memory for experts is chosen automatically. In DeepSeek-SSD it is a number of slots, and none in RAM unless asked for.
+- Parallel requests, a prompt cache, a server with tool calls, and `--margin`, which takes an expert in memory instead of
+  one on the drive if its score is nearly as high. With a margin of 0.05 one short chat ran at 9.4 tok/s instead of 7.5.
+- Prompts go through in chunks of 2048 tokens. `--chunk 4096` read 3220 tokens at 46.0 instead of 39.5 tok/s, for 0.4 GiB
+  more VRAM.

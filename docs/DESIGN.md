@@ -3,8 +3,8 @@
 One inference engine for many model families. It replaces FlashQwen, InklingEngine, GLM-SSD and DeepSeek-SSD, and
 makes adding a family a matter of writing one crate instead of one engine.
 
-Status: milestones 1 to 6 are done but for Qwen4 streamed from an SSD: Qwen4, GLM-5.3-Flash and Inkling 2 are as fast as in
-their engines ([PORTS.md](PORTS.md)). DeepSeek, milestone 7, is next.
+Status: milestones 1 to 7 are done but for Qwen4 streamed from an SSD, which is next. All four families are as fast as in
+their engines ([PORTS.md](PORTS.md)).
 Sections marked **open** are not decided yet.
 
 ## Decisions
@@ -132,7 +132,7 @@ The planner takes the free VRAM and RAM, reserves the context, and then:
 2. If the rest fits in RAM, the fewest layers that make it fit become `Cpu`, spread over the depth as today.
 3. Otherwise the layers stream, and the caches take what is left of both budgets.
 
-Qwen4 can be in the first two places and GLM in the third so far. `monopoly plan <model>` prints the result without
+Qwen4 and Inkling can be in the first two places, GLM and DeepSeek in the third so far. `monopoly plan <model>` prints the result without
 loading anything, with the read speed of the model's disk if experts come from there, and flags override each choice.
 
 **Not mixed: `Cpu` and `Stream`.** When an expert is already in RAM, running it on the CPU might beat copying it to the
@@ -195,7 +195,7 @@ GLM-SSD's benchmark suite, which locks budgets and requires identical tokens bet
    Linux was checked in WSL: all tests pass, Qwen4 and GLM run, but the models were on a Windows disk, so the speed of
    the reads is not known.
 6. **Inkling 2.** With the DFlash2 and DSpark drafters, images, LoRA and training. Done; InklingEngine can be archived.
-7. **DeepSeek V4 Flash.** Host side rewritten in Rust. DeepSeek-SSD can be archived.
+7. **DeepSeek V4 Flash.** Host side rewritten in Rust. Done; DeepSeek-SSD can be archived.
 8. **A small dense model**, written from the "adding a family" guide alone, to test that the guide and the core hold up.
 
 ## Risks
@@ -203,7 +203,6 @@ GLM-SSD's benchmark suite, which locks budgets and requires identical tokens bet
 - **The interface is shaped by Qwen4 alone.** GLM comes second because it is the most different; no interface is
   treated as final before it runs.
 - **Sharing kernels costs speed.** A shared kernel replaces a family's own only when the benchmark shows no loss.
-- **Streaming with parallel requests or images** does not exist in any engine yet. Both work in `Gpu` and `Cpu` modes
-  first.
+- **Streaming with images** does not exist in any engine yet. It works in `Gpu` and `Cpu` modes first.
 - **Turing cards (RTX 20xx).** Qwen4 and Inkling run on them, while GLM's attention kernel needs Ampere's larger shared
   memory. Minimum GPU is therefore per family until that kernel has a second version.

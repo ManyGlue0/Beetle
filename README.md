@@ -7,13 +7,13 @@ on the CPU or stream them from an SSD.
 server, with images, parallel requests and speculative decoding by its drafting head. If a model does not fit in VRAM,
 the experts of some layers stay in RAM, where the CPU computes them. GLM-5.3-Flash, with 89 GiB of experts streamed from
 an SSD, is as fast as in GLM-SSD and gives the same tokens. Inkling 2 has everything InklingEngine has: both of its
-drafters, images, LoRA adapters and [training them](docs/TRAINING.md), and experts in RAM if VRAM is short. For DeepSeek
-the base is there: GGUF files, tokenizers, and weight formats on CPU and GPU. The plan is in
-[docs/DESIGN.md](docs/DESIGN.md).
+drafters, images, LoRA adapters and [training them](docs/TRAINING.md), and experts in RAM if VRAM is short. DeepSeek
+V4 Flash, 81 GiB and streamed from an SSD too, gives the same tokens as DeepSeek-SSD, reads prompts faster and writes
+about as fast or a little faster. The plan is in [docs/DESIGN.md](docs/DESIGN.md).
 
-Monopoly will bring these engines together:
+Monopoly brings these engines together:
 
-| Family | Today |
+| Family | Comes from |
 |---|---|
 | Qwen4 | [FlashQwen](https://github.com/ManyGlue0/FlashQwen) |
 | Inkling 2 | [InklingEngine](https://github.com/ManyGlue0/InklingEngine) |
