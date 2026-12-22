@@ -25,7 +25,14 @@ fn nvcc() -> PathBuf {
 /// `KERNELS: &[&[&[u8]]]`, the fatbins to open a `Gpu` with: for each file those that hold its kernels, of which the first
 /// that the GPU can run is taken. A file is compiled again only when it or something it includes has changed.
 pub fn build() {
-    build_as(false);
+    build_as(false, true);
+}
+
+/// `build` with exact division, roots and denormals (no `--use_fast_math`), for a family whose original computes with
+/// them. Where a model's activations are rounded to 8 bits between the operations, a different last bit before the
+/// rounding makes visibly different logits.
+pub fn build_exact() {
+    build_as(false, false);
 }
 
 /// `build` in two steps, as programs with kernels in several files are built: compile, then link. It changes how many
@@ -33,10 +40,10 @@ pub fn build() {
 /// if there are few blocks and it has to spill the rest to memory: GLM's scan of a prompt got 40 registers and was
 /// several times slower than with 255.
 pub fn build_linked() {
-    build_as(true);
+    build_as(true, true);
 }
 
-fn build_as(linked: bool) {
+fn build_as(linked: bool, fast_math: bool) {
     let kernels = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("kernels");
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     println!("cargo:rerun-if-changed={}", kernels.display());
@@ -55,7 +62,7 @@ fn build_as(linked: bool) {
 
     let dirs = [kernels.as_path(), Path::new(SHARED_KERNELS)];
     let (gpus, later) = architectures();
-    let options = options(&dirs);
+    let options = options(&dirs, fast_math);
     let whole = [&options[..], &gpus, &later].concat();
     // linking leaves the PTX out, so that needs a file of its own
     let ptx = |fatbin: &Path| fatbin.with_extension("ptx.fatbin");
@@ -91,9 +98,9 @@ fn build_as(linked: bool) {
 }
 
 /// nvcc's options, all but the files and the architectures.
-fn options(include: &[&Path]) -> Vec<String> {
-    let mut options: Vec<String> =
-        ["--fatbin", "-O3", "-std=c++17", "--use_fast_math", "-lineinfo"].map(String::from).into();
+fn options(include: &[&Path], fast_math: bool) -> Vec<String> {
+    let mut options: Vec<String> = ["--fatbin", "-O3", "-std=c++17", "-lineinfo"].map(String::from).into();
+    options.extend(fast_math.then(|| "--use_fast_math".into()));
     options.extend(include.iter().map(|dir| format!("-I{}", dir.display())));
     options
 }

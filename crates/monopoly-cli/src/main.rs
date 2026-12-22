@@ -316,6 +316,9 @@ enum Dev {
         /// Process the tokens one by one instead of as a batch
         #[arg(long)]
         steps: bool,
+        /// Turn special-token strings in the text into their tokens
+        #[arg(long)]
+        special: bool,
     },
     /// Follow what another engine or version wrote and tell where this one would have gone on with another token
     Replay {
@@ -553,9 +556,10 @@ fn model_name(path: &Path) -> String {
 
 fn dev(command: Dev) -> Result<()> {
     match command {
-        Dev::Logits { load, text, out, n, steps } => {
+        Dev::Logits { load, text, out, n, steps, special } => {
             let mut engine = generate::load(&load.model, &load.options()?)?;
-            let mut tokens = engine.tokenizer().encode_text(&std::fs::read_to_string(text)?)?;
+            let (text, tokenizer) = (std::fs::read_to_string(text)?, engine.tokenizer());
+            let mut tokens = if special { tokenizer.encode_prompt(&text, &[])? } else { tokenizer.encode_text(&text)? };
             tokens.truncate(n);
             let logits = engine.all_logits(&tokens, steps)?;
             std::fs::create_dir_all(&out)?;
