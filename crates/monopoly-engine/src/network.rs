@@ -75,14 +75,24 @@ pub struct Rope {
 }
 
 /// A model that guesses tokens ahead, as the planner sees it.
+#[derive(Default)]
 pub struct DrafterShape {
-    /// Bytes of its weights and its scratch.
+    /// Bytes of its weights and of scratch of its own.
     pub vram: usize,
     /// What it remembers of a stream.
     pub memory: Vec<Memory>,
+    /// Its rope tables, which go after the model's.
+    pub ropes: Vec<Rope>,
+    /// The layers of the model whose inputs it reads (`Scratch::taps`).
+    pub taps: Vec<usize>,
+    /// What it needs between its kernels in the scratch of the model's passes, like `Config::scratch`: these lists go
+    /// after the model's.
+    pub scratch: Vec<Vec<usize>>,
     /// Most drafts per pass it can make, and how many it should if nothing else is said.
     pub most: usize,
     pub usual: usize,
+    /// The numbers of drafts to choose from, if not all up to that: each has passes of its own to record.
+    pub counts: Vec<usize>,
     /// How long a pass takes without drafts, in units of what each draft adds.
     pub pass: f32,
 }

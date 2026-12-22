@@ -184,7 +184,16 @@ impl Step<'_> {
 
     /// Norm and rotate the queries, and add the keys and values to the cache. The products are in `m` already.
     pub fn remember(&self, w: &Attention, h: Heads, cache: Cache, at: Places, m: &Scratch) -> Result<()> {
-        let (hd, grid) = (h.size, (h.queries + h.kv, self.t));
+        self.prepare(w, h, h.queries, cache, at, m)
+    }
+
+    /// Only add the keys and values.
+    pub fn remember_only(&self, w: &Attention, h: Heads, cache: Cache, at: Places, m: &Scratch) -> Result<()> {
+        self.prepare(w, h, 0, cache, at, m)
+    }
+
+    fn prepare(&self, w: &Attention, h: Heads, queries: usize, cache: Cache, at: Places, m: &Scratch) -> Result<()> {
+        let (hd, grid) = (h.size, (queries + h.kv, self.t));
         let (kf, vf) = (cache.formats.keys as i32, cache.formats.values as i32);
         let (q, _) = layout(w, h, m, self.t);
         let norm = |w: &Option<DevBuf>| w.as_ref().map_or(0, |w| w.ptr);
@@ -194,7 +203,7 @@ impl Step<'_> {
         };
         self.gpu.launch_shared("mp_attn_prep", grid, hd, hd * 4, args![
             q.ptr, q.row, q.head, m.k, m.v, norm(&w.q_norm), norm(&w.k_norm), m.q, cache.k.of(s), cache.v.of(s), kf,
-            vf, at.position, rows, cache.cells as i32, cache.wrap(), h.queries as i32, h.kv as i32, hd as i32,
+            vf, at.position, rows, cache.cells as i32, cache.wrap(), queries as i32, h.kv as i32, hd as i32,
             h.n_rot as i32, at.rope.of(s), at.rope.stride() as i32, h.eps,
         ])
     }
@@ -228,12 +237,21 @@ impl Step<'_> {
     /// Write which cells of a cache the tokens of a pass attend to, if that is everything before them or the last
     /// `window` positions: once, whatever the number of layers. Streams have `cells` cells each.
     pub fn spans(&self, position: u64, window: usize, cells: usize, ring: bool, spans: u64) -> Result<()> {
+        self.write_spans(position, window, (cells, ring), false, spans)
+    }
+
+    /// The same for tokens that attend to all of the pass, also to those after them.
+    pub fn block_spans(&self, position: u64, window: usize, cells: usize, ring: bool, spans: u64) -> Result<()> {
+        self.write_spans(position, window, (cells, ring), true, spans)
+    }
+
+    fn write_spans(&self, at: u64, window: usize, (cells, ring): (usize, bool), block: bool, y: u64) -> Result<()> {
         let rows = match self.tokens {
             Tokens::Next { .. } => 0u64,
             Tokens::OfStreams(rows) => rows,
         };
         self.gpu.launch("mp_attn_spans", self.t.div_ceil(256), 256, args![
-            position, rows, cells as i32, window as i32, if ring { cells as i32 } else { 0 }, self.t as i32, spans,
+            at, rows, cells as i32, window as i32, if ring { cells as i32 } else { 0 }, self.t as i32, block as i32, y,
         ])
     }
 

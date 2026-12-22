@@ -13,12 +13,13 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use half::bf16;
-use monopoly_cuda::ops::Q8;
+use monopoly_cuda::ops::{Q8, Rows};
+use monopoly_cuda::selector::{BEST, Guesses, RANK, Selector};
 use monopoly_cuda::{DevBuf, Gpu, args};
 use serde_json::Value;
 
 use super::safetensors::Safetensors;
-use super::{BLOCK, Bench, Block, F32, Layer, RANK, Shape, Size};
+use super::{BLOCK, Bench, Block, F32, Layer, Shape, Size};
 use crate::chunk::{embed, normalize, products};
 use crate::config::{Config, HEAD, HEADS_KV, KV, WIDTH};
 use crate::decode::ROW;
@@ -26,8 +27,6 @@ use crate::format::Format;
 use crate::state::CHUNK;
 use crate::weights::{Memory, Table, q8};
 
-/// Tokens the selector takes one of.
-const BEST: usize = 16;
 /// Weights of the convolutions of a row: two taps before and after a part of a layer, in groups of 16 values.
 const CONV: usize = 2 * 2 * WIDTH / 16;
 
@@ -37,17 +36,11 @@ pub struct DFlash2 {
     join: Table,
     join_norm: DevBuf,
     norm: DevBuf,
-    /// The selector: what it makes of a row, and its rows for the token before and for the token to come.
-    gate: DevBuf,
-    before: DevBuf,
-    after: DevBuf,
+    selector: Selector,
     /// The last token, then mask tokens (i32).
     block: DevBuf,
     conv: DevBuf,
     mixed: DevBuf,
-    best: DevBuf,
-    best_logits: DevBuf,
-    gates: DevBuf,
 }
 
 struct DLayer {
@@ -139,9 +132,15 @@ impl Loader<'_> {
         self.gpu.upload(&values)
     }
 
-    fn bf16(&mut self, name: &str, shape: &[usize]) -> Result<DevBuf> {
-        let bits: Vec<u16> = self.file.bf16(name, shape)?.into_iter().map(bf16::to_bits).collect();
-        self.gpu.upload(&bits)
+    fn selector(&mut self, tokens: usize) -> Result<Selector> {
+        let mut bits = |part: &str, shape: [usize; 2]| -> Result<Vec<u16>> {
+            let values = self.file.bf16(&format!("candidate_selector.{part}"), &shape)?;
+            Ok(values.into_iter().map(bf16::to_bits).collect())
+        };
+        let gate = bits("hidden_projection.weight", [RANK, WIDTH])?;
+        let before = bits("predecessor_codebook", [tokens, RANK])?;
+        let after = bits("successor_codebook", [tokens, RANK])?;
+        Selector::new(self.gpu, &gate, &before, &after, BLOCK)
     }
 
     /// Matrices with rows of `k` values as one in q8, a scale (F16) for 32 values.
@@ -193,21 +192,15 @@ impl DFlash2 {
         ensure!(mask < c.n_tokens, "{}: its mask is not a token of the model", path.display());
         let mut l = Loader { gpu, file: Safetensors::open(&weights)? };
         let rows = |values: usize| gpu.alloc(BLOCK * values * F32);
-        let selector = |part: &str| format!("candidate_selector.{part}");
         let drafter = Self {
             layers: (0..shape.windows.len()).map(|i| l.layer(i, &shape)).collect::<Result<_>>()?,
             join: l.matrices(&[("fc.weight", WIDTH)], 4 * WIDTH)?,
             join_norm: l.floats("hidden_norm.weight", &[WIDTH])?,
             norm: l.floats("norm.weight", &[WIDTH])?,
-            gate: l.bf16(&selector("hidden_projection.weight"), &[RANK, WIDTH])?,
-            before: l.bf16(&selector("predecessor_codebook"), &[c.n_vocab, RANK])?,
-            after: l.bf16(&selector("successor_codebook"), &[c.n_vocab, RANK])?,
+            selector: l.selector(c.n_vocab)?,
             block: gpu.upload(&[mask as i32; BLOCK])?,
             conv: rows(CONV)?,
             mixed: rows(WIDTH)?,
-            best: rows(BEST)?,
-            best_logits: rows(BEST)?,
-            gates: rows(RANK)?,
         };
         Ok((drafter, shape))
     }
@@ -256,11 +249,15 @@ impl DFlash2 {
             leave(&l.ffn_conv)?;
         }
         b.head(on, &self.norm, t)?;
-        let (best, best_logits, gates) = (self.best.ptr, self.best_logits.ptr, self.gates.ptr);
-        let args = args![b.logits.ptr, c.n_vocab as i32, c.n_tokens as i32, b.shape.softcap, best, best_logits];
-        gpu.launch("ink_df_topk16", t, 1024, args)?;
-        gpu.launch("ink_df_gate", (RANK / 8, t), 256, args![self.gate.ptr, b.last.ptr, gates])?;
-        let args = args![best, best_logits, gates, self.before.ptr, self.after.ptr, b.tokens.ptr, k as i32];
-        gpu.launch("ink_df_select", 1, 512, args)
+        // the first row is the last token's own
+        let guesses = Guesses {
+            logits: Rows { ptr: b.logits.at(c.n_vocab * F32), stride: c.n_vocab },
+            vocabulary: c.n_tokens,
+            scale: 1.0,
+            cap: b.shape.softcap,
+            hidden: b.last.at(ROW),
+            count: k,
+        };
+        self.selector.choose(gpu, guesses, b.tokens.ptr)
     }
 }

@@ -82,17 +82,17 @@ fn footprint<'a, C: Config>(
     ensure!((1..=shape.context).contains(&context), "the model's context has {} tokens", shape.context);
 
     let short = SHORT.max(1 + drafts);
-    let scratch = Scratch::bytes(cfg, shape, 1) + Scratch::bytes(cfg, shape, short);
     // for each draft; the logits of a short pass, and of each stream's copy
     let changing = State::changing_bytes(shape.layers.iter().flatten());
     let logits = shape.vocab * F32;
-    let fixed = scratch + (streams + short) * logits + RESERVE;
+    let fixed = (streams + short) * logits + RESERVE;
     let rest = move |context: usize, chunk: usize, head| {
         let drafter = drafter.filter(|_| head);
         let memory = drafter.map_or(&[][..], |d| &d.memory);
         let of_drafter = drafter.map_or(0, |d| d.vram + drafts * changing + logits);
         let states = streams * State::bytes(shape, memory, Rooms::new(context, chunk.max(short)));
-        vram_bytes(model, shape) + of_drafter + fixed + Scratch::bytes(cfg, shape, chunk) + states
+        let scratch: usize = [1, short, chunk].iter().map(|&cap| Scratch::bytes(cfg, shape, drafter, cap)).sum();
+        vram_bytes(model, shape) + of_drafter + fixed + scratch + states
     };
     Ok(Footprint {
         experts: Vec::new(),

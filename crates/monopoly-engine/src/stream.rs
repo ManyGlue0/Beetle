@@ -13,6 +13,7 @@ use monopoly_core::{Gguf, Tokenizer};
 use monopoly_cuda::{DevBuf, Gpu};
 use monopoly_runtime::{Begun, ChatFormat, Drafted, Input, Model, Pace, Rarity, Row, Span};
 
+use crate::draft::PassRows;
 use crate::engine::{Engine, Work};
 use crate::network::{Network, Vision};
 use crate::pass::Tokens;
@@ -215,7 +216,8 @@ impl<N: Network> Engine<N> {
 
         for (i, row) in rows.iter().enumerate() {
             if let Some(d) = &self.drafting {
-                d.drafter.after(self, row.stream, &short.scratch, i, 1)?;
+                let position = short.rows.at((2 * i + 1) * 4);
+                d.drafter.after(self, row.stream, PassRows { b: &short.scratch, first: i, n: 1, position })?;
             }
             let history = &self.streams[row.stream].tokens;
             if row.allowed.is_none() && !row.sampling.is_greedy() {

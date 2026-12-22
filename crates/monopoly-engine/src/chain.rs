@@ -4,11 +4,10 @@
 use anyhow::Result;
 use monopoly_cuda::DevBuf;
 
-use crate::draft::Drafter;
+use crate::draft::{Drafter, PassRows};
 use crate::engine::{Engine, Work};
 use crate::network::Network;
 use crate::pass::{Pass, Tokens};
-use crate::state::Scratch;
 
 /// The head's own part of it.
 pub trait Head<N: Network> {
@@ -46,9 +45,9 @@ impl<N: Network, H: Head<N>> Drafter<N> for Chain<H> {
         gpu.copy(before, kept, size)
     }
 
-    fn after(&self, e: &Engine<N>, stream: usize, b: &Scratch, first: usize, n: usize) -> Result<()> {
+    fn after(&self, e: &Engine<N>, stream: usize, rows: PassRows) -> Result<()> {
         let (before, size) = self.before(e, stream);
-        e.gpu().copy(before, b.x.at((first + n - 1) * size), size)
+        e.gpu().copy(before, rows.b.x.at((rows.first + rows.n - 1) * size), size)
     }
 
     fn draft(&self, e: &Engine<N>, s: usize, rows: &[u32], n: usize, fresh: bool) -> Result<()> {

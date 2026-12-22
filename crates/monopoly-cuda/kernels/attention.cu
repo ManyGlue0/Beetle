@@ -36,13 +36,13 @@ __device__ __forceinline__ int attn_chunks(int T, int NS) { return max(1, min(NS
 
 // The cells of tokens that attend to everything up to themselves, or to the last `window` tokens, for
 // mp_attn_split_HD_G without a list: spans [T][4] = how many, the first one, and the stream's first cell. The tokens are
-// at *posp and on, or those of rt. wrap: the cells are a ring of so many.
+// at *posp and on, or those of rt. wrap: the cells are a ring of so many. block: they see those after them too.
 MP_KERNEL void mp_attn_spans(const int* __restrict__ posp, const int* __restrict__ rt, int ctx, int window, int wrap, int T,
-                             int* __restrict__ spans) {
+                             int block, int* __restrict__ spans) {
     const int t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= T) return;
     const int n = (rt ? rt[2 * t + 1] : *posp + t) + 1, count = window ? min(n, window) : n;
-    spans[4 * t] = count;
+    spans[4 * t] = count + (block ? T - 1 - t : 0);
     spans[4 * t + 1] = ring_cell(n - count, wrap);
     spans[4 * t + 2] = rt ? rt[2 * t] * ctx : 0;
 }

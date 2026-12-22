@@ -59,7 +59,14 @@ impl Network for Model {
         let mut memory = cfg.attention(options.kv);
         memory.push(Memory::Changing(cfg.n_embd * size_of::<f32>()));
         let vram = monopoly_engine::room(model.tensors.iter().filter(|t| t.name.starts_with(&start)));
-        Ok(Some(DrafterShape { vram, memory, most: SHORT - 1, usual: DRAFTS, pass: PASS }))
+        Ok(Some(DrafterShape {
+            vram,
+            memory,
+            most: SHORT - 1,
+            usual: DRAFTS,
+            pass: PASS,
+            ..DrafterShape::default()
+        }))
     }
 
     fn drafter(loader: &Loader, cfg: &Config, _: &Options) -> Result<Box<dyn Drafter<Self>>> {

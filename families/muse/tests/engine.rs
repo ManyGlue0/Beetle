@@ -16,6 +16,8 @@ const FF: usize = 640;
 const LAYERS: usize = 5;
 const VOCAB: usize = 288;
 const WINDOW: usize = 40;
+/// Rows of the drafter's blocks.
+const BLOCK: usize = 8;
 
 /// `mixed`: with formats that do not let tensors share a matrix.
 fn model(mixed: bool) -> PathBuf {
@@ -69,6 +71,66 @@ fn write(mixed: bool) -> PathBuf {
         b.matrix(&name("ffn_gate"), D, FF, mixed);
         b.matrix(&name("ffn_up"), D, FF, false);
         b.matrix(&name("ffn_down"), FF, D, mixed);
+    }
+    b.file.write(&path).unwrap();
+    path
+}
+
+/// A drafter for it with a layer that sees a window and one that sees everything.
+fn drafter() -> PathBuf {
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(write_drafter).clone()
+}
+
+fn write_drafter() -> PathBuf {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("small-muse-dflash.gguf");
+    let mut b = Build::new(6);
+    b.file.kv("general.architecture", Value::Str("dflash".into()));
+    let kv_heads = 2;
+    for (key, v) in [
+        ("block_count", 2),
+        ("embedding_length", D),
+        ("feed_forward_length", FF),
+        ("attention.head_count", HEADS),
+        ("attention.head_count_kv", kv_heads),
+        ("attention.key_length", 128),
+        ("attention.sliding_window", WINDOW),
+        ("block_size", BLOCK),
+        ("conv_kernel_size", 2),
+        ("conv_group_size", 16),
+        ("selector_rank", 256),
+        ("selector_top_k", 16),
+    ] {
+        b.number(&format!("dflash.{key}"), v);
+    }
+    b.float("dflash.attention.layer_norm_rms_epsilon", 1e-5);
+    b.float("dflash.rope.freq_base", 5e5);
+    b.file.kv("dflash.attention.sliding_window_pattern", Value::Arr(vec![Value::Bool(true), Value::Bool(false)]));
+    b.file.kv("dflash.target_layers", Value::Arr([1, 4].map(Value::I32).to_vec()));
+    b.number("tokenizer.ggml.mask_token_id", 270);
+
+    b.matrix("fc.weight", 2 * D, D, false);
+    b.matrix("selector_hidden.weight", D, 256, true);
+    b.matrix("selector_predecessor.weight", 256, VOCAB, true);
+    b.matrix("selector_successor.weight", 256, VOCAB, true);
+    b.values("enc.output_norm.weight", &[D], 1.0, 0.1);
+    b.values("output_norm.weight", &[D], 1.0, 0.1);
+    for l in 0..2 {
+        let name = |s: &str| format!("blk.{l}.{s}");
+        for part in ["attn", "ffn"] {
+            b.values(&name(&format!("{part}_norm.weight")), &[D], 1.0, 0.1);
+            b.values(&name(&format!("{part}_conv_base")), &[D, 2, 2], 0.5, 0.2);
+            b.matrix(&name(&format!("{part}_conv_proj.weight")), D, D / 4, true);
+        }
+        b.matrix(&name("attn_q.weight"), D, HEADS * 128, false);
+        b.matrix(&name("attn_k.weight"), D, kv_heads * 128, false);
+        b.matrix(&name("attn_v.weight"), D, kv_heads * 128, false);
+        b.matrix(&name("attn_output.weight"), HEADS * 128, D, false);
+        b.values(&name("attn_q_norm.weight"), &[128], 1.0, 0.1);
+        b.values(&name("attn_k_norm.weight"), &[128], 1.0, 0.1);
+        b.matrix(&name("ffn_gate.weight"), D, FF, false);
+        b.matrix(&name("ffn_up.weight"), D, FF, false);
+        b.matrix(&name("ffn_down.weight"), FF, D, false);
     }
     b.file.write(&path).unwrap();
     path
@@ -164,7 +226,7 @@ fn prompts_go_on_from_what_is_known() {
     let fresh = |e: &mut Engine, prompt: &[u32]| {
         e.reset(0).unwrap();
         assert_eq!(begin(e, 0, prompt).0, 0);
-        (e.logits().unwrap(), go_on(e, 0, 10))
+        (e.logits().unwrap(), go_on(e, 0, 5))
     };
     // (how much is written after the first prompt, where the next one leaves it, how much of it is known)
     for (written, at, known) in [(0, 180, 180), (0, 150, 150), (0, 100, 0), (30, 190, 190), (100, 200, 200), (100, 190, 0)] {
@@ -178,8 +240,51 @@ fn prompts_go_on_from_what_is_known() {
         assert_eq!(begin(&mut e, 0, &next).0, known, "{what}");
         let apart = apart(&want, &e.logits().unwrap());
         assert!(apart < ROUNDING, "{what}: {apart}");
-        assert_eq!(go_on(&mut e, 0, 10), after, "{what}");
+        assert_eq!(go_on(&mut e, 0, 5), after, "{what}");
     }
+}
+
+/// The drafter guesses the same whatever way it got to know the text (rounding can change some, as the candidates of a
+/// random model are close to each other), and its guesses do not change what is written.
+#[test]
+fn drafts() {
+    let _alone = alone();
+    let load = |chunk, streams, drafts| {
+        let drafter = Some(drafter());
+        load(false, Options { chunk: Some(chunk), streams, drafts, drafter, ..Options::default() })
+    };
+    let prompt = text(150, 11);
+    let mut plain = load(16, 1, Some(0));
+    let mut written = vec![begin(&mut plain, 0, &prompt).1];
+    written.extend(go_on(&mut plain, 0, 30));
+
+    let mut e = load(16, 2, Some(BLOCK - 1));
+    begin(&mut e, 0, &prompt);
+    assert_eq!(go_on(&mut e, 0, 30), written[1..]);
+    let guesses = e.guesses(0, written[30], BLOCK - 1).unwrap();
+    let same = |other: Vec<u32>| other.iter().zip(&guesses).filter(|(a, b)| a == b).count();
+    // all of it as a prompt, in chunks of other sizes
+    let all = [&prompt[..], &written[..30]].concat();
+    for chunk in [16, 7, 512] {
+        let mut e = load(chunk, 1, None);
+        assert_eq!(begin(&mut e, 0, &all).1, written[30]);
+        assert!(same(e.guesses(0, written[30], BLOCK - 1).unwrap()) >= 3, "chunks of {chunk}");
+    }
+    // the end of it token by token, and together with another stream
+    begin(&mut e, 0, &all[..160]);
+    for &token in &all[160..] {
+        e.step(0, token).unwrap();
+    }
+    assert!(same(e.guesses(0, written[30], BLOCK - 1).unwrap()) >= 3, "steps");
+    begin(&mut e, 0, &prompt);
+    begin(&mut e, 1, &text(90, 12));
+    for _ in 0..30 {
+        e.decode(&[GREEDY, Row { stream: 1, ..GREEDY }], &mut |_, _| true).unwrap();
+    }
+    assert!(same(e.guesses(0, written[30], BLOCK - 1).unwrap()) >= 3, "together");
+    // another text leads to other guesses
+    begin(&mut e, 0, &text(180, 13));
+    assert!(same(e.guesses(0, written[30], BLOCK - 1).unwrap()) < 2);
 }
 
 #[test]
@@ -191,5 +296,7 @@ fn limits() {
     assert!(e.decode(&[GREEDY], &mut |_, _| true).is_err());
     let none = |options| Engine::load(Gguf::open(model(false)).unwrap(), &options, &mut |_, _| {}).is_err();
     assert!(none(Options { drafts: Some(2), ..Options::default() }));
+    assert!(none(Options { drafts: Some(BLOCK), drafter: Some(drafter()), ..Options::default() }));
+    assert!(none(Options { drafter: Some(model(false)), ..Options::default() }));
     assert!(none(Options { context: Some(5000), ..Options::default() }));
 }

@@ -1,12 +1,16 @@
 //! The model's tensors on the GPU, and its layers.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use monopoly_core::{Header, Tokenizer};
 use monopoly_cuda::attention::Attention;
 use monopoly_cuda::{DevBuf, Gpu, Limits};
-use monopoly_engine::{After, Embed, FeedForward, Loader, Network, NoVision, Pass, Trunk};
+use monopoly_engine::{
+    After, Config as _, DFlash, Drafter, DrafterShape, Embed, FeedForward, Loader, Network, NoVision, Options, Pass, Trunk,
+    dflash,
+};
 use monopoly_runtime::ChatFormat;
 
 use crate::chat::Chat;
@@ -14,6 +18,8 @@ use crate::config::Config;
 
 /// In the norms after a block, unlike those before one.
 const AFTER_EPS: f32 = 1e-8;
+/// How long a pass takes without drafts, in units of what each adds.
+const PASS: f32 = 44.0;
 
 pub struct Model {
     cfg: Config,
@@ -70,7 +76,7 @@ impl Network for Model {
 
     fn layer(&self, p: &Pass<Self>, l: usize) -> Result<()> {
         let layer = &self.layers[l];
-        p.norm(&layer.norm_attention, 0, p.t, p.before(l))?;
+        p.enter(l, &layer.norm_attention)?;
         p.attention(&layer.attention, self.cfg.heads_of(l), &p.state.layers[l], 0, p.b.list(0))?;
         p.norm(&layer.norm_ff, 0, p.t, After::AddNormed { w: &layer.after_attention, eps: AFTER_EPS })?;
         p.feed_forward(&layer.ff, p.b.list(1))
@@ -82,5 +88,15 @@ impl Network for Model {
 
     fn chat(_: &Header, tokenizer: Arc<Tokenizer>, _: Option<&NoVision>) -> Result<Arc<dyn ChatFormat>> {
         Ok(Arc::new(Chat::new(tokenizer)?))
+    }
+
+    fn drafter_shape(_: &Header, cfg: &Config, options: &Options) -> Result<Option<DrafterShape>> {
+        let shape = |path: &PathBuf| dflash::shape(path, &cfg.shape(options.kv), options.kv, PASS);
+        options.drafter.as_ref().map(shape).transpose()
+    }
+
+    fn drafter(loader: &Loader, cfg: &Config, options: &Options) -> Result<Box<dyn Drafter<Self>>> {
+        let path = options.drafter.as_ref().context("no file with a drafter")?;
+        Ok(Box::new(DFlash::load(loader.gpu, path, &cfg.shape(options.kv))?))
     }
 }

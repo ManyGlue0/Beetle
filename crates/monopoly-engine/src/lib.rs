@@ -3,6 +3,7 @@
 //! and takes tokens through a layer (`Network`); a model that guesses tokens ahead is a `Drafter`.
 
 mod chain;
+pub mod dflash;
 mod draft;
 mod engine;
 mod load;
@@ -13,7 +14,8 @@ mod state;
 mod stream;
 
 pub use chain::{Chain, Head};
-pub use draft::Drafter;
+pub use dflash::DFlash;
+pub use draft::{Drafter, PassRows};
 pub use engine::{Engine, Short, Work};
 pub use load::{Embed, FeedForward, Loader, Soften, Trunk, check, room};
 pub use network::{Config, DrafterShape, Memory, Network, NoVision, Rope, Shape, Vision};

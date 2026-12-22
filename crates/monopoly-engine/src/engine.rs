@@ -12,9 +12,9 @@ use monopoly_cuda::{DevBuf, Gpu, Graph, Limits};
 use monopoly_runtime::{ChatFormat, Free, ImageReader, ImageRows, Placed, Plan};
 
 use crate::SHORT;
-use crate::draft::Drafting;
+use crate::draft::{Drafting, PassRows};
 use crate::load::Loader;
-use crate::network::{Config, Network, Shape, Vision};
+use crate::network::{Config, DrafterShape, Network, Shape, Vision};
 use crate::pass::{Pass, Tokens};
 use crate::plan::{Options, plan};
 use crate::state::{Rooms, Scratch, Slots, State};
@@ -35,6 +35,10 @@ pub enum Work {
     Draft { stream: usize, rows: usize, vocabulary: usize },
     /// The guess after `i` others, from the last of them.
     DraftMore { stream: usize, i: usize, vocabulary: usize },
+    /// Reading so many tokens of the last pass into the drafter's memory.
+    DraftRead { stream: usize, rows: usize },
+    /// So many guesses at once.
+    DraftBlock { stream: usize, n: usize },
     /// A pass over so many tokens of a stream that can be taken back.
     Check { stream: usize, t: usize },
     /// Taking drafts back: only the first `n` tokens of a pass stay.
@@ -70,6 +74,8 @@ pub struct Engine<N: Network> {
     pub(crate) gpu: Gpu,
     cfg: N::Config,
     pub(crate) shape: Shape,
+    /// Of the drafter that is loaded.
+    drafter: Option<DrafterShape>,
     model: Gguf,
     tokenizer: Arc<Tokenizer>,
     /// The token that starts the reasoning, if the model has one for it.
@@ -99,16 +105,21 @@ impl<N: Network> Engine<N> {
         let net = N::load(&loader, &cfg, &mut |done| progress(done, shape.layers.len()))?;
         let most = options.drafts(drafter.as_ref());
         let short = SHORT.max(1 + most);
-        let memory = drafter.as_ref().map_or(&[][..], |d| &d.memory);
-        let state = State::new(&gpu, &shape, memory, options.kv, Rooms::new(context, chunk.max(short)), options.streams)?;
-        let drafting = drafter.map(|d| {
+        let (head, rooms) = (drafter.as_ref(), Rooms::new(context, chunk.max(short)));
+        let state = State::new(&gpu, &shape, head, options.kv, rooms, options.streams)?;
+        let drafting = head.map(|d| {
             let drafter = N::drafter(&loader, &cfg, options)?;
             let (slots, drafts) = (Slots::new(&gpu, &state, most)?, gpu.alloc(short * 4)?);
-            anyhow::Ok(Drafting { drafter, most, fixed: options.drafts.is_some(), pass: d.pass, slots, drafts })
+            let counts = match options.drafts {
+                Some(_) => vec![most],
+                None if d.counts.is_empty() => (1..=most).collect(),
+                None => d.counts.clone(),
+            };
+            anyhow::Ok(Drafting { drafter, most, counts, pass: d.pass, slots, drafts })
         });
         let drafting = drafting.transpose()?;
         let short = Short {
-            scratch: Scratch::new(&gpu, &cfg, &shape, short)?,
+            scratch: Scratch::new(&gpu, &cfg, &shape, head, short)?,
             rows: gpu.alloc(SHORT * 8)?,
             logits: gpu.alloc(short * shape.vocab * F32)?,
             next: gpu.alloc(short * 4)?,
@@ -117,7 +128,7 @@ impl<N: Network> Engine<N> {
             graphs: RefCell::default(),
             batch: None,
             short,
-            single: Scratch::new(&gpu, &cfg, &shape, 1)?,
+            single: Scratch::new(&gpu, &cfg, &shape, head, 1)?,
             drafting,
             sampler: Sampler::new(&gpu)?,
             logits: gpu.alloc(shape.vocab * F32)?,
@@ -129,6 +140,7 @@ impl<N: Network> Engine<N> {
             gpu,
             cfg,
             shape,
+            drafter,
             model,
             think: tokenizer.id("<think>"),
             tokenizer,
@@ -301,7 +313,7 @@ impl<N: Network> Engine<N> {
             pass.layers()?;
             pass.last_logits(self.logits.ptr)?;
             if let Some(d) = &self.drafting {
-                d.drafter.after(self, stream, b, 0, 1)?;
+                d.drafter.after(self, stream, PassRows { b, first: 0, n: 1, position: b.position.ptr })?;
             }
             // the best token and the position after it become the input of the next step
             let input = Some((b.tokens.ptr, b.position.ptr));
@@ -365,7 +377,8 @@ impl<N: Network> Engine<N> {
     }
 
     pub fn pass<'a>(&'a self, b: &'a Scratch, t: usize, rows: Tokens<'a>) -> Pass<'a, N> {
-        Pass { gpu: &self.gpu, net: &self.net, state: &self.state, b, t, rows, images: &[] }
+        let eps = self.net.trunk().eps;
+        Pass { gpu: &self.gpu, net: &self.net, state: &self.state, b, t, rows, eps, images: &[] }
     }
 
     /// Something else than a step is about to run.
@@ -393,7 +406,7 @@ impl<N: Network> Engine<N> {
         let cap = tokens.max(2);
         if self.batch.as_ref().is_none_or(|b| b.cap < cap) {
             self.batch = None;
-            self.batch = Some(Scratch::new(&self.gpu, &self.cfg, &self.shape, cap)?);
+            self.batch = Some(Scratch::new(&self.gpu, &self.cfg, &self.shape, self.drafter.as_ref(), cap)?);
         }
         Ok(())
     }

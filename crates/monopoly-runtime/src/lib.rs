@@ -1,5 +1,6 @@
 //! What a family of models implements, and what everything that uses models is written against.
 
+mod beside;
 mod chat;
 mod family;
 pub mod function_tags;
@@ -11,6 +12,7 @@ mod rarity;
 mod tags;
 mod train;
 
+pub use beside::beside;
 pub use chat::{AnswerParser, Block, ChatFormat, Markers};
 pub use family::{Engine, Family, ImageEncoder, Options};
 pub use image::{Image, ImageReader, ImageRows, Input, Placed, Prepared, Span};

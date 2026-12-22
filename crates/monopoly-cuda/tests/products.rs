@@ -270,3 +270,42 @@ fn speed_of_short_products() {
         }
     }
 }
+
+/// The same for batches: ms, and 10^12 products of values per second. `FORMATS` and `TOKENS` in the environment say
+/// which.
+#[test]
+#[ignore = "a measurement"]
+fn speed_of_batches() {
+    let list = |name: &str, usual: &str| -> Vec<usize> {
+        let given = std::env::var(name).unwrap_or(usual.into());
+        given.split(',').map(|v| v.parse().unwrap()).collect()
+    };
+    let gpu = Gpu::new(0, &[], Limits::default()).unwrap();
+    let tokens = list("TOKENS", "1,8,16,32,64,256,1024");
+    let most = *tokens.iter().max().unwrap();
+    for (n, k) in [(39936, 6656), (8192, 6656)] {
+        let q = Q8Buf::new(&gpu, most * k).unwrap();
+        q.q8().quantize(&gpu, gpu.upload(&noise(most * k, 1)).unwrap().ptr, most * k).unwrap();
+        let (y, parts) = (gpu.alloc(most * n * 4).unwrap(), gpu.alloc(16 * most.min(64) * 39936 * 4).unwrap());
+        for fmt in list("FORMATS", "12") {
+            let w = Matrix::upload(&gpu, fmt as u32, k, &codecs::random_rows(fmt as u32, k, n, 1)).unwrap();
+            for &t in &tokens {
+                let go = || {
+                    let y = Rows { ptr: y.ptr, stride: n };
+                    ops::matmul(&gpu, &w, q.q8(), y, t, Some(&parts)).unwrap()
+                };
+                go();
+                gpu.sync().unwrap();
+                let (start, mut rounds) = (std::time::Instant::now(), 0);
+                while start.elapsed().as_secs_f64() < 0.3 {
+                    (0..5).for_each(|_| go());
+                    gpu.sync().unwrap();
+                    rounds += 5;
+                }
+                let s = start.elapsed().as_secs_f64() / rounds as f64;
+                let rate = (n * k * t) as f64 / s / 1e12;
+                println!("{n:>5} x {k:>5}, format {fmt:>3}, {t:>4} tokens: {:>7.3} ms {rate:>6.1}", s * 1e3);
+            }
+        }
+    }
+}

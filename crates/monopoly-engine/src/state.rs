@@ -6,7 +6,7 @@ use monopoly_cuda::kv::KvFormats;
 use monopoly_cuda::ops::Q8Buf;
 use monopoly_cuda::{DevBuf, Gpu, PerStream};
 
-use crate::network::{Config, Memory, Rope, Shape};
+use crate::network::{Config, DrafterShape, Memory, Rope, Shape};
 
 const F32: usize = size_of::<f32>();
 /// Numbers that say where in an image a position is.
@@ -28,7 +28,7 @@ pub struct Turns {
 pub struct State {
     pub layers: Vec<Vec<Kept>>,
     pub drafter: Vec<Kept>,
-    /// The rope tables (`rope_table`), followed by room for a (t, h, w) position per cell where images need that.
+    /// The rope tables (`rope_table`), the drafter's last, followed by room for a (t, h, w) position per cell where images need that.
     pub ropes: Vec<Turns>,
     pub kv: KvFormats,
     pub rooms: Rooms,
@@ -85,7 +85,7 @@ impl State {
     pub(crate) fn new(
         gpu: &Gpu,
         shape: &Shape,
-        drafter: &[Memory],
+        drafter: Option<&DrafterShape>,
         kv: KvFormats,
         rooms: Rooms,
         streams: usize,
@@ -105,8 +105,8 @@ impl State {
         };
         Ok(Self {
             layers: shape.layers.iter().map(layer).collect::<Result<_>>()?,
-            drafter: drafter.iter().map(keep).collect::<Result<_>>()?,
-            ropes: shape.ropes.iter().map(rope).collect::<Result<_>>()?,
+            drafter: drafter.iter().flat_map(|d| &d.memory).map(keep).collect::<Result<_>>()?,
+            ropes: shape.ropes.iter().chain(drafter.iter().flat_map(|d| &d.ropes)).map(rope).collect::<Result<_>>()?,
             kv,
             rooms,
         })
@@ -197,6 +197,11 @@ pub struct Scratch {
     pub(crate) windows: Vec<usize>,
     /// The lists of `Config::scratch`, all in the same place.
     lists: Vec<Vec<u64>>,
+    /// How many of them are the model's: the drafter's follow.
+    own_lists: usize,
+    /// The inputs of the layers `tapped`, side by side in a row for each token, quantized.
+    pub taps: Q8Buf,
+    pub(crate) tapped: Vec<usize>,
     _region: DevBuf,
 }
 
@@ -205,27 +210,84 @@ fn total(cap: usize, parts: &[usize]) -> usize {
     parts.iter().map(|&n| (cap * n * F32).next_multiple_of(256)).sum()
 }
 
+/// The sizes of a scratch, per token.
+pub(crate) struct Room {
+    pub width: usize,
+    /// The widest input of a product, and the widest output of one that is split along its input.
+    pub widest: usize,
+    pub parts: usize,
+    pub windows: Vec<usize>,
+    pub lists: Vec<Vec<usize>>,
+    pub own_lists: usize,
+    pub tapped: Vec<usize>,
+}
+
+impl Room {
+    /// For the passes of a model and what its drafter does with them. `chunks` as for `Config::scratch`.
+    fn of(
+        cfg: &impl Config,
+        shape: &Shape,
+        drafter: Option<&DrafterShape>,
+        chunks: &dyn Fn(usize) -> usize,
+    ) -> Self {
+        let mut lists = cfg.scratch(chunks);
+        let own_lists = lists.len();
+        lists.extend(drafter.iter().flat_map(|d| d.scratch.clone()));
+        Self {
+            width: shape.width,
+            widest: shape.widest,
+            parts: shape.parts,
+            windows: shape.windows(),
+            lists,
+            own_lists,
+            tapped: drafter.map_or(Vec::new(), |d| d.taps.clone()),
+        }
+    }
+
+    fn region(&self, cap: usize) -> usize {
+        self.lists.iter().map(|parts| total(cap, parts)).max().unwrap_or(0)
+    }
+
+    /// About how much VRAM a scratch for `cap` tokens takes.
+    pub fn bytes(&self, cap: usize) -> usize {
+        let quantized = self.widest + self.tapped.len() * self.width;
+        let floats = 3 * self.width + self.parts + 1;
+        self.region(cap) + cap * (floats * F32 + self.windows.len() * SPAN + quantized * 9 / 8)
+    }
+}
+
 impl Scratch {
     /// For chunks of up to `cap` tokens. A scratch for one token is for decoding: passes over it use the kernels that
     /// are fused for that.
-    pub fn new(gpu: &Gpu, cfg: &impl Config, shape: &Shape, cap: usize) -> Result<Self> {
+    pub fn new(
+        gpu: &Gpu,
+        cfg: &impl Config,
+        shape: &Shape,
+        drafter: Option<&DrafterShape>,
+        cap: usize,
+    ) -> Result<Self> {
+        Self::with(gpu, Room::of(cfg, shape, drafter, &|kv| attention::chunks(gpu, kv, cap)), cap)
+    }
+
+    pub(crate) fn with(gpu: &Gpu, room: Room, cap: usize) -> Result<Self> {
         let f = |per_token: usize| gpu.alloc(cap * per_token * F32);
-        let lists = cfg.scratch(&|kv| attention::chunks(gpu, kv, cap));
-        let windows = shape.windows();
-        let region = gpu.alloc(lists.iter().map(|parts| total(cap, parts)).max().unwrap_or(0))?;
+        let region = gpu.alloc(room.region(cap))?;
         let at = |parts: &Vec<usize>| (0..parts.len()).map(|i| region.at(total(cap, &parts[..i]))).collect();
         Ok(Self {
             cap,
             tokens: f(1)?,
             position: gpu.alloc(size_of::<i32>())?,
-            h: f(shape.width)?,
-            x: f(shape.width)?,
-            y: f(shape.width)?,
-            q8: Q8Buf::new(gpu, cap * shape.widest)?,
-            parts: f(shape.parts)?,
-            spans: gpu.alloc((windows.len() * cap * SPAN).max(1))?,
-            windows,
-            lists: lists.iter().map(at).collect(),
+            h: f(room.width)?,
+            x: f(room.width)?,
+            y: f(room.width)?,
+            q8: Q8Buf::new(gpu, cap * room.widest)?,
+            parts: f(room.parts)?,
+            spans: gpu.alloc((room.windows.len() * cap * SPAN).max(1))?,
+            windows: room.windows,
+            lists: room.lists.iter().map(at).collect(),
+            own_lists: room.own_lists,
+            taps: Q8Buf::new(gpu, (cap * room.tapped.len() * room.width).max(1))?,
+            tapped: room.tapped,
             _region: region,
         })
     }
@@ -235,6 +297,11 @@ impl Scratch {
         &self.lists[i]
     }
 
+    /// The parts of list `i` of `DrafterShape::scratch`.
+    pub fn drafter_list(&self, i: usize) -> &[u64] {
+        &self.lists[self.own_lists + i]
+    }
+
     /// The cells each token attends to with one of the model's windows.
     pub fn spans(&self, window: usize) -> u64 {
         let i = self.windows.iter().position(|&w| w == window).expect("no layer has this window");
@@ -242,9 +309,7 @@ impl Scratch {
     }
 
     /// About how much VRAM that takes.
-    pub(crate) fn bytes(cfg: &impl Config, shape: &Shape, cap: usize) -> usize {
-        let lists = cfg.scratch(&|_| if cap == 1 { attention::MOST_CHUNKS } else { 8 });
-        let region = lists.iter().map(|parts| total(cap, parts)).max().unwrap_or(0);
-        region + cap * ((3 * shape.width + shape.parts + 1) * F32 + shape.windows().len() * SPAN + shape.widest * 9 / 8)
+    pub(crate) fn bytes(cfg: &impl Config, shape: &Shape, drafter: Option<&DrafterShape>, cap: usize) -> usize {
+        Room::of(cfg, shape, drafter, &|_| if cap == 1 { attention::MOST_CHUNKS } else { 8 }).bytes(cap)
     }
 }

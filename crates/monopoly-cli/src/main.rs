@@ -226,8 +226,8 @@ struct Special {
     /// if none is named
     #[arg(long, value_name = "FILE", num_args = 0..=1, require_equals = true)]
     images: Option<Option<PathBuf>>,
-    /// Inkling: the model that guesses tokens, a DSpark file (dspark-*.gguf) or the folder of a DFlash2; the one beside
-    /// the model if none is named
+    /// The model that guesses tokens; the one beside the model if none is named. Inkling: a DSpark file (dspark-*.gguf)
+    /// or the folder of a DFlash2; Muse: a DFlash2 file (dflash-*.gguf)
     #[arg(long, value_name = "PATH")]
     drafter: Option<PathBuf>,
     /// Inkling: a LoRA adapter in llama.cpp's GGUF format, which changes how the model writes
@@ -286,22 +286,14 @@ impl Load {
     }
 }
 
-/// The file with the image encoder for a model, in its folder or the one above, where the encoder is if several
-/// quantizations share it.
+/// The file with the image encoder for a model.
 fn encoder_beside(model: &Path) -> Result<PathBuf> {
-    let folder = std::path::absolute(model)?;
-    for folder in folder.ancestors().skip(1).take(2) {
-        let files = std::fs::read_dir(folder)?.filter_map(|entry| Some(entry.ok()?.path()));
-        let name = |path: &Path| path.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
-        let mut found: Vec<PathBuf> =
-            files.filter(|path| name(path).starts_with("mmproj") && name(path).ends_with(".gguf")).collect();
+    let encoder = monopoly_runtime::beside(model, |_, name| {
         // half the size of F32, and as good
-        found.sort_by_key(|path| (!name(path).contains("bf16"), !name(path).contains("f16"), name(path)));
-        if let Some(file) = found.into_iter().next() {
-            return Ok(file);
-        }
-    }
-    bail!("there is no mmproj-*.gguf beside the model; name the file of its image encoder with --images=FILE")
+        let order = (!name.contains("bf16"), !name.contains("f16"), name.to_owned());
+        (name.starts_with("mmproj") && name.ends_with(".gguf")).then_some(order)
+    });
+    encoder.context("there is no mmproj-*.gguf beside the model; name the file of its image encoder with --images=FILE")
 }
 
 #[derive(Subcommand)]

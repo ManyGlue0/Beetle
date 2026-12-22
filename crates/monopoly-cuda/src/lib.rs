@@ -14,6 +14,7 @@ mod nvml;
 pub mod ops;
 mod pool;
 pub mod sampler;
+pub mod selector;
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_void};

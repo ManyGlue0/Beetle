@@ -24,9 +24,8 @@ pub trait Drafter<N: Network> {
     /// the scratch of the pass.
     fn read(&self, e: &Engine<N>, stream: usize, pass: &Pass<N>) -> Result<()>;
 
-    /// Take what is needed of the first `n` tokens of a pass in `b`, the last ones read of a stream, for later. Also
-    /// recorded.
-    fn after(&self, e: &Engine<N>, stream: usize, b: &Scratch, first: usize, n: usize) -> Result<()>;
+    /// Take what is needed of `rows` of a pass, the last ones read of a stream, for later. Also recorded.
+    fn after(&self, e: &Engine<N>, stream: usize, rows: PassRows) -> Result<()>;
 
     /// Guess `n` tokens after `rows`, the last ones given, and write them to `Drafting::drafts`. All of `rows` but the
     /// last have been read. `fresh`: what is known of them is what `after` took; otherwise the last pass has them as
@@ -34,12 +33,22 @@ pub trait Drafter<N: Network> {
     fn draft(&self, e: &Engine<N>, stream: usize, rows: &[u32], n: usize, fresh: bool) -> Result<()>;
 }
 
+/// Some tokens of a pass.
+#[derive(Clone, Copy)]
+pub struct PassRows<'a> {
+    pub b: &'a Scratch,
+    pub first: usize,
+    pub n: usize,
+    /// Where the position of the first is, on the device.
+    pub position: u64,
+}
+
 pub struct Drafting<N: Network> {
     pub drafter: Box<dyn Drafter<N>>,
     /// Most drafts per pass.
     pub most: usize,
-    /// Always as many, instead of as many as pay.
-    pub fixed: bool,
+    /// The numbers of drafts to choose from.
+    pub counts: Vec<usize>,
     /// How long a pass takes without drafts, in units of what each draft adds.
     pub pass: f32,
     pub slots: Slots,
@@ -59,7 +68,7 @@ impl<N: Network> Engine<N> {
         let Some(d) = self.drafting.as_ref().filter(|_| rows.iter().all(|row| self.can_draft(row))) else {
             return false;
         };
-        let expected = rows.iter().map(|row| self.streams[row.stream].pace.drafts(d.most, d.pass));
+        let expected = rows.iter().map(|row| self.streams[row.stream].pace.drafts(&d.counts, d.pass));
         let (tokens, time) = expected.fold((0.0, 0.0), |(tokens, time), (drafts, more)| {
             (tokens + more, time + d.pass + drafts as f32)
         });
@@ -128,13 +137,14 @@ impl<N: Network> Engine<N> {
 
     /// The drafter goes on after token `n` of the last pass.
     fn drafted_until(&self, s: usize, n: usize) -> Result<()> {
-        self.drafting().drafter.after(self, s, &self.short.scratch, 0, n)
+        let b = &self.short.scratch;
+        self.drafting().drafter.after(self, s, PassRows { b, first: 0, n, position: b.position.ptr })
     }
 
     /// Guess the tokens after `rows`, and start the pass over the last one and the guesses.
     fn draft(&mut self, s: usize, rows: &[u32], fresh: bool) -> Result<()> {
         let d = self.drafting();
-        let n = if d.fixed { d.most } else { self.streams[s].pace.drafts(d.most, d.pass).0 };
+        let n = self.streams[s].pace.drafts(&d.counts, d.pass).0;
         d.drafter.draft(self, s, rows, n, fresh)?;
         self.start_check(s, *rows.last().expect("no token to go on from"), n)
     }
@@ -166,6 +176,16 @@ impl<N: Network> Engine<N> {
         ensure!((1..=d.most).contains(&drafts.len()), "{} drafts (1 to {} are possible)", drafts.len(), d.most);
         self.gpu.write(d.drafts.ptr, drafts)?;
         self.start_check(s, next, drafts.len())
+    }
+
+    /// What the drafter would try after `next`: `n` tokens.
+    #[doc(hidden)]
+    pub fn guesses(&mut self, s: usize, next: u32, n: usize) -> Result<Vec<u32>> {
+        self.settle(s)?;
+        self.leave_step();
+        let d = self.drafting();
+        d.drafter.draft(self, s, &[next], n, true)?;
+        self.gpu.read(d.drafts.ptr, n)
     }
 
     /// Wait for the pass that has been started. The stream then has all of its tokens. Returns the drafts.

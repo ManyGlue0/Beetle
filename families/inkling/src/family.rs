@@ -103,21 +103,13 @@ fn from(options: &monopoly_runtime::Options, model: &Header) -> Result<Options> 
     })
 }
 
-/// A model that guesses tokens for this one, in its folder or the one above, where it is if several quantizations share
-/// it.
+/// A model that guesses tokens for this one.
 fn drafter_beside(model: &Path) -> Option<PathBuf> {
-    let model = std::path::absolute(model).ok()?;
-    let mut folders = model.ancestors().skip(1).take(2);
-    folders.find_map(|folder| {
-        let drafters = std::fs::read_dir(folder).ok()?.filter_map(|entry| {
-            let path = entry.ok()?.path();
-            let name = path.file_name()?.to_string_lossy().to_lowercase();
-            let dspark = name.starts_with("dspark") && name.ends_with(".gguf");
-            let dflash2 = name.contains("dflash2") && path.is_dir();
-            ((dspark || dflash2) && Size::of(&path).is_ok()).then_some((dspark, path))
-        });
+    monopoly_runtime::beside(model, |path, name| {
+        let dspark = name.starts_with("dspark") && name.ends_with(".gguf");
+        let dflash2 = name.contains("dflash2") && path.is_dir();
         // more guesses of a DFlash2 are right
-        drafters.min().map(|(_, path)| path)
+        ((dspark || dflash2) && Size::of(path).is_ok()).then_some(dspark)
     })
 }
 

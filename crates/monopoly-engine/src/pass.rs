@@ -27,6 +27,8 @@ pub struct Pass<'a, N> {
     /// Tokens.
     pub t: usize,
     pub rows: Tokens<'a>,
+    /// Of the norms.
+    pub eps: f32,
     /// The images of the stream; only those among the tokens matter.
     pub images: &'a [ImageRows],
 }
@@ -117,6 +119,17 @@ impl<N: Network> Pass<'_, N> {
         (0..self.state.layers.len()).try_for_each(|l| self.net.layer(self, l))
     }
 
+    /// Start layer `l`: `norm` after the output before it, and what the drafter reads there.
+    pub fn enter(&self, l: usize, w: &DevBuf) -> Result<()> {
+        self.norm(w, 0, self.t, self.before(l))?;
+        let (b, d) = (self.b, self.net.trunk().output.k);
+        let Some(i) = b.tapped.iter().position(|&layer| layer == l) else { return Ok(()) };
+        let q = b.taps.q8();
+        self.gpu.launch("mp_tap", (d.div_ceil(256), self.t), 256, args![
+            b.h.ptr, q.values, q.scales, d as i32, i as i32, b.tapped.len() as i32,
+        ])
+    }
+
     /// The cells each token attends to, where that is a table.
     pub fn spans(&self) -> Result<()> {
         if self.prefix().is_some() {
@@ -185,8 +198,8 @@ impl<N: Network> Pass<'_, N> {
     /// Bring the sums of `n` tokens from token `first` on up to date, and make their norm the input of the next
     /// products: rows 0.. of `b.x` and `b.q8`.
     pub fn norm(&self, w: &DevBuf, first: usize, n: usize, after: After) -> Result<()> {
-        let (b, trunk) = (self.b, self.net.trunk());
-        let (d, eps) = (trunk.output.k, trunk.eps);
+        let b = self.b;
+        let (d, eps) = (self.net.trunk().output.k, self.eps);
         let (h, q) = (at(&b.h, first * d), b.q8.q8());
         let y = match after {
             After::Nothing => 0,

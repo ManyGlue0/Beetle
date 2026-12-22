@@ -17,36 +17,66 @@ pub struct Entry {
     pub default: Option<String>,
     /// The file with the image encoder.
     pub encoder: Option<String>,
+    /// The file with a model that guesses tokens for it.
+    pub drafter: Option<String>,
 }
 
-/// Name, repository, prefix of the files, default quantization, image encoder.
-type Line = (&'static str, &'static str, &'static str, &'static str, Option<&'static str>);
+/// A line of the catalogue, as in `Entry`; "" for what there is not.
+pub struct Line {
+    name: &'static str,
+    repo: &'static str,
+    prefix: &'static str,
+    default: &'static str,
+    encoder: &'static str,
+    drafter: &'static str,
+}
+
+const fn line(name: &'static str, repo: &'static str, prefix: &'static str, default: &'static str) -> Line {
+    Line { name, repo, prefix, default, encoder: "", drafter: "" }
+}
 
 pub const CATALOGUE: &[Line] = &[
-    ("qwen4-35b", "unsloth/Qwen4-35B-A3B-GGUF", "Qwen4-35B-A3B-", "UD-IQ4_XS", Some("mmproj-BF16.gguf")),
-    ("qwen3.8-27b", "unsloth/Qwen3.8-27B-GGUF", "Qwen3.8-27B-", "UD-Q4_K_XL", Some("mmproj-BF16.gguf")),
-    ("qwen3.5-0.8b", "unsloth/Qwen3.5-0.8B-GGUF", "Qwen3.5-0.8B-", "UD-Q4_K_XL", Some("mmproj-BF16.gguf")),
-    ("muse-glimmer-1.5", "unsloth/Muse-Glimmer-1.5-30B-GGUF", "Muse-Glimmer-1.5-30B-", "UD-Q4_K_XL", None),
-    ("muse-glimmer", "unsloth/Muse-Glimmer-30B-GGUF", "Muse-Glimmer-30B-", "UD-Q4_K_XL", None),
-    ("glm-5.3-flash", "unsloth/GLM-5.3-Flash-GGUF", "GLM-5.3-Flash-", "UD-IQ2_XXS", None),
-    ("inkling-2-mini", "unsloth/Inkling-2-Mini-GGUF", "Inkling-2-Mini-", "UD-Q4_K_XL", Some("mmproj-F32.gguf")),
-    (
+    Line {
+        encoder: "mmproj-BF16.gguf",
+        ..line("qwen4-35b", "unsloth/Qwen4-35B-A3B-GGUF", "Qwen4-35B-A3B-", "UD-IQ4_XS")
+    },
+    Line {
+        encoder: "mmproj-BF16.gguf",
+        ..line("qwen3.8-27b", "unsloth/Qwen3.8-27B-GGUF", "Qwen3.8-27B-", "UD-Q4_K_XL")
+    },
+    Line {
+        encoder: "mmproj-BF16.gguf",
+        ..line("qwen3.5-0.8b", "unsloth/Qwen3.5-0.8B-GGUF", "Qwen3.5-0.8B-", "UD-Q4_K_XL")
+    },
+    Line {
+        drafter: "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+        ..line("muse-glimmer-1.5", "unsloth/Muse-Glimmer-1.5-30B-GGUF", "Muse-Glimmer-1.5-30B-", "UD-Q4_K_XL")
+    },
+    line("muse-glimmer", "unsloth/Muse-Glimmer-30B-GGUF", "Muse-Glimmer-30B-", "UD-Q4_K_XL"),
+    line("glm-5.3-flash", "unsloth/GLM-5.3-Flash-GGUF", "GLM-5.3-Flash-", "UD-IQ2_XXS"),
+    Line {
+        encoder: "mmproj-F32.gguf",
+        drafter: "dspark-Inkling-2-Mini-Q8_0.gguf",
+        ..line("inkling-2-mini", "unsloth/Inkling-2-Mini-GGUF", "Inkling-2-Mini-", "UD-Q4_K_XL")
+    },
+    line(
         "deepseek-v4-flash",
         "antirez/deepseek-v4-gguf",
         "DeepSeek-V4-Flash-",
         "IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix-0731",
-        None,
     ),
 ];
 
 impl Entry {
     pub fn all() -> impl Iterator<Item = Entry> {
-        CATALOGUE.iter().map(|&(name, repo, prefix, default, encoder)| Entry {
-            name: name.into(),
-            repo: repo.into(),
-            prefix: prefix.into(),
-            default: Some(default.into()),
-            encoder: encoder.map(Into::into),
+        let some = |file: &str| (!file.is_empty()).then(|| file.to_owned());
+        CATALOGUE.iter().map(move |line| Entry {
+            name: line.name.into(),
+            repo: line.repo.into(),
+            prefix: line.prefix.into(),
+            default: some(line.default),
+            encoder: some(line.encoder),
+            drafter: some(line.drafter),
         })
     }
 
@@ -94,6 +124,7 @@ impl Name {
             prefix: format!("{base}-"),
             default: None,
             encoder: None,
+            drafter: None,
         })
     }
 

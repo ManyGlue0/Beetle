@@ -1101,6 +1101,7 @@ name = "monopoly-engine"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "half",
  "monopoly-core",
  "monopoly-cpu",
  "monopoly-cuda",

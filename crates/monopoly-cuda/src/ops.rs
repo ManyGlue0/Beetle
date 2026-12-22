@@ -306,11 +306,16 @@ impl GroupBuf {
 fn tile_width(gpu: &Gpu, n: usize, t: usize) -> usize {
     match t {
         96.. if n.div_ceil(128) * t.div_ceil(128) >= 4 * gpu.info.sm_count => 128,
-        48.. => 64,
-        24.. => 32,
-        12.. => 16,
+        33.. => 64,
+        17.. => 32,
+        9.. => 16,
         _ => 8,
     }
+}
+
+/// Rows a block of the kernel for tiles of so many tokens takes (`MP_MM_Q_TILE`).
+fn rows_per_tile(width: usize) -> usize {
+    if width <= 32 { 64 } else { 128 }
 }
 
 fn has_matmul(w: &Weights) -> bool {
@@ -328,6 +333,16 @@ fn shared_from(fmt: u32) -> usize {
     }
 }
 
+/// The same for the kernel for tiles, with enough rows for all of the GPU.
+fn tiled_from(fmt: u32) -> usize {
+    match fmt {
+        12 | 13 | 23 => 4,
+        2 | 8 | 16 | 18 | 21 | 39 | 42 | 108 => 6,
+        6 | 7 | 20 => 8,
+        _ => SHORT + 1,
+    }
+}
+
 /// Y = X W^T for `t` tokens: row i of `y` is W times the `w.k` activations from `q.at(i * w.k)`. With `scratch`, a
 /// product too small to fill the GPU is split along K and its parts are summed.
 pub fn matmul(gpu: &Gpu, w: &Weights, q: Q8, y: Rows, t: usize, scratch: Option<&DevBuf>) -> Result<()> {
@@ -337,11 +352,12 @@ pub fn matmul(gpu: &Gpu, w: &Weights, q: Q8, y: Rows, t: usize, scratch: Option<
             matvec(gpu, w, 0, q.at(i * w.k), y.ptr + (i * y.stride * 4) as u64, false)
         });
     }
-    if t <= SHORT && t >= shared_from(w.fmt) && threads_per_row(gpu, w.n, w.k, 1) == 32 {
+    let tiled = t >= tiled_from(w.fmt) && w.n.div_ceil(rows_per_tile(SHORT)) > gpu.info.sm_count;
+    if !tiled && t <= SHORT && t >= shared_from(w.fmt) && threads_per_row(gpu, w.n, w.k, 1) == 32 {
         let args = args![w.ptr, w.n as i32, w.k as i32, q.values, q.scales, y.ptr, y.stride as i32, t as i32];
         return gpu.launch(&format!("mp_mv_qr_{}", w.fmt), w.n.div_ceil(32), 256, args);
     }
-    if t <= SHORT {
+    if !tiled && t <= SHORT {
         return short(gpu, w, w.n, q, y, t, None);
     }
     let width = tile_width(gpu, w.n, t);
@@ -358,7 +374,7 @@ pub fn matmul_with(
     scratch: Option<&DevBuf>,
     width: usize,
 ) -> Result<()> {
-    let grid = (w.n.div_ceil(128), t.div_ceil(width));
+    let grid = (w.n.div_ceil(rows_per_tile(width)), t.div_ceil(width));
     let split = Split::new(gpu, grid.0 * grid.1, w.k, 128, t * y.stride, scratch);
     let args = args![
         w.ptr, w.n as i32, w.k as i32, q.values, q.scales, split.out(y).ptr, y.stride as i32, t as i32,
@@ -380,7 +396,7 @@ pub fn matmul_experts(gpu: &Gpu, w: &Weights, n: usize, q: Q8, y: Rows, g: &Grou
         w.ptr, n as i32, w.k as i32, q.values, q.scales, y.ptr, y.stride as i32, 0i32,
         g.entries, share as i32, g.tiles, g.count, w.k as i32, 0i64,
     ];
-    gpu.launch(&format!("mp_mm_q_{}_{}", w.fmt, g.width), (n.div_ceil(128), g.most), 256, args)
+    gpu.launch(&format!("mp_mm_q_{}_{}", w.fmt, g.width), (n.div_ceil(rows_per_tile(g.width)), g.most), 256, args)
 }
 
 fn short(

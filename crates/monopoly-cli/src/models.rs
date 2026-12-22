@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 use monopoly_core::{Header, gib};
 use monopoly_cuda::{Gpu, Limits};
 use monopoly_hub::{Entry, Hub, Name, Quant, RemoteFile, Repo};
-use monopoly_runtime::{Free, Options, Place};
+use monopoly_runtime::{Free, Options, Place, Plan};
 
 /// Whether a family runs this architecture.
 fn known(arch: &str) -> bool {
@@ -76,15 +76,17 @@ pub fn pull(text: &str, folders: &[PathBuf], images: bool, then: Then) -> Result
     let all = hub.files(Repo::model(&entry.repo))?;
     let quants: Vec<Quant> = monopoly_hub::quants(&entry, &all);
     ensure!(!quants.is_empty(), "{} has no GGUF files named {}*", entry.repo, entry.prefix);
+    let drafter = all.iter().find(|f| Some(&f.path) == entry.drafter.as_ref());
     let quant = match name.quant {
         Some(_) => {
             let quant = &quants[name.choose(&quants.iter().map(|q| q.name.as_str()).collect::<Vec<_>>())?];
             monopoly_families::of(&hub.header(Repo::model(&entry.repo), quant)?)?;
             quant
         }
-        None => suitable(&hub, &entry, &quants)?,
+        None => suitable(&hub, &entry, &quants, drafter.map_or(0, |f| f.size as usize))?,
     };
     let mut files = quant.files.clone();
+    files.extend(drafter.cloned());
     if images {
         files.push(encoder(&entry, &all)?);
     }
@@ -106,9 +108,13 @@ pub fn pull(text: &str, folders: &[PathBuf], images: bool, then: Then) -> Result
     Ok(Some(folder.join(files[0].path.split('/').collect::<PathBuf>())))
 }
 
-/// The largest quantization whose experts all fit in VRAM, without giving up drafts for it. If the one the catalogue
-/// recommends doesn't either, that one if it runs here, else the largest that does.
-fn suitable<'a>(hub: &Hub, entry: &Entry, quants: &'a [Quant]) -> Result<&'a Quant> {
+/// Tokens of context that a larger quantization is not worth giving up.
+const ROOMY: usize = 1 << 17;
+
+/// The largest quantization whose experts all fit in VRAM, without giving up drafts or much context for it. If the one
+/// the catalogue recommends doesn't either, that one if it runs here, else the largest that does. `drafter`: the bytes
+/// of a model that goes with it.
+fn suitable<'a>(hub: &Hub, entry: &Entry, quants: &'a [Quant], drafter: usize) -> Result<&'a Quant> {
     // the kernels need quantized weights
     let quants: Vec<&Quant> = quants.iter().filter(|q| !["BF16", "F16", "F32"].contains(&q.name.as_str())).collect();
     let names = || quants.iter().map(|q| q.name.as_str()).collect::<Vec<_>>().join(", ");
@@ -119,24 +125,27 @@ fn suitable<'a>(hub: &Hub, entry: &Entry, quants: &'a [Quant]) -> Result<&'a Qua
     };
     let Ok(free) = free() else { return Ok(quants[default]) };
     eprintln!("looking for the version that suits this machine, with {:.1} GiB of VRAM free", gib(free.vram));
-    // None if it does not run here, else whether the experts are all in VRAM, and whether there are drafts
-    let fits = |quant: &Quant| -> Result<Option<(bool, bool)>> {
+    let free = Free { vram: free.vram.saturating_sub(drafter), ..free };
+    // None if it does not run here, else whether the experts are all in VRAM and whether there are drafts, and the context
+    let fits = |quant: &Quant| -> Result<Option<((bool, bool), usize)>> {
         let model: Header = 
             hub.header(Repo::model(&entry.repo), quant).with_context(|| format!("looking at {}", quant.name))?;
         let family = monopoly_families::of(&model)?;
         let plan = family.plan(&model, &Options { streams: 1, ..Options::default() }, free);
-        Ok(plan.ok().map(|plan| (plan.count(Place::Cpu) + plan.count(Place::Disk) == 0, plan.head)))
+        let in_vram = |plan: &Plan| plan.count(Place::Cpu) + plan.count(Place::Disk) == 0;
+        Ok(plan.ok().map(|plan| ((in_vram(&plan), plan.head), plan.context)))
     };
     match fits(quants[default])? {
-        Some((true, drafts)) => {
+        Some(((true, drafts), context)) => {
+            let good = |(kind, room)| kind == (true, drafts) && room >= context.min(ROOMY);
             let (mut low, mut high) = (default, quants.len()); // low fits, high does not
             while high - low > 1 {
                 let middle = (low + high) / 2;
-                if fits(quants[middle])? == Some((true, drafts)) { low = middle } else { high = middle }
+                if fits(quants[middle])?.is_some_and(good) { low = middle } else { high = middle }
             }
             Ok(quants[low])
         }
-        Some((false, _)) => Ok(quants[default]),
+        Some(((false, _), _)) => Ok(quants[default]),
         None => {
             for quant in quants[..default].iter().rev() {
                 if fits(quant)?.is_some() {
