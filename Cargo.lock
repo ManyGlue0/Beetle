@@ -890,7 +890,7 @@ dependencies = [
  "ctrlc",
  "monopoly-core",
  "monopoly-cuda",
- "monopoly-qwen4",
+ "monopoly-families",
  "monopoly-runtime",
  "monopoly-server",
  "serde_json",
@@ -924,6 +924,17 @@ dependencies = [
  "libloading 0.8.9",
  "monopoly-core",
  "monopoly-nvcc",
+]
+
+[[package]]
+name = "monopoly-families"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "monopoly-core",
+ "monopoly-glm",
+ "monopoly-qwen4",
+ "monopoly-runtime",
 ]
 
 [[package]]
@@ -968,6 +979,7 @@ dependencies = [
  "anyhow",
  "image",
  "monopoly-core",
+ "monopoly-cuda",
  "serde_json",
 ]
 

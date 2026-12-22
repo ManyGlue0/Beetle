@@ -55,9 +55,10 @@ crates/
   monopoly-cpu       experts on the CPU: products of quantized rows, a thread pool. No GPU.
   monopoly-store     experts in VRAM, in RAM and on the SSD: packed files, direct reads, what to keep where.
   monopoly-runtime   planner, generation loop, prompt cache, parallel streams, speculative decoding,
-                     the Family and Model traits.
+                     the traits a family implements.
   monopoly-server    the OpenAI-compatible API, structured output, access rules.
   monopoly-hub       model catalogue, downloads, local model lookup.
+  monopoly-families  the list of the families.
   monopoly-cli       the `monopoly` program.
 families/
   qwen4  glm5  inkling2  deepseek4      one crate each: config, weights, forward pass, kernels, chat format.
@@ -88,40 +89,22 @@ stay for developer diagnostics only.
 
 ## The family interface
 
-A first sketch. `Model` and `ChatFormat` in `monopoly-runtime` have replaced its second half; `Family` follows when there
-is a second one, and nothing is fixed before GLM fits it too.
+`monopoly-runtime` has the traits, `monopoly-families` the list of the families. Everything outside of a family's crate
+uses only these:
 
-```rust
-/// What the registry knows about a family before anything is loaded.
-pub trait Family: Sync {
-    /// GGUF `general.architecture` values it runs, e.g. ["qwen4exp"].
-    fn architectures(&self) -> &[&str];
-    /// Reads the metadata and tensor list and says what must live where. Loads nothing.
-    fn describe(&self, gguf: &Gguf, opts: &Options) -> Result<Footprint>;
-    fn load(&self, gpu: Gpu, gguf: Gguf, plan: Plan, opts: &Options) -> Result<Box<dyn Model>>;
-    /// Prompt rendering, reasoning markers and the tool-call format.
-    fn chat(&self, gguf: &Gguf) -> Result<Box<dyn ChatFormat>>;
-}
+- **`Family`**: the architectures it runs, the options it knows beyond those every family has, how to load a model, and
+  the chat format without a model.
+- **`Model`**: a loaded model as the server uses it. `begin` makes a prompt the sequence of a stream and reuses what the
+  stream still knows of it; `decode` is one pass over several streams, with drafts where they help.
+- **`Engine`**: a `Model` with what the programs need besides, such as its tokenizer, a summary of what was loaded where,
+  and measurements.
+- **`ChatFormat`**: prompts, reasoning markers and tool calls.
 
-/// A loaded model. The runtime's generation loop is written against this only.
-pub trait Model {
-    /// Processes a chunk of one stream's prompt.
-    fn prefill(&mut self, stream: StreamId, input: &Input) -> Result<()>;
-    /// One decode pass over several rows: parallel streams, drafts to verify, or both.
-    fn decode(&mut self, rows: &[Row], sampling: &[Sampling]) -> Result<Vec<Token>>;
-    /// Keeps the first `n` rows of the last pass and undoes the rest (rejected drafts).
-    fn accept(&mut self, stream: StreamId, n: usize) -> Result<()>;
-    /// Recurrent state that cannot be rewound. KV entries stay valid by position.
-    fn snapshot(&mut self, stream: StreamId) -> Result<Snapshot>;
-    fn restore(&mut self, stream: StreamId, snap: &Snapshot) -> Result<()>;
-    fn drafter(&mut self) -> Option<&mut dyn Drafter> { None }
-    fn vision(&mut self) -> Option<&mut dyn VisionEncoder> { None }
-}
-```
+Still to come, with the planner: `describe`, which says what must live where before anything is loaded.
 
 Calls are per pass, not per layer, so the indirection costs nothing measurable and a family is free to run a whole
-step as one CUDA graph. The prompt cache relies on `snapshot`, because all but the simplest of these models carry
-recurrent state.
+step as one CUDA graph. The prompt cache is the family's, because all but the simplest of these models carry recurrent
+state, which cannot be rewound.
 
 A dense model is a family whose `Footprint` has no experts. Its unit of offload is a whole layer.
 

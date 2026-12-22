@@ -1,0 +1,141 @@
+//! What a family of models implements, so that the programs can use any of them.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use anyhow::{Result, bail};
+use monopoly_core::{Gguf, Header, Tokenizer};
+use monopoly_cuda::Gpu;
+
+use crate::{ChatFormat, ImageReader, Model, Prepared};
+
+/// Models with the same structure, run by the same code.
+pub trait Family: Sync {
+    fn name(&self) -> &str;
+
+    /// The values of `general.architecture` it runs.
+    fn architectures(&self) -> &[&str];
+
+    /// The options below that it knows, of those that not every family does.
+    fn options(&self) -> &[&str];
+
+    /// `progress` is called with what is being loaded, how much of it is done and how much there is. The options are
+    /// ones it knows.
+    fn load(
+        &self,
+        model: Gguf,
+        options: &Options,
+        progress: &mut dyn FnMut(&str, usize, usize),
+    ) -> Result<Box<dyn Engine>>;
+
+    /// How it writes conversations, without images.
+    fn chat(&self, tokenizer: Arc<Tokenizer>) -> Result<Arc<dyn ChatFormat>>;
+
+    /// The image encoder in a file alone, for a look at what it does.
+    fn image_encoder(&self, _model: &Header, _encoder: &Path) -> Result<Box<dyn ImageEncoder>> {
+        bail!("{} models take no images", self.name())
+    }
+}
+
+/// How to load a model. What is `None` is up to the family.
+#[derive(Clone, Debug, Default)]
+pub struct Options {
+    /// Tokens of context of each stream.
+    pub context: Option<usize>,
+    /// Sequences that can be written at the same time, at least 1.
+    pub streams: usize,
+    /// VRAM to use, in bytes.
+    pub vram: Option<usize>,
+    /// Tokens to guess ahead per pass.
+    pub draft: Option<usize>,
+    /// Tokens of a prompt to process at once.
+    pub chunk: Option<usize>,
+
+    // not every family knows the ones from here on
+
+    /// How attention keeps what it has read.
+    pub kv: Option<String>,
+    /// Last tokens that the guesses look at.
+    pub draft_window: Option<usize>,
+    /// Tokens of a prompt that go through all layers before the next ones do.
+    pub sweep: Option<usize>,
+    /// Layers whose experts stay in RAM, where the CPU computes them.
+    pub cpu_layers: Option<usize>,
+    /// RAM for experts, in bytes.
+    pub ram: Option<usize>,
+    /// How much lower the score of an expert in memory may be for it to replace one that is not.
+    pub margin: Option<f32>,
+    /// The file with the image encoder.
+    pub images: Option<PathBuf>,
+    /// Do not keep which experts were used for the next time.
+    pub forget: bool,
+    /// Launch every kernel on its own instead of replaying a recorded step.
+    pub no_record: bool,
+    /// Compute everything in the same order every time, so that runs repeat to the bit.
+    pub repeatable: bool,
+}
+
+impl Options {
+    /// Refuse what was asked for and `family` does not know.
+    pub fn check(&self, family: &dyn Family) -> Result<()> {
+        let asked = [
+            ("kv", self.kv.is_some()),
+            ("draft-window", self.draft_window.is_some()),
+            ("sweep", self.sweep.is_some()),
+            ("cpu-layers", self.cpu_layers.is_some()),
+            ("ram", self.ram.is_some()),
+            ("margin", self.margin.is_some()),
+            ("images", self.images.is_some()),
+            ("forget", self.forget),
+            ("no-record", self.no_record),
+            ("repeatable", self.repeatable),
+        ];
+        match asked.iter().find(|(name, asked)| *asked && !family.options().contains(name)) {
+            Some((name, _)) => bail!("{} models have no --{name}", family.name()),
+            None => Ok(()),
+        }
+    }
+}
+
+/// A loaded model, with what the programs need besides writing tokens.
+pub trait Engine: Model {
+    fn file(&self) -> &Gguf;
+
+    fn tokenizer(&self) -> &Arc<Tokenizer>;
+
+    fn chat(&self) -> Result<Arc<dyn ChatFormat>>;
+
+    fn gpu(&self) -> &Gpu;
+
+    /// Tokens guessed per pass.
+    fn drafts(&self) -> usize;
+
+    /// What was chosen for the options left open, and where the weights are, in a few words.
+    fn summary(&self) -> String;
+
+    /// What there is to say about the work since this was last asked, such as how much came from the disk.
+    fn report(&mut self) -> Option<String> {
+        None
+    }
+
+    /// Make a stream know nothing, so that the next prompt is read as a whole.
+    fn reset(&mut self, stream: usize) -> Result<()>;
+
+    /// Wait until nothing is loaded in the background any more, for measurements.
+    fn wait_ready(&self) {}
+
+    /// Keep for the next time what this one has taught about the model.
+    fn remember(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Read `tokens` as a new sequence of the first stream, one by one with `steps`, and return the logits after each.
+    fn all_logits(&mut self, tokens: &[u32], steps: bool) -> Result<Vec<f32>>;
+}
+
+pub trait ImageEncoder {
+    fn reader(&self) -> &dyn ImageReader;
+
+    /// The embeddings of an image's tokens, one after the other.
+    fn encode(&self, image: &Prepared) -> Result<Vec<f32>>;
+}

@@ -601,8 +601,8 @@ impl Engine {
 
 /// VRAM to leave free for what does not grow with the context: the scratch, a stream's copies, the recorded passes and
 /// the allocator's slack. Windows moves memory out to RAM before the last of it is used: with 300 MiB left free a step
-/// took a third longer, with 400 MiB no longer.
+/// took a third longer, and with 500 MiB still one run in three was slower by a fifth. With 800 MiB none was.
 fn reserve(chunk: usize) -> usize {
-    let fixed = if cfg!(windows) { 728 } else { 472 };
+    let fixed = if cfg!(windows) { 1112 } else { 472 };
     fixed * MIB + chunk.max(64) * (504 << 10)
 }

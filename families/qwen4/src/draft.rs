@@ -83,7 +83,7 @@ impl Engine {
     pub(crate) fn can_draft(&self, row: &Row) -> bool {
         // the drafts are positions too, even those that are taken back
         let room = |count| self.streams[row.stream].tokens.len() + 1 + count <= self.state.positions;
-        row.allowed.is_none() && self.drafting.as_ref().is_some_and(|d| room(d.count))
+        row.most > 1 && row.allowed.is_none() && self.drafting.as_ref().is_some_and(|d| room(d.count))
     }
 
     /// A pass over the next token of a stream and drafts after it. `go_on`: draft for the pass after it too, if the

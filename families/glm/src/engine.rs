@@ -50,6 +50,8 @@ pub struct Options {
     pub readers: usize,
     /// What earlier runs used, to have the right experts in memory from the start.
     pub profile: Option<PathBuf>,
+    /// Keep there what this run uses, when asked to `remember`.
+    pub learn: bool,
 }
 
 impl Default for Options {
@@ -67,6 +69,7 @@ impl Default for Options {
             routing: Routing::default(),
             readers: 8,
             profile: None,
+            learn: false,
         }
     }
 }
@@ -95,6 +98,8 @@ pub struct Engine {
     routing: Routing,
     sweep: usize,
     pub(crate) copies: usize,
+    /// Where to keep which experts were used.
+    learned: Option<PathBuf>,
     pub(crate) streams: Vec<Stream>,
 }
 
@@ -166,6 +171,7 @@ impl Engine {
             routing,
             sweep,
             copies,
+            learned: options.profile.clone().filter(|_| options.learn),
             streams: (0..streams).map(|_| Stream::default()).collect(),
         })
     }
@@ -308,6 +314,31 @@ impl Engine {
     pub fn logits(&self, stream: usize) -> Result<Vec<f32>> {
         self.logits_of(stream)?;
         self.gpu.read(self.logits.ptr, self.cfg.n_vocab)
+    }
+
+    /// Read tokens as the next ones of a stream and return the logits after each. With `steps` they are read one by one.
+    pub fn all_logits(&mut self, tokens: &[u32], steps: bool) -> Result<Vec<f32>> {
+        ensure!(self.weights.head.is_none(), "the logits after every token are there only without drafts");
+        self.check(0, tokens)?;
+        let row = self.cfg.n_embd * F32;
+        let mut all = Vec::with_capacity(tokens.len() * self.cfg.n_vocab);
+        for sweep in tokens.chunks(if steps { 1 } else { self.sweep }) {
+            self.read(0, sweep)?;
+            for at in (0..sweep.len()).step_by(SHORT) {
+                let rows = SHORT.min(sweep.len() - at);
+                self.logits_after(self.b.output.at(at * row), rows)?;
+                all.extend(self.gpu.read::<f32>(self.logits.ptr, rows * self.cfg.n_vocab)?);
+            }
+        }
+        Ok(all)
+    }
+
+    /// Keep which experts were used, so that the next run starts with the right ones in memory.
+    pub fn remember(&self) -> Result<()> {
+        match &self.learned {
+            Some(path) => self.store.profile().save(path),
+            None => Ok(()),
+        }
     }
 
     fn logits_after(&self, states: u64, rows: usize) -> Result<()> {

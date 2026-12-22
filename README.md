@@ -35,7 +35,8 @@ monopoly serve model.gguf --parallel 4 --images
 ```
 
 What does not fit is worked out when the model is loaded: smaller chunks of the prompt come first, then no drafting, then
-experts in RAM. `--ctx`, `--kv`, `--draft`, `--cpu-layers` and `--vram` decide it instead.
+experts in RAM. `--ctx`, `--kv`, `--draft`, `--cpu-layers` and `--vram` decide it instead. `monopoly run --help`
+lists the options, with those that only some families have apart.
 
 `--images` loads the image encoder, an `mmproj-*.gguf` in the model's folder or the one above, or the file named with
 `--images=FILE`. In `chat`, `/image FILE` then shows the model a picture.

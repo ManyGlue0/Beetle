@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::Result;
 use monopoly_core::chat::{Effort, Event, ImageFile, Message, Role};
 use monopoly_core::{Sampling, Tokenizer};
-use monopoly_runtime::{ChatFormat, Image, Input, Model};
+use monopoly_runtime::{ChatFormat, Engine, Image, Input};
 
 use crate::generate::generate;
 
@@ -18,7 +18,7 @@ static ANSWERING: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
 
 pub struct Chat<'a> {
-    pub model: &'a mut dyn Model,
+    pub model: &'a mut dyn Engine,
     pub format: &'a dyn ChatFormat,
     pub tokenizer: &'a Tokenizer,
     pub system: Option<Message>,
@@ -138,7 +138,7 @@ impl Chat<'_> {
             () => "; stopped",
         };
         eprintln!("[{} tokens, {speed:.0} tok/s, {used} of {context} used{why}]\n", done.tokens);
-        Ok(())
+        self.model.remember()
     }
 }
 

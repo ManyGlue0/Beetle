@@ -29,7 +29,8 @@ drive at the same time, for both engines.
 
 What is different on purpose:
 
-- The automatic context leaves Windows 256 MiB more VRAM. FlashQwen's was 6 to 13% longer on this machine, but Windows
-  then moved memory to RAM, and decoding fell to 61 to 90 tok/s instead of 180.
+- The automatic context leaves Windows 640 MiB more VRAM, so FlashQwen's is longer. With less, Windows moved memory to
+  RAM: always when only 300 MiB were free, with decoding at 61 to 90 tok/s instead of 180, and in some runs when 500
+  MiB were.
 - Experts on the CPU work together with parallel requests and with drafting.
 - If Windows does not let the experts in RAM be pinned, they are copied from ordinary memory. FlashQwen stops there.

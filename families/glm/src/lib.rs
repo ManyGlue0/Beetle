@@ -4,6 +4,7 @@
 pub mod chat;
 pub mod config;
 pub mod engine;
+mod family;
 pub mod ops;
 pub mod pass;
 pub mod state;
@@ -11,6 +12,7 @@ pub mod stream;
 pub mod weights;
 
 pub use engine::{Engine, Options};
+pub use family::Glm;
 
 /// The first GPU, with the kernels of this family.
 pub fn gpu(limits: monopoly_cuda::Limits) -> anyhow::Result<monopoly_cuda::Gpu> {

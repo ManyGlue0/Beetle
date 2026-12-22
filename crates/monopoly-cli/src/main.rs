@@ -12,9 +12,7 @@ use clap::{Args, Parser, Subcommand};
 use monopoly_core::chat::{Effort, Message, Role};
 use monopoly_core::{Gguf, Header, Sampling, Tokenizer, Value};
 use monopoly_cuda::{Gpu, Limits, check};
-use monopoly_qwen4::{KvFormats, Options};
-use monopoly_qwen4::vision::Vision;
-use monopoly_runtime::{ChatFormat, Image, ImageReader, Input};
+use monopoly_runtime::{Image, Input, Options};
 use monopoly_server::Server;
 
 /// One inference engine for several families of large models.
@@ -73,6 +71,9 @@ enum Command {
         /// Tokens to decode after each
         #[arg(short, default_value_t = 256)]
         n: usize,
+        /// How often to read each prompt, of which the fastest counts
+        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u32).range(1..))]
+        runs: u32,
         /// Time every kernel instead, with the first prompt
         #[arg(long)]
         profile: bool,
@@ -150,50 +151,81 @@ struct Load {
     /// Tokens of context; as many as fit if not given
     #[arg(long)]
     ctx: Option<usize>,
-    /// KV cache format: f16, q8, q6 or q4, or two of them for keys and values, as in q8:q4
-    #[arg(long, default_value_t)]
-    kv: KvFormats,
-    /// Tokens to guess ahead per pass, 0 to 7; 2 if there is room for the head that guesses, unless given
+    /// Tokens to guess ahead per pass; Qwen4: 0 to 7, 2 if there is room for the head that guesses; GLM: 0 or 1
     #[arg(long)]
     draft: Option<usize>,
-    /// Let the guesses look at only so many of the last tokens, which leaves room for more context
-    #[arg(long)]
-    draft_window: Option<usize>,
-    /// Tokens of a prompt to process at once: fewer take less memory, more are faster; 1024 unless they do not fit
+    /// Tokens of a prompt to process at once: fewer take less memory, more are faster
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..=4096))]
     chunk: Option<u32>,
-    /// Layers whose experts stay in RAM, where the CPU computes them; as few as needed if not given
-    #[arg(long)]
-    cpu_layers: Option<usize>,
-    /// Take images too, with the encoder in this file (mmproj-*.gguf); the one beside the model if none is named
-    #[arg(long, value_name = "FILE", num_args = 0..=1, require_equals = true)]
-    images: Option<Option<PathBuf>>,
     /// VRAM to use, in GiB; all that is free if not given
     #[arg(long)]
     vram: Option<f64>,
+    #[command(flatten)]
+    special: Special,
+}
+
+/// What only some families know.
+#[derive(Args)]
+#[command(next_help_heading = "Options of some families")]
+struct Special {
+    /// KV cache format; Qwen4: f16, q8, q6 or q4, or two of them for keys and values, as in q8:q4; GLM: f16 or q8
+    #[arg(long)]
+    kv: Option<String>,
+    /// Qwen4: let the guesses look at only so many of the last tokens, which leaves room for more context
+    #[arg(long)]
+    draft_window: Option<usize>,
+    /// Qwen4: layers whose experts stay in RAM, where the CPU computes them; as few as needed if not given
+    #[arg(long)]
+    cpu_layers: Option<usize>,
+    /// Qwen4: take images too, with the encoder in this file (mmproj-*.gguf); the one beside the model if none is named
+    #[arg(long, value_name = "FILE", num_args = 0..=1, require_equals = true)]
+    images: Option<Option<PathBuf>>,
+    /// GLM: RAM for experts, in GiB; most of what is free if not given
+    #[arg(long)]
+    ram: Option<f64>,
+    /// GLM: tokens of a prompt that go through all layers before the next ones do; each time all experts are read
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    sweep: Option<u32>,
+    /// GLM: use an expert in memory instead of one on the disk if its score is lower by no more than this: faster, but
+    /// not quite what the model would do
+    #[arg(long)]
+    margin: Option<f32>,
+    /// GLM: do not note in hot-experts.txt beside the model which experts were used
+    #[arg(long)]
+    forget: bool,
     /// Launch every kernel on its own instead of replaying a recorded step
     #[arg(long, hide = true)]
     no_record: bool,
+    /// Compute in the same order every time, so that runs repeat to the bit
+    #[arg(long, hide = true)]
+    repeatable: bool,
 }
 
 impl Load {
     fn options(&self) -> Result<Options> {
-        let images = match &self.images {
+        let special = &self.special;
+        let images = match &special.images {
             Some(None) => Some(encoder_beside(&self.model)?),
             Some(Some(file)) => Some(file.clone()),
             None => None,
         };
+        let bytes = |gib: f64| (gib * (1u64 << 30) as f64) as usize;
         Ok(Options {
-            images,
             context: self.ctx,
-            kv: self.kv,
             streams: 1,
-            drafts: self.draft,
-            draft_window: self.draft_window,
+            vram: self.vram.map(bytes),
+            draft: self.draft,
             chunk: self.chunk.map(|n| n as usize),
-            cpu_layers: self.cpu_layers,
-            vram: self.vram.map(|gib| (gib * (1u64 << 30) as f64) as usize),
-            record: !self.no_record,
+            kv: special.kv.clone(),
+            draft_window: special.draft_window,
+            sweep: special.sweep.map(|n| n as usize),
+            cpu_layers: special.cpu_layers,
+            ram: special.ram.map(bytes),
+            margin: special.margin,
+            images,
+            forget: special.forget,
+            no_record: special.no_record,
+            repeatable: special.repeatable,
         })
     }
 }
@@ -243,6 +275,7 @@ enum Dev {
     },
     /// Print the prompt for a conversation: a JSON file with `messages` and `tools` as the OpenAI API writes them
     Render {
+        model: PathBuf,
         conversation: PathBuf,
         #[arg(long, default_value_t = Effort::High)]
         think: Effort,
@@ -270,8 +303,8 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Run { load, prompt, n, sampling } => {
             let mut engine = generate::load(&load.model, &load.options()?)?;
-            let sampling = sampling.get(engine.model());
-            generate::run(&mut engine, &prompt, n, &sampling)
+            let sampling = sampling.get(engine.file());
+            generate::run(&mut *engine, &prompt, n, &sampling)
         }
         Command::Chat { load, system, think, sampling } => {
             let mut engine = generate::load(&load.model, &load.options()?)?;
@@ -282,9 +315,9 @@ fn main() -> Result<()> {
             chat::Chat {
                 system: system.map(|text| Message::new(Role::System, text)),
                 effort,
-                sampling: sampling.get(engine.model()),
-                model: &mut engine,
-                format: &format,
+                sampling: sampling.get(engine.file()),
+                model: &mut *engine,
+                format: &*format,
                 tokenizer: &tokenizer,
                 read: Input::default(),
                 images: Vec::new(),
@@ -293,13 +326,13 @@ fn main() -> Result<()> {
             .run()
         }
         Command::Serve { load, parallel, server, sampling } => serve(&load, parallel, server, &sampling),
-        Command::Bench { load, prompts, n, profile } => {
+        Command::Bench { load, prompts, n, runs, profile } => {
             ensure!(!prompts.is_empty() && !prompts.contains(&0), "prompts of 0 tokens");
             let mut engine = generate::load(&load.model, &load.options()?)?;
             if profile {
-                return generate::profile(&mut engine, prompts[0], 8);
+                return generate::profile(&mut *engine, prompts[0], 8);
             }
-            generate::bench(&mut engine, &prompts, n)
+            generate::bench(&mut *engine, &prompts, n, runs as usize)
         }
         Command::Dev(command) => dev(command),
     }
@@ -320,9 +353,10 @@ fn serve(load: &Load, parallel: usize, args: ServerArgs, sampling: &SamplingArgs
         log: !args.quiet,
     })?;
     let mut engine = generate::load(&load.model, &Options { streams: parallel, ..load.options()? })?;
-    let (format, tokenizer) = (Arc::new(engine.chat()?), engine.tokenizer().clone());
+    let (format, tokenizer) = (engine.chat()?, engine.tokenizer().clone());
     println!("listening on http://{}/v1, Ctrl+C ends the server", server.address()?);
-    server.run(&mut engine, format, tokenizer)
+    server.run(&mut *engine, format, tokenizer)?;
+    engine.remember()
 }
 
 /// The name of a model's file, without the number of its part.
@@ -341,44 +375,36 @@ fn dev(command: Dev) -> Result<()> {
             let mut engine = generate::load(&load.model, &load.options()?)?;
             let mut tokens = engine.tokenizer().encode_text(&std::fs::read_to_string(text)?)?;
             tokens.truncate(n);
-            let logits = if steps {
-                let mut all = Vec::new();
-                for &token in &tokens {
-                    engine.step(0, token)?;
-                    all.extend(engine.logits()?);
-                }
-                all
-            } else {
-                engine.prefill_logits(&tokens)?
-            };
+            let logits = engine.all_logits(&tokens, steps)?;
             std::fs::create_dir_all(&out)?;
             npy::write(&out.join("tokens.npy"), "<i4", &[tokens.len()], &tokens)?;
             npy::write(&out.join("logits.npy"), "<f4", &[tokens.len(), logits.len() / tokens.len()], &logits)?;
         }
         Dev::Inspect { model, key: Some(key), .. } => print!("{}", Header::read_part(model)?.str(&key)?),
         Dev::Inspect { model, tensors, key: None } => inspect(&Header::read(model)?, tensors),
-        Dev::Render { conversation, think } => {
+        Dev::Render { model, conversation, think } => {
+            let model = Header::read_part(model)?;
+            let format = monopoly_families::of(&model)?.chat(Arc::new(Tokenizer::from_gguf(&model)?))?;
             let request: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(conversation)?)?;
             let list = |key: &str| request[key].as_array().cloned().unwrap_or_default();
             let messages = list("messages").iter().map(Message::from_json).collect::<Result<Vec<_>>>()?;
-            print!("{}", monopoly_qwen4::chat::prompt(&messages, &list("tools"), think)?.text);
+            print!("{}", format.prompt(&messages, &list("tools"), format.closest_effort(think))?.text);
         }
         Dev::Image { model, encoder, image, out } => {
-            let gpu = monopoly_qwen4::gpu(Limits::default())?;
-            let config = monopoly_qwen4::Config::from_gguf(&Header::read_part(model)?)?;
-            let vision = Vision::load(&gpu, &encoder, &config)?;
+            let model = Header::read_part(model)?;
+            let vision = monopoly_families::of(&model)?.image_encoder(&model, &encoder)?;
             let image = Image::decode(&std::fs::read(image)?)?;
             let start = Instant::now();
-            let image = vision.reader.prepare(&image);
+            let image = vision.reader().prepare(&image);
             println!("{image:?}, {} tokens, prepared in {:.1} ms", image.tokens(), start.elapsed().as_secs_f64() * 1e3);
             let mut values = Vec::new();
             for _ in 0..3 {
                 let start = Instant::now();
-                values = vision.encode(&gpu, &image)?;
+                values = vision.encode(&image)?;
                 println!("encoded in {:.1} ms", start.elapsed().as_secs_f64() * 1e3);
             }
             std::fs::create_dir_all(&out)?;
-            npy::write(&out.join("img_embd.npy"), "<f4", &[image.tokens(), config.n_embd], &values)?;
+            npy::write(&out.join("img_embd.npy"), "<f4", &[image.tokens(), values.len() / image.tokens()], &values)?;
         }
         Dev::Tokenize { model, text, special } => {
             // the first file of a split model is enough

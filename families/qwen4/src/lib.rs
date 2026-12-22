@@ -5,6 +5,7 @@ pub mod chat;
 pub mod config;
 mod draft;
 mod engine;
+mod family;
 pub mod kv;
 mod offload;
 mod pass;
@@ -18,6 +19,7 @@ mod weights;
 
 pub use config::{ARCHITECTURE, Config};
 pub use engine::{Engine, Options};
+pub use family::Qwen4;
 pub use kv::{KvFormat, KvFormats};
 
 /// The first GPU, with the kernels of this family.
