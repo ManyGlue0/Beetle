@@ -10,11 +10,11 @@ use std::ops::Range;
 use anyhow::Result;
 use monopoly_core::codecs::{self, Q8_0R};
 use monopoly_cuda::ops::{self, Matrix, Q8, Routed, Rows, SharedExpert, Weights as Rowset};
-use monopoly_cuda::{DevBuf, Gpu, args};
+use monopoly_cuda::{DevBuf, Gpu, PerStream, args};
 
 use crate::config::Config;
 use crate::offload::{CPU_TOKENS, Offload};
-use crate::state::{HeadScratch, LayerState, PerStream, SCORE_ROWS, Scratch, Slots, State, max_cells};
+use crate::state::{HeadScratch, LayerState, SCORE_ROWS, Scratch, Slots, State, max_cells};
 use crate::weights::{Attention, DeltaNet, EngramWeights, Head, Layer, Mix, Mixer, Moe, Weights};
 
 /// Formats that have the fused mix kernels and the fused projection of the DeltaNet.

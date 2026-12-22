@@ -7,6 +7,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail, ensure};
 use cudarc::driver::{CudaStream, result, sys};
 
+use crate::Gpu;
 use crate::budget::{Budget, Reservation};
 use crate::pool::Pool;
 
@@ -52,6 +53,34 @@ impl Drop for DevBuf {
         // nothing useful can be done about an error here
         let _ = self.pool.stream.synchronize();
         self.pool.give_back(self.ptr, self.bytes);
+    }
+}
+
+/// A buffer with a part for each stream, one after the other.
+pub struct PerStream {
+    buf: DevBuf,
+    /// Bytes of a part.
+    pub part: usize,
+}
+
+impl PerStream {
+    pub fn new(gpu: &Gpu, streams: usize, part: usize) -> Result<Self> {
+        Ok(Self { buf: gpu.alloc(streams * part)?, part })
+    }
+
+    /// The address of a stream's part.
+    pub fn of(&self, stream: usize) -> u64 {
+        self.buf.at(stream * self.part)
+    }
+
+    /// The address of the first part, for the kernels that find each row's.
+    pub fn all(&self) -> u64 {
+        self.buf.ptr
+    }
+
+    /// 4-byte values of a part.
+    pub fn stride(&self) -> usize {
+        self.part / 4
     }
 }
 

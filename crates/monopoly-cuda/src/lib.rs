@@ -25,7 +25,7 @@ use budget::Budget;
 use pool::Pool;
 pub use cudarc;
 pub use host::{CopyQueue, Event, HostFn, SideCopy};
-pub use memory::{DevBuf, HostBuf, Plain, as_bytes};
+pub use memory::{DevBuf, HostBuf, PerStream, Plain, as_bytes};
 
 // KERNELS: the kernels every family shares (this crate's `kernels/*.cu`)
 include!(concat!(env!("OUT_DIR"), "/kernels.rs"));
@@ -347,6 +347,17 @@ impl Gpu {
         let kernel = Kernel { func, params: (0..).map_while(size).collect() };
         kernels.insert(name.to_owned(), kernel.clone());
         Ok(kernel)
+    }
+
+    /// How many blocks of `block` threads the GPU runs at once, for kernels whose blocks wait for each other.
+    pub fn blocks_at_once(&self, name: &str, block: usize) -> Result<usize> {
+        self.ctx.bind_to_thread()?;
+        let (kernel, mut per_sm) = (self.kernel(name)?, 0);
+        // SAFETY: a valid function handle, and room for the answer
+        unsafe { sys::cuOccupancyMaxActiveBlocksPerMultiprocessor(&mut per_sm, kernel.func, block as i32, 0) }
+            .result()
+            .with_context(|| format!("asking how many blocks of {name} fit"))?;
+        Ok(per_sm as usize * self.info.sm_count as usize)
     }
 
     /// Launch a kernel on `grid` blocks of `block` threads. The arguments must match the kernel's parameters in number

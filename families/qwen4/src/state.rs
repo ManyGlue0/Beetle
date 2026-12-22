@@ -2,41 +2,13 @@
 
 use anyhow::{Result, ensure};
 use monopoly_cuda::ops::{GroupBuf, Q8Buf};
-use monopoly_cuda::{DevBuf, Gpu};
+use monopoly_cuda::{DevBuf, Gpu, PerStream};
 
 use crate::config::Config;
 use crate::kv::KvFormats;
 use crate::vision::{Span, rope_places};
 
 const F32: usize = size_of::<f32>();
-
-/// A buffer with a part for each stream, one after the other.
-pub struct PerStream {
-    buf: DevBuf,
-    /// Bytes of a part.
-    pub part: usize,
-}
-
-impl PerStream {
-    fn new(gpu: &Gpu, streams: usize, part: usize) -> Result<Self> {
-        Ok(Self { buf: gpu.alloc(streams * part)?, part })
-    }
-
-    /// The address of a stream's part.
-    pub fn of(&self, stream: usize) -> u64 {
-        self.buf.at(stream * self.part)
-    }
-
-    /// The address of the first part, for the kernels that find each row's.
-    pub fn all(&self) -> u64 {
-        self.buf.ptr
-    }
-
-    /// 4-byte values of a part.
-    pub fn stride(&self) -> usize {
-        self.part / 4
-    }
-}
 
 pub enum LayerState {
     /// The last inputs of the causal conv, and the recurrent state of each head.

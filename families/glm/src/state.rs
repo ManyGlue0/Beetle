@@ -1,28 +1,12 @@
 //! What the layers remember of each stream, and the buffers a pass works in.
 
 use anyhow::Result;
-use monopoly_cuda::{DevBuf, Gpu};
+use monopoly_cuda::{DevBuf, Gpu, PerStream};
 
 use crate::config::{Config, DELTA, SMALL};
 use crate::ops::{self, HYPER, LATENT, MIX, SHORT};
 
 const F32: usize = size_of::<f32>();
-
-/// A buffer with a part for every stream.
-pub struct PerStream {
-    buf: DevBuf,
-    pub part: usize,
-}
-
-impl PerStream {
-    fn new(gpu: &Gpu, streams: usize, part: usize) -> Result<Self> {
-        Ok(Self { buf: gpu.alloc(streams * part)?, part })
-    }
-
-    pub fn of(&self, stream: usize) -> u64 {
-        self.buf.at(stream * self.part)
-    }
-}
 
 /// How latent attention keeps its latents.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -1,8 +1,12 @@
 //! The Inkling family (`inkling2`, `inkling2_loop`): a stack of layers whose middle runs several times per token, joined by
 //! attention over the outputs of earlier blocks.
 
+mod args;
 pub mod config;
+pub mod decode;
 mod format;
+pub mod kv;
+pub mod state;
 pub mod weights;
 
 pub use config::{ARCHITECTURES, Config};
