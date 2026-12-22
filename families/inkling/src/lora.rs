@@ -4,17 +4,18 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, ensure};
 use half::f16;
-use monopoly_core::{Gguf, Header};
+use monopoly_core::lora::{self, Pair};
+use monopoly_core::{Header, Lora};
 use monopoly_cuda::ops::Q8;
 use monopoly_cuda::{DevBuf, Gpu, args};
 
-use crate::args::{Lora, LoraProduct};
+use crate::args::{Lora as Args, LoraProduct};
 use crate::config::Config;
 use crate::format::Format;
 use crate::state::CHUNK;
-use crate::weights::{Loader, Memory, Table, q8};
+use crate::weights::{Memory, Table, q8};
 
 /// The projections an adapter may change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -30,59 +31,35 @@ pub const RANK: usize = 64;
 /// Up to this many tokens, how long a launch takes matters more than how much it reads.
 const FEW: usize = 8;
 
-/// An adapter's file, which fits the model.
+/// An adapter's file with changes the engine can make.
 pub struct File {
-    file: Gguf,
-    name: String,
+    lora: Lora,
     rank: usize,
     scale: f32,
 }
 
 impl File {
     pub fn open(path: &Path, model: &Header) -> Result<Self> {
-        Self::check(path, model).with_context(|| format!("the adapter {}", path.display()))
-    }
-
-    fn check(path: &Path, model: &Header) -> Result<Self> {
-        let file = Gguf::open(path)?;
-        let kind = [file.str("general.type"), file.str("adapter.type")].map(|s| s.unwrap_or_default());
-        ensure!(kind == ["adapter", "lora"], "this is not a LoRA adapter");
-        let (made_for, arch) = (file.arch()?, model.arch()?);
-        ensure!(made_for == arch, "it was made for a model of the architecture {made_for}, and this one is {arch}");
-        let mut rank = None;
-        for a in &file.tensors {
-            let Some(target) = a.name.strip_suffix(".lora_a") else {
-                ensure!(a.name.ends_with(".lora_b"), "{} is not part of an adapter", a.name);
-                continue;
-            };
-            let known = target.strip_prefix("blk.").and_then(|t| t.split_once('.')).map(|(_, name)| name);
+        let lora = Lora::open(path, model)?;
+        let Pair { rank, scale, .. } = lora.pairs[0];
+        for pair in &lora.pairs {
+            let known = pair.target.strip_prefix("blk.").and_then(|t| t.split_once('.')).map(|(_, name)| name);
             ensure!(
                 known.is_some_and(|name| TARGETS.contains(&name)),
-                "it changes {target}; only queries, keys, values and output of the attention can be adapted"
+                "{} changes {}; only queries, keys, values and output of the attention can be adapted",
+                lora.name, pair.target
             );
-            let (w, b) = (model.require(target)?, file.require(&format!("{target}.lora_b"))?);
-            let size = |t: &monopoly_core::TensorInfo| (t.n_elements() as usize / t.row_len().max(1), t.row_len());
-            let ((r, k), (n, r_b)) = (size(a), size(b));
-            ensure!((n, k) == size(w) && r == r_b, "{target}: its matrices do not fit the model's");
-            ensure!(*rank.get_or_insert(r) == r, "its matrices are of several ranks");
+            ensure!(pair.rank == rank, "the matrices of {} are of several ranks", lora.name);
         }
-        let Some(rank) = rank else { bail!("there is nothing in it") };
         ensure!(rank.is_multiple_of(2) && (2..=RANK).contains(&rank), "rank {rank} is not even and at most {RANK}");
-        // as in llama.cpp
-        let alpha = file.f64("adapter.lora.alpha").unwrap_or(0.0) as f32;
-        let scale = if alpha > 0.0 { alpha / rank as f32 } else { 1.0 };
-        let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        Ok(Self { file, name, rank, scale })
+        Ok(Self { lora, rank, scale })
     }
 
     /// VRAM it takes, with the room to work in.
     pub fn bytes(&self) -> usize {
-        let matrix = |t: &monopoly_core::TensorInfo| {
-            let n = t.n_elements() as usize;
-            // A is there a second time in q8
-            2 * n + if t.name.ends_with(".lora_a") { n + n / 16 } else { 0 }
-        };
-        self.file.tensors.iter().map(matrix).sum::<usize>() + room(self.rank)
+        // A is there a second time in q8
+        let matrices = |p: &Pair| p.rank * (2 * p.n + 2 * p.k + p.k + p.k / 16);
+        self.lora.pairs.iter().map(matrices).sum::<usize>() + room(self.rank)
     }
 }
 
@@ -112,28 +89,23 @@ pub struct Adapter {
 
 impl Adapter {
     pub fn load(gpu: &Gpu, cfg: &Config, file: File) -> Result<Self> {
-        let File { file, name, rank, scale } = file;
-        let loader = Loader::new(gpu, &file, cfg);
+        let File { lora, rank, scale } = file;
         let halves = |values: &[f32]| values.iter().map(|&x| f16::from_f32(x).to_bits()).collect::<Vec<u16>>();
         let matrices = |target: String| -> Result<Option<Matrices>> {
-            let parts = ["a", "b"].map(|part| format!("{target}.lora_{part}"));
-            let [Some(a), Some(b)] = parts.each_ref().map(|name| file.tensor(name)) else { return Ok(None) };
-            let k = a.row_len();
-            let a = loader.floats(&a.name, k * rank)?;
-            let rows = b.n_elements() as usize / rank;
-            let b = loader.floats(&b.name, rows * rank)?;
-            let transposed: Vec<f32> = (0..rank).flat_map(|r| b.iter().skip(r).step_by(rank).copied()).collect();
+            let Some(pair) = lora.pairs.iter().find(|p| p.target == target) else { return Ok(None) };
+            let ([a, b], rows, k) = (lora.read(pair)?, pair.n, pair.k);
+            let b = lora::columns(&b, rank);
             let (values, scales) = q8(&a);
             let [values, scales] = [gpu.upload(&values)?, gpu.upload(&scales)?].map(Memory::Gpu);
             let a_q8 = Table { values, scales: Some(scales), format: Format::Q8, rows: rank, k };
-            Ok(Some(Matrices { a: gpu.upload(&halves(&a))?, a_q8, b: gpu.upload(&halves(&transposed))?, rows }))
+            Ok(Some(Matrices { a: gpu.upload(&halves(&a))?, a_q8, b: gpu.upload(&halves(&b))?, rows }))
         };
         let mut layers = Vec::with_capacity(cfg.n_layer);
         for layer in 0..cfg.n_layer {
             let [q, k, v, out] = TARGETS.map(|target| matrices(format!("blk.{layer}.{target}")));
             layers.push([q?, k?, v?, out?]);
         }
-        Ok(Self { name, layers, rank, scale, room: gpu.alloc(room(rank))? })
+        Ok(Self { name: lora.name, layers, rank, scale, room: gpu.alloc(room(rank))? })
     }
 
     /// Add to the products of `n` tokens that are already there: which one, its input, where it is, and the values
@@ -148,8 +120,8 @@ impl Adapter {
     ) -> Result<()> {
         ensure!(n <= CHUNK, "{n} tokens at once");
         let rank = self.rank;
-        let sizes = Lora { width: width as i32, rank: rank as i32, scale: self.scale, ..Lora::default() };
-        let mut a = Lora { room: self.room.ptr, ..sizes };
+        let sizes = Args { width: width as i32, rank: rank as i32, scale: self.scale, ..Args::default() };
+        let mut a = Args { room: self.room.ptr, ..sizes };
         let mut to_room = Vec::with_capacity(products.len());
         let mut rows = 0;
         for &(target, x, out, stride) in products {

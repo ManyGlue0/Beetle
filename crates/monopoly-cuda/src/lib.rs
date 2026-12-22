@@ -9,6 +9,7 @@ pub mod check;
 pub mod gated;
 mod host;
 pub mod kv;
+pub mod lora;
 mod memory;
 mod nvml;
 pub mod ops;

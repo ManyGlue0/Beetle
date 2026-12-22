@@ -5,12 +5,14 @@ pub mod chat;
 pub mod codec_tables;
 pub mod codecs;
 pub mod gguf;
+pub mod lora;
 pub mod sampling;
 mod tokenizer;
 mod types;
 mod writer;
 
 pub use gguf::{Gguf, Header, TensorInfo, Value, split_name};
+pub use lora::Lora;
 pub use sampling::Sampling;
 pub use tokenizer::Tokenizer;
 pub use types::GgmlType;

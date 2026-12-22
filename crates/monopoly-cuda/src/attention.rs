@@ -277,7 +277,7 @@ impl Step<'_> {
     }
 
     fn attention_out(&self, w: &Attention, h: Heads, m: &Scratch, y: u64) -> Result<()> {
-        if !codecs::is_float(w.out.fmt) {
+        if !codecs::is_float(w.out.fmt) || !w.out.changes.is_empty() {
             self.q8.quantize(self.gpu, m.out, self.t * h.values())?;
         }
         self.products(m.out, &[(&w.out, y)])

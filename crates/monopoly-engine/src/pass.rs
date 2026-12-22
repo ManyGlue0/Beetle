@@ -175,8 +175,8 @@ impl<N: Network> Pass<'_, N> {
 
     /// The logits of token `i` after `finish`.
     pub fn logits_of(&self, i: usize, logits: u64) -> Result<()> {
-        let (b, output) = (self.b, &self.net.trunk().output);
-        ops::matvec(self.gpu, output, at(&b.x, i * output.k), b.q8.q8().at(i * output.k), logits, false)?;
+        let output = &self.net.trunk().output;
+        Step { q8: self.b.q8.q8().at(i * output.k), t: 1, single: true, ..self.step() }.product(output, logits)?;
         self.soften(logits, 1)
     }
 
@@ -184,7 +184,7 @@ impl<N: Network> Pass<'_, N> {
     pub fn last_logits(&self, logits: u64) -> Result<()> {
         let trunk = self.net.trunk();
         self.norm(&trunk.norm, self.t - 1, 1, self.last())?;
-        ops::matvec(self.gpu, &trunk.output, self.b.x.ptr, self.b.q8.q8(), logits, false)?;
+        Step { t: 1, single: true, ..self.step() }.product(&trunk.output, logits)?;
         self.soften(logits, 1)
     }
 

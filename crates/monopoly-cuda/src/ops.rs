@@ -9,6 +9,7 @@ use anyhow::{Result, ensure};
 use monopoly_core::codecs::{self, Q8_0R};
 use monopoly_core::{Gguf, TensorInfo};
 
+use crate::lora::Change;
 use crate::{DevBuf, Gpu, HostBuf, args};
 
 /// Zero bytes kept after a matrix: the decoders' unaligned loads read up to 4 bytes past the last row.
@@ -41,6 +42,8 @@ impl Weights {
 /// Weights with the memory that holds them.
 pub struct Matrix {
     weights: Weights,
+    /// What adapters add to the products of a `Step`.
+    pub changes: Vec<Change>,
     _memory: Memory,
 }
 
@@ -62,7 +65,7 @@ impl Deref for Matrix {
 impl Matrix {
     /// Weights in memory that the caller keeps.
     pub fn view(weights: Weights) -> Self {
-        Self { weights, _memory: Memory::Elsewhere }
+        Self { weights, changes: Vec::new(), _memory: Memory::Elsewhere }
     }
 
     pub fn upload(gpu: &Gpu, fmt: u32, k: usize, data: &[u8]) -> Result<Self> {
@@ -81,7 +84,7 @@ impl Matrix {
             weights.fmt = packed;
             at += data.len();
         }
-        Ok(Self { weights, _memory: Memory::Vram { _buf: buf } })
+        Ok(Self { weights, changes: Vec::new(), _memory: Memory::Vram { _buf: buf } })
     }
 
     /// Keep the matrix in RAM, where kernels read it over PCIe: for tables of which a step needs a few rows.
@@ -91,7 +94,8 @@ impl Matrix {
         let buf = gpu.alloc_pinned(data.len() + PAD)?;
         // SAFETY: the new buffer is large enough and nothing else uses it
         unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), buf.ptr, data.len()) };
-        Ok(Self { weights: Weights { ptr: buf.dev, fmt, n, k }, _memory: Memory::Pinned { _buf: buf } })
+        let weights = Weights { ptr: buf.dev, fmt, n, k };
+        Ok(Self { weights, changes: Vec::new(), _memory: Memory::Pinned { _buf: buf } })
     }
 
     /// A whole tensor: rows of `dims[0]` values, over all the other dimensions.

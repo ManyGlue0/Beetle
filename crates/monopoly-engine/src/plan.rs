@@ -3,13 +3,13 @@
 use std::path::PathBuf;
 
 use anyhow::{Result, ensure};
-use monopoly_core::Header;
+use monopoly_core::{Header, Lora};
 use monopoly_cuda::kv::KvFormats;
 use monopoly_runtime::{Footprint, Free, Place, Plan, SPARE_RAM, Wishes};
 use monopoly_vision::Needs;
 
 use crate::SHORT;
-use crate::load::{ram_bytes, vram_bytes};
+use crate::load::{adapter_bytes, ram_bytes, vram_bytes};
 use crate::network::{Config, DrafterShape, Network, Shape};
 use crate::state::{Rooms, Scratch, State};
 
@@ -36,6 +36,8 @@ pub struct Options {
     pub drafts: Option<usize>,
     /// The file of a separate model that drafts.
     pub drafter: Option<PathBuf>,
+    /// The file of a LoRA adapter.
+    pub lora: Option<PathBuf>,
     /// The file with the image encoder; without it there are no images.
     pub images: Option<PathBuf>,
     /// VRAM to use, in bytes; all that is free if not given.
@@ -53,6 +55,7 @@ impl Default for Options {
             chunk: None,
             drafts: None,
             drafter: None,
+            lora: None,
             images: None,
             vram: None,
             record: true,
@@ -84,6 +87,7 @@ fn footprint<'a, C: Config>(
     let context = options.context.unwrap_or(1);
     ensure!((1..=shape.context).contains(&context), "the model's context has {} tokens", shape.context);
 
+    let adapter = options.lora.as_ref().map(|path| Lora::open(path, model)).transpose()?;
     let short = SHORT.max(1 + drafts);
     // for each draft; the logits of a short pass, and of each stream's copy
     let changing = State::changing_bytes(shape.layers.iter().flatten());
@@ -95,7 +99,8 @@ fn footprint<'a, C: Config>(
         let of_drafter = drafter.map_or(0, |d| d.vram + drafts * changing + logits);
         let states = streams * State::bytes(shape, memory, Rooms::new(context, chunk.max(short)));
         let scratch: usize = [1, short, chunk].iter().map(|&cap| Scratch::bytes(cfg, shape, drafter, cap)).sum();
-        vram_bytes(model, shape) + of_drafter + fixed + scratch + states
+        let adapter = adapter.as_ref().map_or(0, |a| adapter_bytes(a, chunk.max(short)));
+        vram_bytes(model, shape) + adapter + of_drafter + fixed + scratch + states
     };
     Ok(Footprint {
         experts: Vec::new(),
@@ -147,6 +152,7 @@ impl TryFrom<&monopoly_runtime::Options> for Options {
             chunk: o.chunk,
             drafts: o.draft,
             drafter: o.drafter.clone(),
+            lora: o.lora.clone(),
             images: o.images.clone(),
             vram: o.vram,
             record: !o.no_record,

@@ -1,10 +1,12 @@
 //! Tensors to the GPU.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 
 use anyhow::{Result, ensure};
-use monopoly_core::{Gguf, Header, TensorInfo, codecs};
+use monopoly_core::{Gguf, Header, Lora, TensorInfo, codecs};
 use monopoly_cuda::attention::{Attention, Gate, Heads};
+use monopoly_cuda::lora::{self, Change};
 use monopoly_cuda::ops::Matrix;
 use monopoly_cuda::{DevBuf, Gpu};
 
@@ -56,14 +58,22 @@ pub fn room<'a>(tensors: impl Iterator<Item = &'a TensorInfo>) -> usize {
 /// Bytes of the model's own tensors that go to VRAM.
 pub(crate) fn vram_bytes(model: &Header, shape: &Shape) -> usize {
     let tied = model.tensor(OUTPUT).is_none();
-    let drafting = |t: &TensorInfo| shape.drafting.iter().any(|start| t.name.starts_with(start));
-    room(model.tensors.iter().filter(|t| (t.name != EMBEDDINGS || tied) && !drafting(t)))
+    room(model.tensors.iter().filter(|t| (t.name != EMBEDDINGS || tied) && !shape.is_drafting(&t.name)))
 }
 
 /// Bytes that stay in RAM.
 pub(crate) fn ram_bytes(model: &Header) -> usize {
     let embeddings = model.tensor(EMBEDDINGS).filter(|_| model.tensor(OUTPUT).is_some());
     embeddings.map_or(0, |t| t.n_bytes as usize)
+}
+
+fn widest(lora: &Lora) -> usize {
+    lora.pairs.iter().map(|p| p.rank).max().unwrap_or(0)
+}
+
+/// Bytes an adapter takes in VRAM, for up to `tokens` at once.
+pub(crate) fn adapter_bytes(lora: &Lora, tokens: usize) -> usize {
+    lora.pairs.iter().map(lora::bytes).sum::<usize>() + lora::room(widest(lora), tokens)
 }
 
 impl Trunk {
@@ -78,11 +88,46 @@ pub struct Loader<'a> {
     pub model: &'a Gguf,
     /// Memory for what is read.
     read: RefCell<[Vec<u8>; 2]>,
+    adapter: Option<Adapter>,
+}
+
+/// An adapter whose changes go to the matrices it is for.
+struct Adapter {
+    lora: Lora,
+    /// For each pair, whether its matrix has it.
+    used: Vec<Cell<bool>>,
+    room: Arc<DevBuf>,
 }
 
 impl<'a> Loader<'a> {
     pub fn new(gpu: &'a Gpu, model: &'a Gguf) -> Self {
-        Self { gpu, model, read: RefCell::default() }
+        Self { gpu, model, read: RefCell::default(), adapter: None }
+    }
+
+    /// Matrices loaded from now on get the changes of an adapter, for up to `tokens` at once.
+    pub fn adapt(&mut self, lora: Lora, tokens: usize) -> Result<()> {
+        let room = Arc::new(self.gpu.alloc(lora::room(widest(&lora), tokens))?);
+        self.adapter = Some(Adapter { used: vec![Cell::new(false); lora.pairs.len()], lora, room });
+        Ok(())
+    }
+
+    /// Whether the matrices that were loaded have taken all of the adapter, but for what only a drafter reads.
+    pub(crate) fn check_adapter(&self, shape: &Shape) -> Result<()> {
+        let Some(Adapter { lora, used, .. }) = &self.adapter else { return Ok(()) };
+        let mut left = lora.pairs.iter().zip(used).filter(|(_, used)| !used.get());
+        let left = left.find(|(pair, _)| !shape.is_drafting(&pair.target));
+        ensure!(left.is_none(), "the adapter {} changes {}, which is not supported", lora.name, left.unwrap().0.target);
+        Ok(())
+    }
+
+    /// Give a matrix what the adapter changes of the tensor whose rows start at row `first`.
+    fn change(&self, matrix: &mut Matrix, name: &str, first: usize) -> Result<()> {
+        let Some(Adapter { lora, used, room }) = &self.adapter else { return Ok(()) };
+        for (pair, used) in lora.pairs.iter().zip(used).filter(|(pair, _)| pair.target == name) {
+            matrix.changes.push(Change::new(self.gpu, pair, lora.read(pair)?, first, room)?);
+            used.set(true);
+        }
+        Ok(())
     }
 
     /// The embeddings, the output and the norm before it.
@@ -101,8 +146,9 @@ impl<'a> Loader<'a> {
     pub fn matrix(&self, name: &str, n: usize, k: usize) -> Result<Matrix> {
         let t = self.model.require(name)?;
         let data = &mut self.read.borrow_mut()[0];
-        let matrix = Matrix::upload(self.gpu, t.ty.id(), t.row_len(), self.model.read(t, data)?)?;
+        let mut matrix = Matrix::upload(self.gpu, t.ty.id(), t.row_len(), self.model.read(t, data)?)?;
         check(&matrix, n, k, name)?;
+        self.change(&mut matrix, name, 0)?;
         Ok(matrix)
     }
 
@@ -131,7 +177,10 @@ impl<'a> Loader<'a> {
         }
         let [first, second] = &mut *self.read.borrow_mut();
         let pieces = [self.model.read(a, first)?, self.model.read(b, second)?];
-        Matrix::stack(self.gpu, a.ty.id(), k, &pieces).map(Some)
+        let mut matrix = Matrix::stack(self.gpu, a.ty.id(), k, &pieces)?;
+        self.change(&mut matrix, names[0], 0)?;
+        self.change(&mut matrix, names[1], rows[0])?;
+        Ok(Some(matrix))
     }
 
     /// `n` values as f32: norm weights, biases and conv kernels.

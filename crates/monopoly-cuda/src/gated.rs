@@ -125,6 +125,12 @@ impl Step<'_> {
 
     /// y = W x of every token for a quantized W, from the activations in `q8`.
     pub fn product(&self, w: &Matrix, y: u64) -> Result<()> {
+        self.product_of(w, y)?;
+        self.change(&[(w, y)])
+    }
+
+    /// `product` without what adapters add.
+    fn product_of(&self, w: &Weights, y: u64) -> Result<()> {
         if self.single {
             return ops::matvec(self.gpu, w, 0, self.q8, y, false);
         }
@@ -132,18 +138,20 @@ impl Step<'_> {
     }
 
     /// `product` for matrices that read the same `x`, whose quantized form is in `q8`. Some can be float.
-    pub fn products(&self, x: u64, products: &[(&Matrix, u64)]) -> Result<()> {
+    pub fn products(&self, x: u64, all: &[(&Matrix, u64)]) -> Result<()> {
         if self.single {
-            let products: Vec<(Weights, u64)> = products.iter().map(|&(w, y)| (**w, y)).collect();
-            return ops::matvecs(self.gpu, &products, x, self.q8);
+            let products: Vec<(Weights, u64)> = all.iter().map(|&(w, y)| (**w, y)).collect();
+            ops::matvecs(self.gpu, &products, x, self.q8)?;
+            return self.change(all);
         }
-        products.iter().try_for_each(|&(w, y)| {
+        all.iter().try_for_each(|&(w, y)| {
             if !codecs::is_float(w.fmt) {
-                return self.product(w, y);
+                return self.product_of(w, y);
             }
             let (x, y) = (Rows { ptr: x, stride: w.k }, Rows { ptr: y, stride: w.n });
             ops::matmul_float(self.gpu, w, x, y, self.t, Some(self.parts))
-        })
+        })?;
+        self.change(all)
     }
 
     /// The conv of the first values of the rows of `x`, and its state after them. `slots`: where the states after the
@@ -184,7 +192,8 @@ impl Step<'_> {
             stride: w.z.as_ref().map_or(w.qkv.n, |z| z.n),
         };
         let mut products: Vec<(&Matrix, u64)> = w.z.iter().map(|z| (z, gate.ptr)).collect();
-        if self.single && FUSED.contains(&w.qkv.fmt) {
+        let changed = [&w.qkv, &w.beta_alpha].iter().any(|w| !w.changes.is_empty());
+        if self.single && FUSED.contains(&w.qkv.fmt) && !changed {
             let (n, k) = (w.qkv.n, w.qkv.k);
             let threads = ops::threads_per_row(gpu, n, k, 1).clamp(16, 64);
             // beta and alpha are computed in the same launch when their format allows it

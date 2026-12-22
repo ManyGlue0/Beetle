@@ -1,13 +1,14 @@
 //! The engine against itself, on a small model with random weights: however a sequence is read, what follows must be the
 //! same.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use monopoly_core::{Gguf, Value};
 use monopoly_muse::{Engine, Options};
 use monopoly_runtime::{Model, Row};
-use monopoly_testing::{Build, GREEDY, ROUNDING, alone, apart, around, ask, begin, go_on, input, picture};
+use monopoly_testing::{Build, GREEDY, ROUNDING, adapters, alone, apart, around, ask, begin, go_on, input, picture};
 
 const D: usize = 384;
 const HEADS: usize = 4;
@@ -24,12 +25,15 @@ const BLOCK: usize = 8;
 /// `mixed`: with formats that do not let tensors share a matrix.
 fn model(mixed: bool) -> PathBuf {
     static PATHS: [OnceLock<PathBuf>; 2] = [OnceLock::new(), OnceLock::new()];
-    PATHS[usize::from(mixed)].get_or_init(|| write(mixed)).clone()
+    PATHS[usize::from(mixed)].get_or_init(|| write(mixed, HashMap::new())).clone()
 }
 
-fn write(mixed: bool) -> PathBuf {
-    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("small-muse-{mixed}.gguf"));
+/// `merged`: what to add to some matrices.
+fn write(mixed: bool, merged: HashMap<String, Vec<f32>>) -> PathBuf {
+    let of = if merged.is_empty() { "" } else { "-merged" };
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("small-muse-{mixed}{of}.gguf"));
     let mut b = Build::new(5);
+    b.merged = merged;
     b.file.kv("general.architecture", Value::Str("muse-glimmer".into()));
     let kv_heads = 2;
     for (key, v) in [
@@ -331,4 +335,12 @@ fn images() {
     let mut drafting = load(64, 1, Some(drafter()));
     assert_eq!(ask(&mut drafting, 0, &one).1, first);
     assert_eq!(go_on(&mut drafting, 0, 5), written[1..]);
+}
+
+#[test]
+fn adapted() {
+    let _alone = alone();
+    for mixed in [false, true] {
+        adapters::<monopoly_muse::model::Model>(&model(mixed), |changes| write(mixed, changes));
+    }
 }

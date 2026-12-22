@@ -1,13 +1,14 @@
 //! The engine against itself, on small models with random weights: however a sequence is read, what follows must be the
 //! same.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use monopoly_core::{Gguf, Header, Sampling, Value};
 use monopoly_qwen35::{Engine, Options, Qwen35};
 use monopoly_runtime::{Family, Free, Image, Model, Row};
-use monopoly_testing::{Build, GREEDY, ROUNDING, alone, apart, around, ask, begin, go_on, input, picture};
+use monopoly_testing::{Build, GREEDY, ROUNDING, adapters, alone, apart, around, ask, begin, go_on, input, picture};
 
 const D: usize = 384;
 const HEADS: usize = 4;
@@ -25,12 +26,15 @@ const IMAGE: usize = 287;
 /// `mixed`: with an output matrix of its own, and formats that do not let tensors share a matrix.
 fn model(mixed: bool) -> PathBuf {
     static PATHS: [OnceLock<PathBuf>; 2] = [OnceLock::new(), OnceLock::new()];
-    PATHS[usize::from(mixed)].get_or_init(|| write(mixed)).clone()
+    PATHS[usize::from(mixed)].get_or_init(|| write(mixed, HashMap::new())).clone()
 }
 
-fn write(mixed: bool) -> PathBuf {
-    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("small-qwen35-{mixed}.gguf"));
+/// `merged`: what to add to some matrices.
+fn write(mixed: bool, merged: HashMap<String, Vec<f32>>) -> PathBuf {
+    let of = if merged.is_empty() { "" } else { "-merged" };
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("small-qwen35-{mixed}{of}.gguf"));
     let mut b = Build::new(5);
+    b.merged = merged;
     b.file.kv("general.architecture", Value::Str("qwen35".into()));
     let ints = [
         ("block_count", LAYERS + 1),
@@ -442,4 +446,12 @@ fn limits() {
     assert!(error.contains("does not fit in VRAM"), "{error}");
     let plan = plan(8 << 30).unwrap();
     assert_eq!((plan.context, plan.places.len()), (4096, 0));
+}
+
+#[test]
+fn adapted() {
+    let _alone = alone();
+    for mixed in [false, true] {
+        adapters::<monopoly_qwen35::pass::Model>(&model(mixed), |changes| write(mixed, changes));
+    }
 }

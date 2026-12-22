@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use monopoly_core::sampling::{Sampling, sample_allowed};
-use monopoly_core::{Gguf, Header, Tokenizer};
+use monopoly_core::{Gguf, Header, Lora, Tokenizer};
 use monopoly_cuda::kv::KvFormats;
 use monopoly_cuda::sampler::Sampler;
 use monopoly_cuda::{DevBuf, Gpu, Graph, Limits};
@@ -81,6 +81,8 @@ pub struct Engine<N: Network> {
     drafter: Option<DrafterShape>,
     model: Gguf,
     tokenizer: Arc<Tokenizer>,
+    /// The name of the LoRA adapter, if there is one.
+    adapted_by: Option<String>,
     /// The token that starts the reasoning, if the model has one for it.
     pub(crate) think: Option<u32>,
     chunk: usize,
@@ -121,10 +123,15 @@ impl<N: Network> Engine<N> {
         let home = if encoder_in_ram > 0 { Home::Ram } else { Home::Vram };
         let vision = options.images.as_ref().map(|path| encoder::<N>(&gpu, path, &tokenizer, shape.width, home));
         let vision = vision.transpose()?;
-        let loader = Loader::new(&gpu, &model);
+        let mut loader = Loader::new(&gpu, &model);
+        let adapter = options.lora.as_ref().map(|path| Lora::open(path, &model)).transpose()?;
+        let adapted_by = adapter.as_ref().map(|a| a.name.clone());
+        let short = SHORT.max(1 + options.drafts(drafter.as_ref()));
+        if let Some(adapter) = adapter {
+            loader.adapt(adapter, chunk.max(short))?;
+        }
         let net = N::load(&loader, &cfg, &mut |done| progress(done, shape.layers.len()))?;
         let most = options.drafts(drafter.as_ref());
-        let short = SHORT.max(1 + most);
         let (head, rooms) = (drafter.as_ref(), Rooms::new(context, chunk.max(short)));
         let state = State::new(&gpu, &shape, head, options.kv, rooms, options.streams)?;
         let drafting = head.map(|d| {
@@ -138,6 +145,7 @@ impl<N: Network> Engine<N> {
             anyhow::Ok(Drafting { drafter, most, counts, pass: d.pass, slots, drafts })
         });
         let drafting = drafting.transpose()?;
+        loader.check_adapter(&shape)?;
         let short = Short {
             scratch: Scratch::new(&gpu, &cfg, &shape, head, short)?,
             rows: gpu.alloc(SHORT * 8)?,
@@ -162,6 +170,7 @@ impl<N: Network> Engine<N> {
             shape,
             drafter,
             model,
+            adapted_by,
             think: tokenizer.id("<think>"),
             tokenizer,
             chunk,
@@ -194,6 +203,11 @@ impl<N: Network> Engine<N> {
 
     pub fn tokenizer(&self) -> &Arc<Tokenizer> {
         &self.tokenizer
+    }
+
+    /// The name of the LoRA adapter, if there is one.
+    pub fn adapted_by(&self) -> Option<&str> {
+        self.adapted_by.as_deref()
     }
 
     /// Most tokens drafted per pass.

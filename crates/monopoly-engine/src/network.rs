@@ -43,6 +43,11 @@ pub struct Shape {
 }
 
 impl Shape {
+    /// Whether only the drafter reads this tensor.
+    pub fn is_drafting(&self, tensor: &str) -> bool {
+        self.drafting.iter().any(|start| tensor.starts_with(start))
+    }
+
     /// The different windows of the layers, 0 for none.
     pub fn windows(&self) -> Vec<usize> {
         let window = |m: &Memory| if let Memory::Rows { window, .. } = *m { Some(window) } else { None };

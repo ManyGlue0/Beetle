@@ -13,5 +13,6 @@ monopoly-nvcc.workspace = true
 [dependencies]
 anyhow.workspace = true
 cudarc.workspace = true
+half.workspace = true
 libloading.workspace = true
 monopoly-core.workspace = true

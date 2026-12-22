@@ -395,6 +395,16 @@ pub fn quant_q8_1(x: &[f32]) -> (Vec<i8>, Vec<f32>) {
     (q, d)
 }
 
+/// Values as Q8_0, in whole blocks of 32.
+pub fn quant_q8_0(x: &[f32]) -> Vec<u8> {
+    let (values, scales) = quant_q8_1(x);
+    let block = |(values, scale): (&[i8], &f32)| {
+        let scale = half::f16::from_f32(*scale).to_le_bytes();
+        scale.into_iter().chain(values.iter().map(|&v| v as u8)).collect::<Vec<u8>>()
+    };
+    values.chunks_exact(32).zip(&scales).flat_map(block).collect()
+}
+
 /// The format the GPU keeps rows of `k` values in, and the bytes: Q8_0 in whole blocks of 256 becomes Q8_0R, the rest
 /// stays as stored.
 pub fn repack(fmt: u32, k: usize, data: &[u8]) -> (u32, Cow<'_, [u8]>) {
