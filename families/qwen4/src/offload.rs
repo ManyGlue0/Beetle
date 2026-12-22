@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use monopoly_core::codecs;
-use monopoly_cpu::{Exchange, Experts, Pool, Projection, Rows};
+use monopoly_cpu::{Exchange, Experts, Gating, Pool, Projection, Rows};
 use monopoly_cuda::ops::{Matrix, PAD, Q8, Weights};
 use monopoly_cuda::{DevBuf, Gpu, HostBuf, HostFn, SideCopy};
 
@@ -102,7 +102,8 @@ impl Offload {
                 [(gate, _), (up, _)] => (projection(gate, ff), projection(up, ff)),
                 _ => unreachable!("gate and up are one or two matrices"),
             };
-            let layer = monopoly_cpu::Layer { gate, up, down: projection(&moe.down, cfg.n_embd) };
+            let down = projection(&moe.down, cfg.n_embd);
+            let layer = monopoly_cpu::Layer { gate, up, down, factors: [Vec::new(), Vec::new()] };
             (Arc::new(packed), layer)
         };
         let in_ram = std::mem::take(&mut weights.in_ram).into_iter().zip(&weights.layers);
@@ -114,6 +115,8 @@ impl Offload {
             hidden: ff,
             n_expert: cfg.n_expert,
             used: cfg.n_expert_used,
+            gating: Gating::Silu,
+            add_up: false,
         });
         let at = experts.exchange(CPU_TOKENS);
         Ok(Self {

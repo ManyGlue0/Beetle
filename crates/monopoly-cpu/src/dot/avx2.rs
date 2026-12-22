@@ -9,7 +9,7 @@ use monopoly_core::codecs::{
     self, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, MXFP4, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0R,
 };
 
-use super::Activations;
+use super::{Activations, Layout, NVFP4_VALUES};
 
 /// 32 values: with a scale and an offset for each half.
 struct Group {
@@ -21,8 +21,13 @@ struct Group {
 /// # Safety
 /// The CPU must have AVX2, FMA and F16C, and `row` and `x` must have `k` values.
 #[target_feature(enable = "avx2,fma,f16c")]
-pub unsafe fn dot(fmt: u32, row: &[u8], k: usize, x: &Activations) -> f32 {
+pub unsafe fn dot(layout: Layout, [row, scales]: [&[u8]; 2], k: usize, x: &Activations) -> f32 {
     let p = row.as_ptr();
+    let fmt = match layout {
+        Layout::Stored(fmt) => fmt,
+        Layout::SplitQ8 => return dot_split_q8(p, scales.as_ptr(), k, x),
+        Layout::SplitNvfp4 => return dot_split_nvfp4(p, scales.as_ptr(), k, x),
+    };
     if k % 256 == 0 {
         match fmt {
             IQ4_XS => return dot_iq4xs(p, k, x),
@@ -38,7 +43,7 @@ pub unsafe fn dot(fmt: u32, row: &[u8], k: usize, x: &Activations) -> f32 {
     for g in 0..k / 32 {
         let w = group(fmt, row, g);
         let v = values(x, g);
-        let product = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_abs_epi8(w.q), _mm256_sign_epi8(v, w.q)), ones);
+        let product = _mm256_madd_epi16(products(w.q, v), ones);
         let (a, b) = (x.scales[2 * g], x.scales[2 * g + 1]);
         let scale = _mm256_set_m128(_mm_set1_ps(w.scales[1] * b), _mm_set1_ps(w.scales[0] * a));
         sum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(product), scale, sum);
@@ -51,6 +56,49 @@ pub unsafe fn dot(fmt: u32, row: &[u8], k: usize, x: &Activations) -> f32 {
 #[target_feature(enable = "avx2")]
 unsafe fn values(x: &Activations, g: usize) -> __m256i {
     _mm256_loadu_si256(x.values.as_ptr().add(32 * g).cast())
+}
+
+/// The sums of two products each. No weight is -128.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn products(w: __m256i, x: __m256i) -> __m256i {
+    _mm256_maddubs_epi16(_mm256_abs_epi8(w), _mm256_sign_epi8(x, w))
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot_split_q8(row: *const u8, scales: *const u8, k: usize, x: &Activations) -> f32 {
+    let ones = _mm256_set1_epi16(1);
+    let mut sum = _mm256_setzero_ps();
+    for g in 0..k / 32 {
+        let product = _mm256_madd_epi16(products(load(row.add(32 * g)), values(x, g)), ones);
+        let [a, b] = [_mm_set1_ps(x.scales[2 * g]), _mm_set1_ps(x.scales[2 * g + 1])];
+        let scale = _mm256_mul_ps(_mm256_set1_ps(f16(scales.add(2 * g))), _mm256_set_m128(b, a));
+        sum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(product), scale, sum);
+    }
+    total(sum)
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot_split_nvfp4(row: *const u8, scales: *const u8, k: usize, x: &Activations) -> f32 {
+    let ones = _mm256_set1_epi16(1);
+    let table = _mm256_broadcastsi128_si256(_mm_loadu_si128(NVFP4_VALUES.as_ptr().cast()));
+    let low = _mm256_set1_epi8(15);
+    let twice = _mm256_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3);
+    let mut sum = _mm256_setzero_ps();
+    for b in 0..k / 64 {
+        let q = load(row.add(32 * b));
+        let first = _mm256_shuffle_epi8(table, _mm256_and_si256(q, low));
+        let second = _mm256_shuffle_epi8(table, _mm256_and_si256(_mm256_srli_epi16(q, 4), low));
+        let product = _mm256_add_epi16(products(first, values(x, 2 * b)), products(second, values(x, 2 * b + 1)));
+        let scale = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(u32_at(scales.add(4 * b)) as i32));
+        let scale = _mm_castsi128_ps(_mm_slli_epi32(scale, 20));
+        let scale = _mm_mul_ps(scale, _mm_loadu_ps(x.scales.as_ptr().add(4 * b)));
+        let scale = _mm256_permutevar8x32_ps(_mm256_castps128_ps256(scale), twice);
+        sum = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(product, ones)), scale, sum);
+    }
+    total(sum)
 }
 
 #[inline]

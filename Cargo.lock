@@ -1029,6 +1029,7 @@ dependencies = [
 name = "monopoly-cpu"
 version = "0.1.0"
 dependencies = [
+ "half",
  "monopoly-core",
 ]
 

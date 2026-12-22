@@ -12,12 +12,55 @@ pub struct Projection {
     pub step: usize,
 }
 
-/// The experts of a layer: down(silu(gate(x)) * up(x)), and the hidden values are quantized to q8 like activations.
-#[derive(Clone, Copy, Debug)]
+/// The experts of a layer.
+#[derive(Clone, Debug)]
 pub struct Layer {
     pub gate: Projection,
     pub up: Projection,
     pub down: Projection,
+    /// What the outputs of each expert's gate and up, and of its down, are multiplied by. Empty: nothing.
+    pub factors: [Vec<f32>; 2],
+}
+
+/// What an expert does with g = gate(x) and u = up(x), before the result is quantized to q8 for down.
+#[derive(Clone, Copy, Debug)]
+pub enum Gating {
+    /// silu(g) * u, with a scale for every 32 values.
+    Silu,
+    /// sigmoid(g) * soft(g, `gate`) * soft(u, `up`) with soft(v, m) = m * tanh(v / m), with a scale for every 16 values.
+    Soft { gate: f32, up: f32 },
+}
+
+impl Gating {
+    fn group(self) -> usize {
+        match self {
+            Self::Silu => 32,
+            Self::Soft { .. } => 16,
+        }
+    }
+
+    #[inline]
+    fn hidden(self, g: f32, u: f32) -> f32 {
+        match self {
+            Self::Silu => g / (1.0 + (-g).exp()) * u,
+            Self::Soft { gate, up } => gate * (g / gate).tanh() / (1.0 + (-g).exp()) * (up * (u / up).tanh()),
+        }
+    }
+
+    /// The scale of a group of hidden values. The values are rounded like the GPU does it.
+    fn quantize(self, values: &[f32], mut out: impl FnMut(usize, i8)) -> f32 {
+        let most = values.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let scale = most / 127.0;
+        for (i, v) in values.iter().enumerate() {
+            let q = match self {
+                _ if scale == 0.0 => 0.0,
+                Self::Silu => (v / scale).round(),
+                Self::Soft { .. } => (v * (127.0 / most)).round_ties_even(),
+            };
+            out(i, q as i8);
+        }
+        scale
+    }
 }
 
 impl Projection {
@@ -35,7 +78,9 @@ pub struct Exchange {
     pub scales: usize,
     /// The experts chosen, i32.
     pub ids: usize,
-    /// Their outputs, f32: `d` values for each expert of each token.
+    /// The share of each of them in the output of its token, f32, if the CPU adds them up.
+    pub shares: Option<usize>,
+    /// The outputs, f32: `d` values for each token, or for each expert of each token if the CPU does not add them up.
     pub out: usize,
     pub bytes: usize,
 }
@@ -50,7 +95,13 @@ pub struct Experts {
     pub n_expert: usize,
     /// Experts of a token.
     pub used: usize,
+    pub gating: Gating,
+    /// Add up the outputs of a token's experts.
+    pub add_up: bool,
 }
+
+/// The parts of the block start at multiples of this.
+const ALIGN: usize = 32;
 
 /// For threads that write to different places.
 #[derive(Clone, Copy)]
@@ -68,12 +119,17 @@ impl<T> Out<T> {
 
 impl Experts {
     pub fn exchange(&self, most: usize) -> Exchange {
-        let (scales, ids, out, bytes);
-        scales = (most * self.d).next_multiple_of(256);
-        ids = (scales + most * self.d / 32 * 4).next_multiple_of(256);
-        out = (ids + most * self.used * 4).next_multiple_of(256);
-        bytes = out + most * self.used * self.d * 4;
-        Exchange { most, values: 0, scales, ids, out, bytes }
+        let mut bytes = 0;
+        let mut part = |n: usize| {
+            let at = bytes;
+            bytes = (at + n).next_multiple_of(ALIGN);
+            at
+        };
+        let chosen = most * self.used;
+        let (values, scales, ids) = (part(most * self.d), part(most * self.d / 32 * 4), part(chosen * 4));
+        let shares = self.add_up.then(|| part(chosen * 4));
+        let out = part(if self.add_up { most } else { chosen } * self.d * 4);
+        Exchange { most, values, scales, ids, shares, out, bytes }
     }
 
     /// Compute the outputs for the first `t` tokens in `block`.
@@ -84,54 +140,66 @@ impl Experts {
         let (d, hidden, used) = (self.d, self.hidden, self.used);
         assert!(t <= at.most);
         // SAFETY: the parts of the block do not overlap, and all of it belongs to this call
-        let (values, scales, ids, out) = unsafe {
+        let (values, scales, ids, shares, out) = unsafe {
             (
                 std::slice::from_raw_parts(block.add(at.values).cast::<i8>(), t * d),
                 std::slice::from_raw_parts(block.add(at.scales).cast::<f32>(), t * d / 32),
                 std::slice::from_raw_parts(block.add(at.ids).cast::<i32>(), t * used),
+                at.shares.map(|at| std::slice::from_raw_parts(block.add(at).cast::<f32>(), t * used)),
                 Out(block.add(at.out).cast::<f32>()),
             )
         };
         let ids: Vec<usize> = ids.iter().map(|&e| e as usize).collect();
         assert!(ids.iter().all(|&e| e < self.n_expert), "there is no such expert");
-        let x: Vec<Activations> =
-            values.chunks_exact(d).zip(scales.chunks_exact(d / 32)).map(|(v, s)| Activations::new(v, s)).collect();
+        assert!(layer.gate.rows.same_activations(&layer.up.rows));
+        let activations = |rows: &Rows, values: &[i8], scales: &[f32], k: usize| -> Vec<Activations> {
+            let tokens = scales.len() * k / values.len();
+            values.chunks_exact(k).zip(scales.chunks_exact(tokens)).map(|(v, s)| rows.activations(v, s)).collect()
+        };
+        let factor = |i: usize, e: usize| layer.factors[i].get(e).copied().unwrap_or(1.0);
+        let x = activations(&layer.gate.rows, values, scales, d);
         let n = self.pool.threads();
 
-        // first the hidden values, 32 of one expert at a time
-        let (mut h, mut h_scales) = (vec![0i8; t * used * hidden], vec![0f32; t * used * hidden / 32]);
+        // first the hidden values, a group of one expert at a time
+        let size = self.gating.group();
+        let (mut h, mut h_scales) = (vec![0i8; t * used * hidden], vec![0f32; t * used * hidden / size]);
         let (h_out, h_scales_out) = (Out(h.as_mut_ptr()), Out(h_scales.as_mut_ptr()));
         let groups = h_scales.len();
         self.pool.run(&|thread| {
+            let mut values = [0f32; 32];
             for g in thread * groups / n..(thread + 1) * groups / n {
-                let (slot, group) = (g / (hidden / 32), g % (hidden / 32));
+                let (slot, first) = (g * size / hidden, g * size % hidden);
                 let (e, x) = (ids[slot], &x[slot / used]);
-                let values: [f32; 32] = std::array::from_fn(|i| {
-                    let gate = layer.gate.dot(e, 32 * group + i, x);
-                    gate / (1.0 + (-gate).exp()) * layer.up.dot(e, 32 * group + i, x)
-                });
-                let scale = values.iter().fold(0f32, |m, v| m.max(v.abs())) / 127.0;
+                let factor = factor(0, e);
+                for (i, value) in values[..size].iter_mut().enumerate() {
+                    let gate = layer.gate.dot(e, first + i, x) * factor;
+                    *value = self.gating.hidden(gate, layer.up.dot(e, first + i, x) * factor);
+                }
                 // SAFETY: each group belongs to one thread
                 unsafe {
-                    for (i, v) in values.iter().enumerate() {
-                        h_out.write(32 * g + i, if scale == 0.0 { 0 } else { (v / scale).round() as i8 });
-                    }
+                    let scale = self.gating.quantize(&values[..size], |i, q| h_out.write(size * g + i, q));
                     h_scales_out.write(g, scale);
                 }
             }
         });
 
         // then the outputs, each thread a range of the rows of every expert
-        let x: Vec<Activations> = h
-            .chunks_exact(hidden)
-            .zip(h_scales.chunks_exact(hidden / 32))
-            .map(|(v, s)| Activations::new(v, s))
-            .collect();
+        let x = activations(&layer.down.rows, &h, &h_scales, hidden);
         self.pool.run(&|thread| {
+            let rows = thread * d / n..(thread + 1) * d / n;
+            let mut sums = vec![0f32; rows.len()];
             for (slot, x) in x.iter().enumerate() {
-                for i in thread * d / n..(thread + 1) * d / n {
-                    // SAFETY: each row belongs to one thread
-                    unsafe { out.write(slot * d + i, layer.down.dot(ids[slot], i, x)) };
+                let e = ids[slot];
+                let factor = factor(1, e) * shares.map_or(1.0, |shares| shares[slot]);
+                let last = !self.add_up || slot % used == used - 1;
+                let token = if self.add_up { slot / used } else { slot };
+                for (sum, i) in sums.iter_mut().zip(rows.clone()) {
+                    *sum += factor * layer.down.dot(e, i, x);
+                    if last {
+                        // SAFETY: each row belongs to one thread
+                        unsafe { out.write(token * d + i, *sum) };
+                        *sum = 0.0;
+                    }
                 }
             }
         });
@@ -155,7 +223,11 @@ mod tests {
             gate,
             up: Projection { first: hidden, ..gate },
             down: Projection { rows: rows(&down, Q8_0, hidden), first: 0, step: d },
+            factors: [Vec::new(), Vec::new()],
         };
+        let mut added = layer.clone();
+        added.factors[1] = (0..n_expert).map(|e| 0.5 + e as f32).collect();
+        let shares = [0.7, 0.3, 0.1, 0.9, 0.5, 0.25];
         let x: Vec<f32> = (0..t * d).map(|i| ((i * 37 % 101) as f32 - 50.0) / 50.0).collect();
         let (values, scales) = quant_q8_1(&x);
         let ids = [4, 0, 2, 3, 1, 4];
@@ -182,7 +254,15 @@ mod tests {
         }
 
         for threads in [1, 3] {
-            let experts = Experts { pool: Pool::new(threads), d, hidden, n_expert, used };
+            let mut experts = Experts {
+                pool: Pool::new(threads),
+                d,
+                hidden,
+                n_expert,
+                used,
+                gating: Gating::Silu,
+                add_up: false,
+            };
             let at = experts.exchange(4);
             let mut block = vec![0f32; at.bytes / 4];
             let p = block.as_mut_ptr().cast::<u8>();
@@ -195,6 +275,23 @@ mod tests {
             let size = want.iter().fold(0f32, |m, v| m.max(v.abs()));
             for (got, want) in block[at.out / 4..].iter().zip(&want) {
                 assert!((got - want).abs() < 2e-3 * size, "{got}, not {want}");
+            }
+
+            // added up, with a factor for every expert
+            experts.add_up = true;
+            let at = experts.exchange(4);
+            let mut sums = vec![0f32; at.bytes / 4];
+            let q = sums.as_mut_ptr().cast::<u8>();
+            unsafe {
+                q.copy_from(p, at.ids);
+                q.add(at.ids).cast::<i32>().copy_from(ids.map(|e| e as i32).as_ptr(), t * used);
+                q.add(at.shares.unwrap()).cast::<f32>().copy_from(shares.as_ptr(), t * used);
+                experts.run(&added, q, &at, t);
+            }
+            for i in 0..t * d {
+                let one = |slot: usize| want[slot * d + i % d] * shares[slot] * added.factors[1][ids[slot]];
+                let (got, want) = (sums[at.out / 4 + i], one(i / d * used) + one(i / d * used + 1));
+                assert!((got - want).abs() < 1e-2 * size, "{got}, not {want}");
             }
         }
     }

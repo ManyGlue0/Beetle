@@ -5,8 +5,8 @@ mod experts;
 mod pool;
 mod ram;
 
-pub use dot::{Activations, Rows};
-pub use experts::{Exchange, Experts, Layer, Projection};
+pub use dot::{Activations, Layout, Rows};
+pub use experts::{Exchange, Experts, Gating, Layer, Projection};
 pub use pool::Pool;
 pub use ram::free_ram;
 

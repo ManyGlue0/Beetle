@@ -3,15 +3,31 @@
 //! The arithmetic is the GPU's: int8 products summed in groups, then scaled. The groups are added up in another order,
 //! so the results differ in the last bits.
 
+use half::f16;
 use monopoly_core::codecs;
 
-/// Rows of `k` values in format `fmt`, one after the other.
+/// How the rows of a matrix are stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    /// As in a file, in the format with this ggml id.
+    Stored(u32),
+    /// Q8_0 with the scales, one f16 for every 32 values, apart from the values.
+    SplitQ8,
+    /// NVFP4 with the scales, 4 bytes for every 64 values, apart from the values. None of them may be zero, negative or
+    /// subnormal.
+    SplitNvfp4,
+}
+
+/// Rows of `k` values, one after the other.
 #[derive(Clone, Copy, Debug)]
 pub struct Rows {
-    ptr: *const u8,
-    fmt: u32,
+    values: *const u8,
+    /// Not used by stored rows.
+    scales: *const u8,
+    layout: Layout,
     k: usize,
-    row_bytes: usize,
+    /// Bytes of a row's values, and of its scales.
+    row_bytes: [usize; 2],
     n: usize,
 }
 
@@ -19,41 +35,85 @@ pub struct Rows {
 unsafe impl Send for Rows {}
 unsafe impl Sync for Rows {}
 
-/// Activations: int8 values and, for every 16 of them, their scale and sum.
+/// Activations: int8 values and, for every 16 of them, their scale and sum. `Rows::activations` makes them.
 pub struct Activations {
     values: Vec<i8>,
     scales: Vec<f32>,
+    /// Empty if they are arranged for split NVFP4.
     sums: Vec<i32>,
 }
 
-impl Activations {
-    /// `scales`: one for every 32 values. The values are never -128.
-    pub fn new(values: &[i8], scales: &[f32]) -> Self {
-        assert!(values.len() % 32 == 0 && scales.len() == values.len() / 32);
-        Self {
-            values: values.to_vec(),
-            scales: scales.iter().flat_map(|&s| [s, s]).collect(),
-            sums: values.chunks_exact(16).map(|v| v.iter().map(|&v| i32::from(v)).sum()).collect(),
-        }
-    }
-}
+/// The bits of an NVFP4 scale moved to the place they have in an f32 make 2^-119 times what the scale stands for, if the
+/// values are read as twice what they are. The activations' scales make up for it.
+const NVFP4_FACTOR: f32 = f32::from_bits((119 + 127) << 23);
+
+/// Twice the values of the 4-bit floats.
+const NVFP4_VALUES: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
 impl Rows {
     /// # Safety
     /// `ptr` must point to `n` rows, which nobody changes while this or a copy of it is used.
     pub unsafe fn new(ptr: *const u8, fmt: u32, k: usize, n: usize) -> Self {
         assert!(codecs::supported(fmt) && !codecs::is_float(fmt) && k % 32 == 0, "rows of {k} in format {fmt}");
-        Self { ptr, fmt, k, row_bytes: codecs::row_bytes(fmt, k), n }
+        let row_bytes = [codecs::row_bytes(fmt, k), 0];
+        Self { values: ptr, scales: ptr, layout: Layout::Stored(fmt), k, row_bytes, n }
+    }
+
+    /// Rows with their scales apart.
+    ///
+    /// # Safety
+    /// Both pointers must point to `n` rows, which nobody changes while this or a copy of it is used.
+    pub unsafe fn split(values: *const u8, scales: *const u8, layout: Layout, k: usize, n: usize) -> Self {
+        let row_bytes = match layout {
+            Layout::SplitQ8 => [k, k / 16],
+            Layout::SplitNvfp4 => [k / 2, k / 16],
+            Layout::Stored(_) => panic!("stored rows have their scales inside"),
+        };
+        assert!(k % 64 == 0, "split rows of {k}");
+        Self { values, scales, layout, k, row_bytes, n }
+    }
+
+    /// Whether activations made for these rows are also right for `other`.
+    pub fn same_activations(&self, other: &Rows) -> bool {
+        self.k == other.k && (self.layout == Layout::SplitNvfp4) == (other.layout == Layout::SplitNvfp4)
+    }
+
+    /// Activations for products with these rows. `scales`: one for every 32 values, or for every 16. The values are never
+    /// -128.
+    pub fn activations(&self, values: &[i8], scales: &[f32]) -> Activations {
+        assert_eq!(values.len(), self.k);
+        assert!(scales.len() == self.k / 32 || scales.len() == self.k / 16);
+        let scale = |i: usize| scales[i * scales.len() / (self.k / 16)];
+        let sixteens = 0..self.k / 16;
+        if self.layout != Layout::SplitNvfp4 {
+            let sums = values.chunks_exact(16).map(|v| v.iter().map(|&v| i32::from(v)).sum()).collect();
+            return Activations { values: values.to_vec(), scales: sixteens.map(scale).collect(), sums };
+        }
+        // a byte has the values i and i + 8 of 16: first the ones in the low halves of 32 bytes, then the others
+        let mut arranged = Vec::with_capacity(self.k);
+        for block in values.chunks_exact(64) {
+            for half in [0, 8] {
+                (0..4).for_each(|s| arranged.extend_from_slice(&block[16 * s + half..][..8]));
+            }
+        }
+        Activations { values: arranged, scales: sixteens.map(|i| scale(i) * NVFP4_FACTOR).collect(), sums: Vec::new() }
     }
 
     pub fn n(&self) -> usize {
         self.n
     }
 
-    fn row(&self, i: usize) -> &[u8] {
+    /// The values of a row, and its scales.
+    fn row(&self, i: usize) -> [&[u8]; 2] {
         assert!(i < self.n, "row {i} of {}", self.n);
-        // SAFETY: `new` was promised that many rows
-        unsafe { std::slice::from_raw_parts(self.ptr.add(i * self.row_bytes), self.row_bytes) }
+        let [values, scales] = self.row_bytes;
+        // SAFETY: `new` or `split` was promised that many rows
+        unsafe {
+            [
+                std::slice::from_raw_parts(self.values.add(i * values), values),
+                std::slice::from_raw_parts(self.scales.add(i * scales), scales),
+            ]
+        }
     }
 
     /// The product of row `i` with `x`.
@@ -61,12 +121,13 @@ impl Rows {
     pub fn dot(&self, i: usize, x: &Activations) -> f32 {
         let row = self.row(i);
         assert_eq!(x.values.len(), self.k);
+        assert_eq!(x.sums.is_empty(), self.layout == Layout::SplitNvfp4);
         #[cfg(target_arch = "x86_64")]
         if has_avx2() {
             // SAFETY: the CPU has the instructions, and the row and the activations have k values
-            return unsafe { avx2::dot(self.fmt, row, self.k, x) };
+            return unsafe { avx2::dot(self.layout, row, self.k, x) };
         }
-        plain(self.fmt, row, self.k, x)
+        plain(self.layout, row, self.k, x)
     }
 }
 
@@ -75,15 +136,39 @@ fn has_avx2() -> bool {
     is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c")
 }
 
-fn plain(fmt: u32, row: &[u8], k: usize, x: &Activations) -> f32 {
+fn plain(layout: Layout, [row, scales]: [&[u8]; 2], k: usize, x: &Activations) -> f32 {
+    let product = |w: &mut dyn Iterator<Item = i8>, x: &[i8]| -> i32 {
+        w.zip(x).map(|(w, &x)| i32::from(w) * i32::from(x)).sum()
+    };
     let mut sum = 0.0;
+    let fmt = match layout {
+        Layout::Stored(fmt) => fmt,
+        Layout::SplitQ8 => {
+            for i in 0..k / 16 {
+                let scale = f16::from_le_bytes([scales[i / 2 * 2], scales[i / 2 * 2 + 1]]).to_f32();
+                let w = &mut row[16 * i..][..16].iter().map(|&w| w as i8);
+                sum += x.scales[i] * scale * product(w, &x.values[16 * i..]) as f32;
+            }
+            return sum;
+        }
+        Layout::SplitNvfp4 => {
+            for i in 0..k / 16 {
+                let w = &row[8 * i..][..8];
+                let (low, high) = (i / 4 * 64 + i % 4 * 8, i / 4 * 64 + 32 + i % 4 * 8);
+                let value = |w: u8| NVFP4_VALUES[usize::from(w)];
+                let w = product(&mut w.iter().map(|&w| value(w & 15)), &x.values[low..])
+                    + product(&mut w.iter().map(|&w| value(w >> 4)), &x.values[high..]);
+                sum += w as f32 * (f32::from_bits(u32::from(scales[i]) << 20) * x.scales[i]);
+            }
+            return sum;
+        }
+    };
     for g in 0..k / 32 {
         let w = codecs::g32(fmt, row, g);
         for (half, scale, min) in [(0, w.s0, w.m0), (1, w.s1, w.m1)] {
             let i = 2 * g + half;
             let (w, x_) = (&w.q[16 * half..][..16], &x.values[16 * i..][..16]);
-            let product: i32 = w.iter().zip(x_).map(|(&w, &x)| i32::from(w) * i32::from(x)).sum();
-            sum += x.scales[i] * (scale * product as f32 - min * x.sums[i] as f32);
+            sum += x.scales[i] * (scale * product(&mut w.iter().copied(), x_) as f32 - min * x.sums[i] as f32);
         }
     }
     sum
@@ -96,10 +181,10 @@ mod avx2;
 mod tests {
     use super::*;
 
-    fn activations(k: usize) -> Activations {
+    fn activations(k: usize) -> (Vec<i8>, Vec<f32>) {
         let values: Vec<i8> = (0..k).map(|i| ((i * i * 31 + 7 * i) % 255) as i16 - 127).map(|v| v as i8).collect();
         let scales: Vec<f32> = (0..k / 32).map(|i| 0.01 + i as f32 * 1e-3).collect();
-        Activations::new(&values, &scales)
+        (values, scales)
     }
 
     #[test]
@@ -111,16 +196,59 @@ mod tests {
                 if k % 256 != 0 && !blocks.contains(&fmt) {
                     continue;
                 }
-                let (n, x) = (4, activations(k));
+                let (n, (values, scales)) = (4, activations(k));
                 let data = codecs::random_rows(fmt, k, n, 7);
                 let rows = unsafe { Rows::new(data.as_ptr(), fmt, k, n) };
+                let x = rows.activations(&values, &scales);
                 for i in 0..n {
-                    let weights = codecs::dequant_row(fmt, rows.row(i), k);
+                    let weights = codecs::dequant_row(fmt, rows.row(i)[0], k);
                     let product = |i: usize| f64::from(weights[i] * x.scales[i / 16] * f32::from(x.values[i]));
                     let want: f64 = (0..k).map(product).sum();
                     let size: f64 = (0..k).map(|i| product(i).abs()).sum();
-                    for got in [rows.dot(i, &x), plain(fmt, rows.row(i), k, &x)] {
+                    for got in [rows.dot(i, &x), plain(rows.layout, rows.row(i), k, &x)] {
                         assert!((f64::from(got) - want).abs() < 1e-6 * size, "format {fmt}: {got}, not {want}");
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn products_of_split_rows() {
+        let (k, n) = (320, 3);
+        let bytes = |n: usize, seed: usize| -> Vec<u8> { (0..n).map(|i| (i * i * 13 + seed * i) as u8).collect() };
+        let (values, scales) = activations(k);
+        // also with a scale for every 16 activations
+        let more: Vec<f32> = (0..k / 16).map(|i| 0.02 + i as f32 * 1e-3).collect();
+        for layout in [Layout::SplitQ8, Layout::SplitNvfp4] {
+            let q8 = layout == Layout::SplitQ8;
+            let mut row_values = bytes(n * k, 7);
+            row_values.iter_mut().filter(|v| **v == 128).for_each(|v| *v = 5);
+            let row_scales: Vec<u8> = match q8 {
+                true => (0..n * k / 32).flat_map(|i| f16::from_f32(0.1 + i as f32 / 64.0).to_le_bytes()).collect(),
+                false => (0..n * k / 16).map(|i| 0x30 + (i % 0x40) as u8).collect(),
+            };
+            let weight = |i: usize| -> f64 {
+                if q8 {
+                    let scale = f16::from_le_bytes([row_scales[i / 32 * 2], row_scales[i / 32 * 2 + 1]]);
+                    return f64::from(row_values[i] as i8) * scale.to_f64();
+                }
+                let byte = row_values[i / 16 * 8 + i % 8];
+                let bits = if i % 16 < 8 { byte & 15 } else { byte >> 4 };
+                let (e, m) = (i32::from(bits >> 1 & 3), f64::from(bits & 1));
+                let size = if e == 0 { m / 2.0 } else { (1.0 + m / 2.0) * 2f64.powi(e - 1) };
+                let scale = row_scales[i / 16];
+                let scale = (1.0 + f64::from(scale & 7) / 8.0) * 2f64.powi(i32::from(scale >> 3) - 7);
+                if bits & 8 == 0 { size * scale } else { -size * scale }
+            };
+            let rows = unsafe { Rows::split(row_values.as_ptr(), row_scales.as_ptr(), layout, k, n) };
+            for (scales, per) in [(&scales, 32), (&more, 16)] {
+                let x = rows.activations(&values, scales);
+                for row in 0..n {
+                    let product = |i: usize| weight(row * k + i) * f64::from(scales[i / per]) * f64::from(values[i]);
+                    let want: f64 = (0..k).map(product).sum();
+                    let size: f64 = (0..k).map(|i| product(i).abs()).sum();
+                    for got in [rows.dot(row, &x), plain(layout, rows.row(row), k, &x)] {
+                        assert!((f64::from(got) - want).abs() < 1e-6 * size, "{layout:?}: {got}, not {want}");
                     }
                 }
             }
