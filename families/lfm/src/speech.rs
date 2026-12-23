@@ -2,9 +2,9 @@
 //! turns or only speech. LFM2.5 does what its system message says.
 
 use anyhow::{Context, Result, ensure};
-use monopoly_core::chat::{Effort, Message, Prompt, Role};
-use monopoly_engine::SpeechTokens;
-use monopoly_runtime::{Speaker, Tone};
+use beetle_core::chat::{Effort, Message, Prompt, Role};
+use beetle_engine::SpeechTokens;
+use beetle_runtime::{Speaker, Tone};
 
 use crate::chat::{Style, prompt, starts_with_mark};
 

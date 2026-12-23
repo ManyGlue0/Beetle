@@ -4,9 +4,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
-use monopoly_core::{Gguf, Header, Tokenizer};
-use monopoly_engine::{Config as _, Network};
-use monopoly_runtime::{ChatFormat, Family, Free, ImageEncoder, Plan};
+use beetle_core::{Gguf, Header, Tokenizer};
+use beetle_engine::{Config as _, Network};
+use beetle_runtime::{ChatFormat, Family, Free, ImageEncoder, Plan};
 
 use crate::Engine;
 use crate::config::{ARCHITECTURE, Config};
@@ -28,19 +28,19 @@ impl Family for Qwen35 {
     }
 
     fn streamed<'a>(&self, model: &'a Header) -> Option<Vec<&'a str>> {
-        monopoly_engine::expert_names(model)
+        beetle_engine::expert_names(model)
     }
 
-    fn plan(&self, model: &Header, options: &monopoly_runtime::Options, free: Free) -> Result<Plan> {
-        monopoly_engine::plan::<Model>(model, &Config::from_gguf(model)?, &options.try_into()?, free)
+    fn plan(&self, model: &Header, options: &beetle_runtime::Options, free: Free) -> Result<Plan> {
+        beetle_engine::plan::<Model>(model, &Config::from_gguf(model)?, &options.try_into()?, free)
     }
 
     fn load(
         &self,
         model: Gguf,
-        options: &monopoly_runtime::Options,
+        options: &beetle_runtime::Options,
         progress: &mut dyn FnMut(&str, usize, usize),
-    ) -> Result<Box<dyn monopoly_runtime::Engine>> {
+    ) -> Result<Box<dyn beetle_runtime::Engine>> {
         Ok(Box::new(Engine::load(model, &options.try_into()?, &mut |done, all| progress("layers", done, all))?))
     }
 
@@ -49,6 +49,6 @@ impl Family for Qwen35 {
     }
 
     fn image_encoder(&self, model: &Header, encoder: &Path) -> Result<Box<dyn ImageEncoder>> {
-        monopoly_engine::image_encoder::<Model>(model, encoder)
+        beetle_engine::image_encoder::<Model>(model, encoder)
     }
 }

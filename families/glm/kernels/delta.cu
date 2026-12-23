@@ -5,7 +5,7 @@
 // Depthwise causal conv (kernel K <= 8) + SiLU over T consecutive tokens.
 // x, y: [T][n]; state: [n][K-1] previous inputs (oldest first); w: [n][K] (w[0] multiplies the oldest).
 // If 0 <= save_at < T, the state after token `save_at` is also written to `save` (speculative rollback).
-MP_KERNEL void glm_conv_scan(const float *x, float *state, const float *w, float *y, int T, int n, int K, int save_at,
+BT_KERNEL void glm_conv_scan(const float *x, float *state, const float *w, float *y, int T, int n, int K, int save_at,
                             float *save) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= n) return;
@@ -28,7 +28,7 @@ MP_KERNEL void glm_conv_scan(const float *x, float *state, const float *w, float
 // Forget gate (Glm5NextTextForgetGate). ssm_a holds -exp(A_log) (llama.cpp convention).
 // f, g: [T][H][head_dim]. lower bound lb > -inf: g = lb * sigmoid(exp(A_log) * (f + dt_b));
 // else g = -exp(A_log) * softplus(f + dt_b)
-MP_KERNEL void glm_kda_gate(const float *f, const float *dt_b, const float *ssm_a, float *g, int64_t n, int head_dim, int H,
+BT_KERNEL void glm_kda_gate(const float *f, const float *dt_b, const float *ssm_a, float *g, int64_t n, int head_dim, int H,
                            float lb) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -153,5 +153,5 @@ __device__ __forceinline__ void kda_step(float *S, const float *q, const float *
 
 #define SCAN_ARGS float *S, const float *q, const float *k, const float *v, const float *g, const float *beta_logit, float *out, int T, int H, int save_at, float *S_save
 
-MP_KERNEL void __launch_bounds__(128) glm_kda_scan(SCAN_ARGS) { kda_scan<128>(S, q, k, v, g, beta_logit, out, T, H, save_at, S_save); }
-MP_KERNEL void __launch_bounds__(256) glm_kda_step(SCAN_ARGS) { kda_step<128>(S, q, k, v, g, beta_logit, out, T, H, save_at, S_save); }
+BT_KERNEL void __launch_bounds__(128) glm_kda_scan(SCAN_ARGS) { kda_scan<128>(S, q, k, v, g, beta_logit, out, T, H, save_at, S_save); }
+BT_KERNEL void __launch_bounds__(256) glm_kda_step(SCAN_ARGS) { kda_step<128>(S, q, k, v, g, beta_logit, out, T, H, save_at, S_save); }

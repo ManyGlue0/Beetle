@@ -6,9 +6,9 @@
 //! attention adds up the window.
 
 use anyhow::{Result, ensure};
-use monopoly_core::{Gguf, codecs};
-use monopoly_cuda::Gpu;
-use monopoly_store::Store;
+use beetle_core::{Gguf, codecs};
+use beetle_cuda::Gpu;
+use beetle_store::Store;
 
 use crate::config::Config;
 use crate::ops::{self, HYPER, Seen, q8k};

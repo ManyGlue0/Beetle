@@ -1,11 +1,11 @@
 # The server
 
-`monopoly serve` speaks the OpenAI API at `http://127.0.0.1:8080/v1`: `/chat/completions`, `/completions`,
+`beetle serve` speaks the OpenAI API at `http://127.0.0.1:8080/v1`: `/chat/completions`, `/completions`,
 `/audio/speech` and `/models`, whole or streamed. Any program that lets you set the address of an OpenAI server can use
 it.
 
 ```
-monopoly serve qwen4-35b --images --parallel 4
+beetle serve qwen4-35b --images --parallel 4
 
 curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" \
     -d '{"messages": [{"role": "user", "content": "Name three moons of Jupiter."}]}'
@@ -25,4 +25,4 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 - **Decisions:** with a d1 model, `/v1/systemone` answers questions about a `state`, in the format llama.cpp has for it.
 - **`--parallel N`** answers up to 8 requests at the same time, each with a context of its own. Others wait.
 - **Access:** without a key it answers this machine only. To let others in, give it `--host` and a key in
-  `MONOPOLY_API_KEY`.
+  `BEETLE_API_KEY`.

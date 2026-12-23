@@ -12,10 +12,10 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
+use beetle_cuda::ops::{Q8, Rows};
+use beetle_cuda::selector::{BEST, Guesses, RANK, Selector};
+use beetle_cuda::{DevBuf, Gpu, args};
 use half::bf16;
-use monopoly_cuda::ops::{Q8, Rows};
-use monopoly_cuda::selector::{BEST, Guesses, RANK, Selector};
-use monopoly_cuda::{DevBuf, Gpu, args};
 use serde_json::Value;
 
 use super::safetensors::Safetensors;

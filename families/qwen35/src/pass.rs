@@ -3,13 +3,13 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use monopoly_core::{Header, Tokenizer};
-use monopoly_cuda::gated::{DeltaScratch, DeltaState};
-use monopoly_cuda::{Gpu, args, ops};
-use monopoly_engine::{After, Chain, Drafter, DrafterShape, Kept, Loader, Memory, Network, Options, Pass, State};
-use monopoly_engine::{SHORT, Trunk};
-use monopoly_runtime::{ChatFormat, Span};
-use monopoly_vision::Senses;
+use beetle_core::{Header, Tokenizer};
+use beetle_cuda::gated::{DeltaScratch, DeltaState};
+use beetle_cuda::{Gpu, args, ops};
+use beetle_engine::{After, Chain, Drafter, DrafterShape, Kept, Loader, Memory, Network, Options, Pass, State};
+use beetle_engine::{SHORT, Trunk};
+use beetle_runtime::{ChatFormat, Span};
+use beetle_vision::Senses;
 
 use crate::chat::{Chat, IMAGE_TOKEN};
 use crate::config::Config;
@@ -50,7 +50,7 @@ impl Network for Model {
 
     fn place_images(gpu: &Gpu, state: &State, stream: usize, images: &[Span]) -> Result<()> {
         let turns = &state.ropes[0];
-        monopoly_vision::place_images(gpu, turns.all.of(stream), turns.rope.n_rot, images)
+        beetle_vision::place_images(gpu, turns.all.of(stream), turns.rope.n_rot, images)
     }
 
     fn drafter_shape(model: &Header, cfg: &Config, options: &Options) -> Result<Option<DrafterShape>> {
@@ -60,7 +60,7 @@ impl Network for Model {
         let start = format!("blk.{}.", cfg.n_layer);
         let mut memory = cfg.attention(options.kv);
         memory.push(Memory::Changing(cfg.n_embd * size_of::<f32>()));
-        let vram = monopoly_engine::room(model.tensors.iter().filter(|t| t.name.starts_with(&start)));
+        let vram = beetle_engine::room(model.tensors.iter().filter(|t| t.name.starts_with(&start)));
         Ok(Some(DrafterShape {
             vram,
             memory,
@@ -77,12 +77,12 @@ impl Network for Model {
     }
 }
 
-impl monopoly_engine::Head<Model> for Head {
+impl beetle_engine::Head<Model> for Head {
     fn pass(&self, p: &Pass<Model>, before: u64, states: u64) -> Result<()> {
         let (b, cfg) = (p.b, &p.net.cfg);
         p.embed()?;
         let q = b.q8.q8();
-        p.gpu.launch("mp_head_input", (2, p.t), 1024, args![
+        p.gpu.launch("bt_head_input", (2, p.t), 1024, args![
             b.h.ptr, before, states, self.norm_embedding.ptr, self.norm_state.ptr, q.values, q.scales,
             cfg.n_embd as i32, cfg.rms_eps,
         ])?;

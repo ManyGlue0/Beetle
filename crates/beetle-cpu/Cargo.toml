@@ -1,0 +1,12 @@
+[package]
+name = "beetle-cpu"
+description = "Experts computed by the CPU"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+beetle-core.workspace = true
+half.workspace = true

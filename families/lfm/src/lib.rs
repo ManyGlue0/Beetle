@@ -8,6 +8,6 @@ pub mod model;
 mod speech;
 
 pub use family::Lfm;
-pub use monopoly_engine::Options;
+pub use beetle_engine::Options;
 
-pub type Engine = monopoly_engine::Engine<model::Model>;
+pub type Engine = beetle_engine::Engine<model::Model>;

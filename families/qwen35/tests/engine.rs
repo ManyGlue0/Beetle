@@ -5,10 +5,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use monopoly_core::{Gguf, Header, Sampling, Value};
-use monopoly_qwen35::{Engine, Options, Qwen35};
-use monopoly_runtime::{Family, Free, Place, Image, Model, Row};
-use monopoly_testing::{Build, GREEDY, ROUNDING, adapters, alone, apart, around, ask, begin, go_on, input, picture};
+use beetle_core::{Gguf, Header, Sampling, Value};
+use beetle_qwen35::{Engine, Options, Qwen35};
+use beetle_runtime::{Family, Free, Place, Image, Model, Row};
+use beetle_testing::{Build, GREEDY, ROUNDING, adapters, alone, apart, around, ask, begin, go_on, input, picture};
 
 const D: usize = 384;
 const HEADS: usize = 4;
@@ -115,7 +115,7 @@ fn load(mixed: bool, options: Options) -> Engine {
 
 /// Random tokens, but none of those with a meaning.
 fn text(n: usize, seed: u64) -> Vec<u32> {
-    monopoly_testing::text(n, seed, VOCAB).iter().map(|t| t % THINK as u32).collect()
+    beetle_testing::text(n, seed, VOCAB).iter().map(|t| t % THINK as u32).collect()
 }
 
 #[test]
@@ -123,7 +123,7 @@ fn chunks_and_steps() {
     let _alone = alone();
     for mixed in [false, true] {
         let load = |chunk| load(mixed, Options { chunk: Some(chunk), ..Options::default() });
-        monopoly_testing::chunks_and_steps(load, THINK);
+        beetle_testing::chunks_and_steps(load, THINK);
     }
 }
 
@@ -131,7 +131,7 @@ fn chunks_and_steps() {
 fn on_the_cpu() {
     let _alone = alone();
     for mixed in [false, true] {
-        monopoly_testing::on_the_cpu(|options| load(mixed, options), 3, THINK);
+        beetle_testing::on_the_cpu(|options| load(mixed, options), 3, THINK);
     }
 }
 
@@ -155,19 +155,19 @@ fn tokens_count() {
 #[test]
 fn every_logit() {
     let _alone = alone();
-    monopoly_testing::every_logit(&mut load(false, Options::default()), VOCAB);
+    beetle_testing::every_logit(&mut load(false, Options::default()), VOCAB);
 }
 
 #[test]
 fn recorded() {
     let _alone = alone();
-    monopoly_testing::recorded(|record| load(true, Options { record, streams: 2, ..Options::default() }), THINK);
+    beetle_testing::recorded(|record| load(true, Options { record, streams: 2, ..Options::default() }), THINK);
 }
 
 #[test]
 fn streams() {
     let _alone = alone();
-    monopoly_testing::streams(&mut load(false, Options { streams: 3, ..Options::default() }), [40, 3, 70], THINK);
+    beetle_testing::streams(&mut load(false, Options { streams: 3, ..Options::default() }), [40, 3, 70], THINK);
 }
 
 /// A stream goes on from its last token or from the copy after its last prompt.
@@ -240,7 +240,7 @@ fn conversations_go_on_without_the_reasoning() {
 fn images_in_prompts() {
     let _alone = alone();
     let encoder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("small-qwen35-vision.gguf");
-    monopoly_vision::tiny::write(&encoder, &monopoly_vision::tiny::QWEN3, D).unwrap();
+    beetle_vision::tiny::write(&encoder, &beetle_vision::tiny::QWEN3, D).unwrap();
     let load = |chunk, streams, drafts| {
         let images = Some(encoder.clone());
         load(false, Options { images, chunk: Some(chunk), streams, drafts: Some(drafts), ..Options::default() })
@@ -410,7 +410,7 @@ fn limits() {
 
     // without room there is no plan, and the reason is given
     let header = Header::read(model(false)).unwrap();
-    let options = monopoly_runtime::Options { streams: 1, ..Default::default() };
+    let options = beetle_runtime::Options { streams: 1, ..Default::default() };
     let plan = |vram| Qwen35.plan(&header, &options, Free { vram, ram: None });
     let error = plan(1 << 26).unwrap_err().to_string();
     assert!(error.contains("does not fit in VRAM"), "{error}");
@@ -422,7 +422,7 @@ fn limits() {
 fn halves() {
     let _alone = alone();
     for mixed in [false, true] {
-        monopoly_testing::halves::<monopoly_qwen35::pass::Model>(&model(mixed));
+        beetle_testing::halves::<beetle_qwen35::pass::Model>(&model(mixed));
     }
 }
 
@@ -430,6 +430,6 @@ fn halves() {
 fn adapted() {
     let _alone = alone();
     for mixed in [false, true] {
-        adapters::<monopoly_qwen35::pass::Model>(&model(mixed), |changes| write(mixed, changes));
+        adapters::<beetle_qwen35::pass::Model>(&model(mixed), |changes| write(mixed, changes));
     }
 }

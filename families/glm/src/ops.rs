@@ -4,9 +4,9 @@
 //! opens. `t` is a number of tokens; tensors are row-major, tokens first.
 
 use anyhow::{Result, ensure};
-use monopoly_core::codecs::{self, *};
-use monopoly_cuda::ops::{Rows, Weights};
-use monopoly_cuda::{Gpu, Param, args};
+use beetle_core::codecs::{self, *};
+use beetle_cuda::ops::{Rows, Weights};
+use beetle_cuda::{Gpu, Param, args};
 
 /// Most tokens of a pass whose products read each weight once for all of them.
 pub const SHORT: usize = 8;

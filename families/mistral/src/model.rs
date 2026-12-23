@@ -4,13 +4,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use monopoly_core::{Gguf, Header, Tokenizer};
-use monopoly_cuda::{Gpu, Limits};
-use monopoly_engine::{
+use beetle_core::{Gguf, Header, Tokenizer};
+use beetle_cuda::{Gpu, Limits};
+use beetle_engine::{
     Chain, Config as _, Drafter, DrafterShape, Loader, Memory, Network, Options, Pass, SHORT, Trunk, room,
 };
-use monopoly_runtime::ChatFormat;
-use monopoly_vision::Senses;
+use beetle_runtime::ChatFormat;
+use beetle_vision::Senses;
 
 use crate::chat::{Chat, IMAGE_TOKEN};
 use crate::config::Config;
@@ -49,8 +49,8 @@ impl Network for Model {
     }
 
     /// A layer adds its output to the streams itself.
-    fn after(&self, _: usize) -> monopoly_engine::After<'_> {
-        monopoly_engine::After::Nothing
+    fn after(&self, _: usize) -> beetle_engine::After<'_> {
+        beetle_engine::After::Nothing
     }
 
     fn chat(model: &Header, tokenizer: Arc<Tokenizer>, senses: Option<&Senses>) -> Result<Arc<dyn ChatFormat>> {
@@ -117,7 +117,7 @@ pub fn beside(path: &Path, model: &Header) -> Option<PathBuf> {
     if model.blocks.len() > model.n_layer {
         return None;
     }
-    monopoly_runtime::beside(path, |path, name| {
+    beetle_runtime::beside(path, |path, name| {
         let named = name.contains("mtp") && name.ends_with(".gguf");
         let fits = || Header::read(path).is_ok_and(|file| fits(&file, &model).is_ok());
         (named && fits()).then(|| name.to_owned())

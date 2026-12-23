@@ -4,15 +4,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use monopoly_core::{Header, Tokenizer};
-use monopoly_cuda::attention::Attention;
-use monopoly_cuda::DevBuf;
-use monopoly_engine::{
+use beetle_core::{Header, Tokenizer};
+use beetle_cuda::attention::Attention;
+use beetle_cuda::DevBuf;
+use beetle_engine::{
     After, Config as _, DFlash, Drafter, DrafterShape, Embed, FeedForward, Gating, Loader, Network, Options, Pass,
     Trunk, dflash,
 };
-use monopoly_runtime::ChatFormat;
-use monopoly_vision::Senses;
+use beetle_runtime::ChatFormat;
+use beetle_vision::Senses;
 
 use crate::chat::{Chat, IMAGE_TOKEN};
 use crate::config::Config;

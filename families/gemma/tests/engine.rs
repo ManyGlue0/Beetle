@@ -4,13 +4,13 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use monopoly_core::{Gguf, Value};
-use monopoly_gemma::{Engine, Options};
-use monopoly_runtime::{Image, Model};
-use monopoly_testing::{
+use beetle_core::{Gguf, Value};
+use beetle_gemma::{Engine, Options};
+use beetle_runtime::{Image, Model};
+use beetle_testing::{
     Build, ROUNDING, adapters, alone, apart, around, ask, begin, go_on, going_back, leads_to, picture, text,
 };
-use monopoly_vision::tiny;
+use beetle_vision::tiny;
 
 const D: usize = 384;
 const VOCAB: usize = 288;
@@ -112,7 +112,7 @@ fn write(version: Version, merged: HashMap<String, Vec<f32>>) -> PathBuf {
     b.values("output_norm.weight", &[D], 1.0, 0.1);
     // half of the pairs do not turn
     let factors = (0..256).flat_map(|i| if i < 128 { 1.0f32 } else { 1e30 }.to_le_bytes()).collect();
-    b.file.tensor("rope_freqs.weight", &[256], monopoly_core::codecs::F32, factors);
+    b.file.tensor("rope_freqs.weight", &[256], beetle_core::codecs::F32, factors);
     if version == Small {
         b.matrix("per_layer_token_embd.weight", ABOUT * count, VOCAB, false);
         b.matrix("per_layer_model_proj.weight", D, ABOUT * count, true);
@@ -206,7 +206,7 @@ fn chunks_and_steps() {
     let _alone = alone();
     for version in [Small, Dense, Moe] {
         let load = |chunk| load(version, Options { chunk: Some(chunk), ..Options::default() });
-        monopoly_testing::chunks_and_steps(load, VOCAB);
+        beetle_testing::chunks_and_steps(load, VOCAB);
     }
 }
 
@@ -214,7 +214,7 @@ fn chunks_and_steps() {
 fn every_logit() {
     let _alone = alone();
     for version in [Small, Dense, Moe] {
-        monopoly_testing::every_logit(&mut load(version, Options::default()), VOCAB);
+        beetle_testing::every_logit(&mut load(version, Options::default()), VOCAB);
     }
 }
 
@@ -222,7 +222,7 @@ fn every_logit() {
 fn recorded() {
     let _alone = alone();
     for version in [Small, Moe] {
-        monopoly_testing::recorded(|record| load(version, Options { record, streams: 2, ..Options::default() }), VOCAB);
+        beetle_testing::recorded(|record| load(version, Options { record, streams: 2, ..Options::default() }), VOCAB);
     }
 }
 
@@ -231,21 +231,21 @@ fn streams() {
     let _alone = alone();
     for version in [Small, Dense, Moe] {
         let mut e = load(version, Options { streams: 3, chunk: Some(16), ..Options::default() });
-        monopoly_testing::streams(&mut e, [100, 3, 170], VOCAB);
+        beetle_testing::streams(&mut e, [100, 3, 170], VOCAB);
     }
 }
 
 #[test]
 fn on_the_disk() {
     let _alone = alone();
-    monopoly_testing::on_the_disk(|options| load(Moe, options), VOCAB);
+    beetle_testing::on_the_disk(|options| load(Moe, options), VOCAB);
 }
 
 #[test]
 fn on_the_cpu() {
     let _alone = alone();
     for version in [Small, Dense, Moe] {
-        monopoly_testing::on_the_cpu(|options| load(version, options), WINDOWS.len(), VOCAB);
+        beetle_testing::on_the_cpu(|options| load(version, options), WINDOWS.len(), VOCAB);
     }
 }
 
@@ -296,7 +296,7 @@ fn hearing() {
     for (version, kind) in [(Small, "gemma4a"), (Dense, "gemma4ua")] {
         let encoder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("small-gemma-{version:?}-hearing.gguf"));
         tiny::write_hearing(&encoder, kind, D).unwrap();
-        monopoly_testing::hearing(|options| load(version, options), &encoder, VOCAB);
+        beetle_testing::hearing(|options| load(version, options), &encoder, VOCAB);
     }
 }
 
@@ -340,7 +340,7 @@ fn images() {
 fn halves() {
     let _alone = alone();
     for version in [Small, Dense, Moe] {
-        monopoly_testing::halves::<monopoly_gemma::model::Model>(&model(version));
+        beetle_testing::halves::<beetle_gemma::model::Model>(&model(version));
     }
 }
 
@@ -348,6 +348,6 @@ fn halves() {
 fn adapted() {
     let _alone = alone();
     for version in [Small, Dense] {
-        adapters::<monopoly_gemma::model::Model>(&model(version), |changes| write(version, changes));
+        adapters::<beetle_gemma::model::Model>(&model(version), |changes| write(version, changes));
     }
 }

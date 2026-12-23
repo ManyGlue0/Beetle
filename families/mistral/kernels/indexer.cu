@@ -7,7 +7,7 @@ constexpr int INDEX = 128;  // values of a head
 // The keys of T tokens, normalized (mean 0, variance 1, then * w + b), as f16 at their positions. Tokens are the next ones
 // from *posp on, or with a row table the next one of stream rt[2 t] at rt[2 t + 1], where each stream has `cells` positions.
 // Grid T, 128 threads.
-MP_KERNEL void __launch_bounds__(128) ms_index_keys(const float* __restrict__ k, const float* __restrict__ w, const float* __restrict__ b, float eps,
+BT_KERNEL void __launch_bounds__(128) ms_index_keys(const float* __restrict__ k, const float* __restrict__ w, const float* __restrict__ b, float eps,
                                                     uint16_t* __restrict__ keys, const int* __restrict__ posp, const int* __restrict__ rt, int cells) {
     const int t = blockIdx.x, i = threadIdx.x;
     const float v = k[(size_t)t * INDEX + i];
@@ -18,7 +18,7 @@ MP_KERNEL void __launch_bounds__(128) ms_index_keys(const float* __restrict__ k,
 }
 
 // The same norm for rows of D values, as quantized activations. Grid T, 1024 threads.
-MP_KERNEL void ms_layer_norm(const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ b, float eps, int8_t* __restrict__ xq,
+BT_KERNEL void ms_layer_norm(const float* __restrict__ x, const float* __restrict__ w, const float* __restrict__ b, float eps, int8_t* __restrict__ xq,
                              float* __restrict__ xd, int D) {
     const size_t row = (size_t)blockIdx.x * D;
     x += row;
@@ -42,7 +42,7 @@ MP_KERNEL void ms_layer_norm(const float* __restrict__ x, const float* __restric
 // The scores of the positions up to each token's own: scores [n][stride]. q [n][heads][128], weights [n][heads]; the tokens
 // are number `first` and on of those that ms_index_keys had. Grid (pieces of the positions, n), 256 threads, a warp per
 // position.
-MP_KERNEL void __launch_bounds__(256) ms_index_scores(const float* __restrict__ q, const float* __restrict__ weights, int heads, float scale,
+BT_KERNEL void __launch_bounds__(256) ms_index_scores(const float* __restrict__ q, const float* __restrict__ weights, int heads, float scale,
                                                       const uint16_t* __restrict__ keys, const int* __restrict__ posp, const int* __restrict__ rt,
                                                       int cells, int first, float* __restrict__ scores, int stride) {
     constexpr int R = INDEX / 32, MOST = 8;
@@ -105,7 +105,7 @@ __device__ __forceinline__ int before(int mine, int (&part)[33], int& all) {
 
 // The cells of the `top` positions that score highest for each token, or of all if there are no more, in order: list
 // [n][top], and how many in count [n]. Of equal scores the earlier ones win. Grid n, 1024 threads.
-MP_KERNEL void ms_index_pick(const float* __restrict__ scores, int stride, const int* __restrict__ posp, const int* __restrict__ rt, int cells, int first,
+BT_KERNEL void ms_index_pick(const float* __restrict__ scores, int stride, const int* __restrict__ posp, const int* __restrict__ rt, int cells, int first,
                              int top, int* __restrict__ list, int* __restrict__ count) {
     const int t = blockIdx.x, i = threadIdx.x, threads = blockDim.x;
     const int n = (rt ? rt[2 * (first + t) + 1] : *posp + first + t) + 1, base = rt ? rt[2 * (first + t)] * cells : 0;

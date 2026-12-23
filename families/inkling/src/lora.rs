@@ -5,11 +5,11 @@
 use std::path::Path;
 
 use anyhow::{Result, ensure};
+use beetle_core::lora::{self, Pair};
+use beetle_core::{Header, Lora};
+use beetle_cuda::ops::Q8;
+use beetle_cuda::{DevBuf, Gpu, args};
 use half::f16;
-use monopoly_core::lora::{self, Pair};
-use monopoly_core::{Header, Lora};
-use monopoly_cuda::ops::Q8;
-use monopoly_cuda::{DevBuf, Gpu, args};
 
 use crate::args::{Lora as Args, LoraProduct};
 use crate::config::Config;

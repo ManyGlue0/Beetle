@@ -208,6 +208,312 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
+name = "beetle-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "beetle-core",
+ "beetle-cuda",
+ "beetle-families",
+ "beetle-hub",
+ "beetle-runtime",
+ "beetle-server",
+ "beetle-store",
+ "beetle-train",
+ "clap",
+ "ctrlc",
+ "serde_json",
+]
+
+[[package]]
+name = "beetle-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "fancy-regex",
+ "half",
+ "memmap2",
+ "serde_json",
+]
+
+[[package]]
+name = "beetle-cpu"
+version = "0.1.0"
+dependencies = [
+ "beetle-core",
+ "half",
+]
+
+[[package]]
+name = "beetle-cuda"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "beetle-core",
+ "beetle-nvcc",
+ "cudarc",
+ "half",
+ "libloading 0.8.9",
+]
+
+[[package]]
+name = "beetle-deepseek"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "beetle-core",
+ "beetle-cuda",
+ "beetle-nvcc",
+ "beetle-runtime",
+ "beetle-store",
+ "half",
+ "serde_json",
+]
+
+[[package]]
+name = "beetle-engine"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "beetle-core",
+ "beetle-cpu",
+ "beetle-cuda",
+ "beetle-nvcc",
+ "beetle-runtime",
+ "beetle-store",
+ "beetle-vision",
+ "half",
+]
+
+[[package]]
+name = "beetle-families"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "beetle-core",
+ "beetle-deepseek",
+ "beetle-gemma",
+ "beetle-glm",
+ "beetle-inkling",
+ "beetle-lfm",
+ "beetle-mistral",
+ "beetle-muse",
+ "beetle-qwen35",
+ "beetle-qwen4",
+ "beetle-runtime",
+]
+
+[[package]]
+name = "beetle-gemma"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "beetle-core",
+ "beetle-cuda",
+ "beetle-engine",
+ "beetle-nvcc",
+ "beetle-runtime",
+ "beetle-testing",
+ "beetle-vision",
+ "serde_json",
+]
+
+[[package]]
+name = "beetle-glm"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "beetle-core",
+ "beetle-cuda",
+ "beetle-nvcc",
+ "beetle-runtime",
+ "beetle-store",
+ "half",
+ "serde_json",
+]
+
+[[package]]
+name = "beetle-hub"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "beetle-core",
+ "serde_json",
+ "sha2",
+ "ureq",
+]
+
+[[package]]
+name = "beetle-inkling"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "beetle-core",
+ "beetle-cpu",
+ "beetle-cuda",
+ "beetle-nvcc",
+ "beetle-runtime",
+ "beetle-vision",
+ "half",
+ "serde_json",
+]
+
+[[package]]
+name = "beetle-lfm"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "beetle-core",
+ "beetle-cuda",
+ "beetle-engine",
+ "beetle-runtime",
+ "beetle-testing",
+ "beetle-vision",
+ "serde_json",
+]
+
+[[package]]
+name = "beetle-mistral"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "beetle-core",
+ "beetle-cuda",
+ "beetle-engine",
+ "beetle-nvcc",
+ "beetle-runtime",
+ "beetle-testing",
+ "beetle-vision",
+ "serde_json",
+]
+
+[[package]]
+name = "beetle-muse"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "beetle-core",
+ "beetle-cuda",
+ "beetle-engine",
+ "beetle-runtime",
+ "beetle-testing",
+ "beetle-vision",
+ "serde_json",
+]
+
+[[package]]
+name = "beetle-nvcc"
+version = "0.1.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "beetle-qwen35"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "beetle-core",
+ "beetle-cuda",
+ "beetle-engine",
+ "beetle-runtime",
+ "beetle-testing",
+ "beetle-vision",
+ "serde_json",
+]
+
+[[package]]
+name = "beetle-qwen4"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "beetle-core",
+ "beetle-cpu",
+ "beetle-cuda",
+ "beetle-nvcc",
+ "beetle-runtime",
+ "beetle-store",
+ "beetle-vision",
+ "serde_json",
+]
+
+[[package]]
+name = "beetle-runtime"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "beetle-core",
+ "beetle-cuda",
+ "image",
+ "serde_json",
+ "symphonia",
+]
+
+[[package]]
+name = "beetle-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "beetle-core",
+ "beetle-qwen4",
+ "beetle-runtime",
+ "chrono",
+ "futures-util",
+ "llguidance",
+ "serde_json",
+ "tokio",
+ "tower",
+ "tower-http",
+]
+
+[[package]]
+name = "beetle-store"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "beetle-core",
+ "beetle-cuda",
+]
+
+[[package]]
+name = "beetle-testing"
+version = "0.1.0"
+dependencies = [
+ "beetle-core",
+ "beetle-engine",
+ "beetle-runtime",
+ "beetle-store",
+ "half",
+]
+
+[[package]]
+name = "beetle-train"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "beetle-core",
+ "beetle-runtime",
+ "parquet",
+ "serde_json",
+]
+
+[[package]]
+name = "beetle-vision"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "beetle-core",
+ "beetle-cuda",
+ "beetle-nvcc",
+ "beetle-runtime",
+ "half",
+]
+
+[[package]]
 name = "bit-set"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1073,312 +1379,6 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "monopoly-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "clap",
- "ctrlc",
- "monopoly-core",
- "monopoly-cuda",
- "monopoly-families",
- "monopoly-hub",
- "monopoly-runtime",
- "monopoly-server",
- "monopoly-store",
- "monopoly-train",
- "serde_json",
-]
-
-[[package]]
-name = "monopoly-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "fancy-regex",
- "half",
- "memmap2",
- "serde_json",
-]
-
-[[package]]
-name = "monopoly-cpu"
-version = "0.1.0"
-dependencies = [
- "half",
- "monopoly-core",
-]
-
-[[package]]
-name = "monopoly-cuda"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "cudarc",
- "half",
- "libloading 0.8.9",
- "monopoly-core",
- "monopoly-nvcc",
-]
-
-[[package]]
-name = "monopoly-deepseek"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "half",
- "monopoly-core",
- "monopoly-cuda",
- "monopoly-nvcc",
- "monopoly-runtime",
- "monopoly-store",
- "serde_json",
-]
-
-[[package]]
-name = "monopoly-engine"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "half",
- "monopoly-core",
- "monopoly-cpu",
- "monopoly-cuda",
- "monopoly-nvcc",
- "monopoly-runtime",
- "monopoly-store",
- "monopoly-vision",
-]
-
-[[package]]
-name = "monopoly-families"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "monopoly-core",
- "monopoly-deepseek",
- "monopoly-gemma",
- "monopoly-glm",
- "monopoly-inkling",
- "monopoly-lfm",
- "monopoly-mistral",
- "monopoly-muse",
- "monopoly-qwen35",
- "monopoly-qwen4",
- "monopoly-runtime",
-]
-
-[[package]]
-name = "monopoly-gemma"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "monopoly-core",
- "monopoly-cuda",
- "monopoly-engine",
- "monopoly-nvcc",
- "monopoly-runtime",
- "monopoly-testing",
- "monopoly-vision",
- "serde_json",
-]
-
-[[package]]
-name = "monopoly-glm"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "half",
- "monopoly-core",
- "monopoly-cuda",
- "monopoly-nvcc",
- "monopoly-runtime",
- "monopoly-store",
- "serde_json",
-]
-
-[[package]]
-name = "monopoly-hub"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "monopoly-core",
- "serde_json",
- "sha2",
- "ureq",
-]
-
-[[package]]
-name = "monopoly-inkling"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "half",
- "monopoly-core",
- "monopoly-cpu",
- "monopoly-cuda",
- "monopoly-nvcc",
- "monopoly-runtime",
- "monopoly-vision",
- "serde_json",
-]
-
-[[package]]
-name = "monopoly-lfm"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "monopoly-core",
- "monopoly-cuda",
- "monopoly-engine",
- "monopoly-runtime",
- "monopoly-testing",
- "monopoly-vision",
- "serde_json",
-]
-
-[[package]]
-name = "monopoly-mistral"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "monopoly-core",
- "monopoly-cuda",
- "monopoly-engine",
- "monopoly-nvcc",
- "monopoly-runtime",
- "monopoly-testing",
- "monopoly-vision",
- "serde_json",
-]
-
-[[package]]
-name = "monopoly-muse"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "monopoly-core",
- "monopoly-cuda",
- "monopoly-engine",
- "monopoly-runtime",
- "monopoly-testing",
- "monopoly-vision",
- "serde_json",
-]
-
-[[package]]
-name = "monopoly-nvcc"
-version = "0.1.0"
-dependencies = [
- "cc",
-]
-
-[[package]]
-name = "monopoly-qwen35"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "monopoly-core",
- "monopoly-cuda",
- "monopoly-engine",
- "monopoly-runtime",
- "monopoly-testing",
- "monopoly-vision",
- "serde_json",
-]
-
-[[package]]
-name = "monopoly-qwen4"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "monopoly-core",
- "monopoly-cpu",
- "monopoly-cuda",
- "monopoly-nvcc",
- "monopoly-runtime",
- "monopoly-store",
- "monopoly-vision",
- "serde_json",
-]
-
-[[package]]
-name = "monopoly-runtime"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "image",
- "monopoly-core",
- "monopoly-cuda",
- "serde_json",
- "symphonia",
-]
-
-[[package]]
-name = "monopoly-server"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "axum",
- "base64 0.22.1",
- "chrono",
- "futures-util",
- "llguidance",
- "monopoly-core",
- "monopoly-qwen4",
- "monopoly-runtime",
- "serde_json",
- "tokio",
- "tower",
- "tower-http",
-]
-
-[[package]]
-name = "monopoly-store"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "monopoly-core",
- "monopoly-cuda",
-]
-
-[[package]]
-name = "monopoly-testing"
-version = "0.1.0"
-dependencies = [
- "half",
- "monopoly-core",
- "monopoly-engine",
- "monopoly-runtime",
- "monopoly-store",
-]
-
-[[package]]
-name = "monopoly-train"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "monopoly-core",
- "monopoly-runtime",
- "parquet",
- "serde_json",
-]
-
-[[package]]
-name = "monopoly-vision"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "half",
- "monopoly-core",
- "monopoly-cuda",
- "monopoly-nvcc",
- "monopoly-runtime",
 ]
 
 [[package]]

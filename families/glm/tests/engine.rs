@@ -4,11 +4,11 @@
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+use beetle_core::sampling::Rng;
+use beetle_core::{Gguf, Sampling, Value, Writer, codecs};
+use beetle_glm::{Engine, Options};
+use beetle_runtime::{Input, Model, Row};
 use half::f16;
-use monopoly_core::sampling::Rng;
-use monopoly_core::{Gguf, Sampling, Value, Writer, codecs};
-use monopoly_glm::{Engine, Options};
-use monopoly_runtime::{Input, Model, Row};
 
 const D: usize = 64;
 const HEADS: usize = 16;

@@ -5,13 +5,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use monopoly_core::sampling::{Sampling, sample_allowed};
-use monopoly_core::{Gguf, Header, Tokenizer};
-use monopoly_cuda::ops::Rows;
-use monopoly_cuda::sampler::Sampler;
-use monopoly_cuda::{DevBuf, Gpu, Limits};
-use monopoly_runtime::{Footprint, Free, Place, Plan, Wishes};
-use monopoly_store::{Profile, Store};
+use beetle_core::sampling::{Sampling, sample_allowed};
+use beetle_core::{Gguf, Header, Tokenizer};
+use beetle_cuda::ops::Rows;
+use beetle_cuda::sampler::Sampler;
+use beetle_cuda::{DevBuf, Gpu, Limits};
+use beetle_runtime::{Footprint, Free, Place, Plan, Wishes};
+use beetle_store::{Profile, Store};
 
 use crate::chat::Chat;
 use crate::config::Config;
@@ -113,7 +113,7 @@ pub(crate) fn plan(model: &Header, cfg: &Config, options: &Options, free: Free) 
     let longest = cfg.context_length;
     let context_ok = options.context.is_none_or(|n| (1..=longest).contains(&n));
     ensure!(context_ok, "the model's context has {longest} tokens");
-    let layers = monopoly_store::layers(model, &EXPERTS)?;
+    let layers = beetle_store::layers(model, &EXPERTS)?;
     let layers = layers.iter().filter(|l| l.index < cfg.n_layer + drafts);
     let rest = |context: usize, chunk, head| {
         let positions = context.next_multiple_of(cfg.idx_pool);
@@ -156,13 +156,13 @@ impl Engine {
         let head = drafts > 0;
 
         let tokenizer = Arc::new(Tokenizer::from_gguf(&model)?);
-        let layers = monopoly_store::layers(&model, &EXPERTS)?;
+        let layers = beetle_store::layers(&model, &EXPERTS)?;
         let layers: Vec<_> = layers.into_iter().filter(|l| l.index < cfg.n_layer + drafts).collect();
-        let packed = monopoly_store::find(&model, &layers)?;
+        let packed = beetle_store::find(&model, &layers)?;
         let profile = options.profile.as_deref().map(Profile::load).transpose()?.unwrap_or_default();
 
         let gpu = crate::gpu(Limits { vram: options.vram.unwrap_or(usize::MAX), ..Limits::default() })?;
-        let free = Free { vram: gpu.free_vram()?, ram: monopoly_core::free_ram() };
+        let free = Free { vram: gpu.free_vram()?, ram: beetle_core::free_ram() };
         let Plan { context, chunk, cache: [_, ram], .. } = plan(&model, &cfg, options, free)?;
         let (sweep, positions) = (sweep.min(context), context.next_multiple_of(cfg.idx_pool));
         let shape = Shape { latents, positions, streams, head };
@@ -174,7 +174,7 @@ impl Engine {
         let sampler = Sampler::new(&gpu)?;
         let (logits, chosen) = (gpu.alloc(SHORT * cfg.n_vocab * F32)?, gpu.alloc(SHORT * F32)?);
         gpu.sync()?;
-        let config = monopoly_store::Config { vram: room(gpu.free_vram()?).min(gpu.vram().remaining()), ram, readers, profile };
+        let config = beetle_store::Config { vram: room(gpu.free_vram()?).min(gpu.vram().remaining()), ram, readers, profile };
         let mut store = Store::new(&gpu, &model, layers, packed, config)?;
         store.expect()?;
         Ok(Self {

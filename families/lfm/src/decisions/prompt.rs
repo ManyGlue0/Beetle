@@ -5,9 +5,9 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use monopoly_core::Tokenizer;
-use monopoly_core::chat::{Marks, MediaFile, Prompt};
-use monopoly_core::python::{python_json, python_json_lines, python_str};
+use beetle_core::Tokenizer;
+use beetle_core::chat::{Marks, MediaFile, Prompt};
+use beetle_core::python::{python_json, python_json_lines, python_str};
 use serde_json::Value;
 
 use super::question::{Answer, INSTANCES, Kind, LEVELS, Question, Scale, with_texts};
@@ -54,7 +54,7 @@ impl Writer {
     pub fn new(tokenizer: Arc<Tokenizer>, template: &str, typed: bool, marks: Marks) -> Result<Self> {
         // the models have the same template, but for this
         let end = r"{{ '<|im_end|>\n<|im_start|>assistant\n' }}";
-        let lead = template.rsplit_once(end).context("a template for questions that Monopoly does not know")?.1;
+        let lead = template.rsplit_once(end).context("a template for questions that Beetle does not know")?.1;
         let mut controls: Vec<String> = tokenizer.controls().filter(|s| s.len() > 1).map(str::to_owned).collect();
         controls.sort_by_key(|s| std::cmp::Reverse(s.len()));
         let mut writer = Self { typed, marks, lead: lead.to_owned(), controls, edges: None, tokenizer };

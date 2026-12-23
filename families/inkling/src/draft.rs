@@ -10,9 +10,9 @@ mod safetensors;
 use std::path::Path;
 
 use anyhow::{Result, ensure};
-use monopoly_cuda::ops::{Q8, Q8Buf};
-use monopoly_cuda::sampler::Sampler;
-use monopoly_cuda::{DevBuf, Gpu, PerStream, args};
+use beetle_cuda::ops::{Q8, Q8Buf};
+use beetle_cuda::sampler::Sampler;
+use beetle_cuda::{DevBuf, Gpu, PerStream, args};
 
 use crate::chunk::{Room, Taps, products};
 use crate::config::{Config, HEAD, HEADS_KV, KV, WIDTH};

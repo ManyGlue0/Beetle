@@ -16,11 +16,11 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use monopoly_core::chat::{Effort, Message, Prompt, Role, ToolCall, in_call_order};
-use monopoly_core::python::python_json;
-use monopoly_core::{Header, Tokenizer};
-use monopoly_runtime::{AnswerParser, CallForm, ChatFormat, ImageReader, Markers, ParameterTypes, TagParser};
-use monopoly_vision::Reader;
+use beetle_core::chat::{Effort, Message, Prompt, Role, ToolCall, in_call_order};
+use beetle_core::python::python_json;
+use beetle_core::{Header, Tokenizer};
+use beetle_runtime::{AnswerParser, CallForm, ChatFormat, ImageReader, Markers, ParameterTypes, TagParser};
+use beetle_vision::Reader;
 use serde_json::{Value, json};
 
 /// What stands for a part of an image.

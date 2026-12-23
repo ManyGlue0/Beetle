@@ -1,5 +1,5 @@
 [package]
-name = "monopoly-glm"
+name = "beetle-glm"
 description = "The GLM family"
 version.workspace = true
 edition.workspace = true
@@ -8,14 +8,14 @@ repository.workspace = true
 publish.workspace = true
 
 [build-dependencies]
-monopoly-nvcc.workspace = true
+beetle-nvcc.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-monopoly-core.workspace = true
-monopoly-cuda.workspace = true
-monopoly-runtime.workspace = true
-monopoly-store.workspace = true
+beetle-core.workspace = true
+beetle-cuda.workspace = true
+beetle-runtime.workspace = true
+beetle-store.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

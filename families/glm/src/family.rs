@@ -3,9 +3,9 @@
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
-use monopoly_core::{Gguf, Header, Tokenizer, gib};
-use monopoly_cuda::Gpu;
-use monopoly_runtime::{ChatFormat, Family, Free, Plan};
+use beetle_core::{Gguf, Header, Tokenizer, gib};
+use beetle_cuda::Gpu;
+use beetle_runtime::{ChatFormat, Family, Free, Plan};
 
 use crate::chat::Chat;
 use crate::config::{ARCHITECTURE, Config};
@@ -36,16 +36,16 @@ impl Family for Glm {
         Some(EXPERTS.to_vec())
     }
 
-    fn plan(&self, model: &Header, options: &monopoly_runtime::Options, free: Free) -> Result<Plan> {
+    fn plan(&self, model: &Header, options: &beetle_runtime::Options, free: Free) -> Result<Plan> {
         crate::engine::plan(model, &Config::from_gguf(model)?, &from(model, options)?, free)
     }
 
     fn load(
         &self,
         model: Gguf,
-        options: &monopoly_runtime::Options,
+        options: &beetle_runtime::Options,
         progress: &mut dyn FnMut(&str, usize, usize),
-    ) -> Result<Box<dyn monopoly_runtime::Engine>> {
+    ) -> Result<Box<dyn beetle_runtime::Engine>> {
         let options = from(&model, options)?;
         Ok(Box::new(Engine::load(model, &options, progress)?))
     }
@@ -56,7 +56,7 @@ impl Family for Glm {
 }
 
 /// The options in this family's terms.
-fn from(model: &Header, options: &monopoly_runtime::Options) -> Result<Options> {
+fn from(model: &Header, options: &beetle_runtime::Options) -> Result<Options> {
     let latents = match options.kv.as_deref() {
         None => LatentFormat::default(),
         Some("f16") => LatentFormat::F16,
@@ -80,7 +80,7 @@ fn from(model: &Header, options: &monopoly_runtime::Options) -> Result<Options> 
     })
 }
 
-impl monopoly_runtime::Engine for Engine {
+impl beetle_runtime::Engine for Engine {
     fn file(&self) -> &Gguf {
         self.model()
     }

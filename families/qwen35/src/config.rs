@@ -1,11 +1,11 @@
 //! Model hyperparameters from the GGUF metadata (`qwen35.*`), checked against what the kernels can run.
 
 use anyhow::{Context, Result, ensure};
-use monopoly_core::{Header, Value};
-use monopoly_cuda::attention::Heads;
-use monopoly_cuda::gated::{DELTA_HEAD, DeltaShape, Gate};
-use monopoly_cuda::kv::KvFormats;
-use monopoly_engine::{Memory, Rope, Shape};
+use beetle_core::{Header, Value};
+use beetle_cuda::attention::Heads;
+use beetle_cuda::gated::{DELTA_HEAD, DeltaShape, Gate};
+use beetle_cuda::kv::KvFormats;
+use beetle_engine::{Memory, Rope, Shape};
 
 /// `general.architecture` of the family.
 pub const ARCHITECTURE: &str = "qwen35";
@@ -31,7 +31,7 @@ pub struct Config {
     pub delta: DeltaShape,
 }
 
-impl monopoly_engine::Config for Config {
+impl beetle_engine::Config for Config {
     fn from_gguf(g: &Header) -> Result<Self> {
         let arch = g.arch()?;
         ensure!(arch == ARCHITECTURE, "a `{arch}` model is not a Qwen3.5 (`{ARCHITECTURE}`) model");

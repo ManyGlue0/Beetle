@@ -4,12 +4,12 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 
 use anyhow::{Result, ensure};
-use monopoly_core::{Gguf, Header, TensorInfo, codecs};
-use monopoly_cuda::attention::{self, Gate};
-use monopoly_cuda::gated::DeltaNet;
-use monopoly_cuda::ops::{self, Matrix};
-use monopoly_cuda::{DevBuf, Gpu};
-use monopoly_runtime::Place;
+use beetle_core::{Gguf, Header, TensorInfo, codecs};
+use beetle_cuda::attention::{self, Gate};
+use beetle_cuda::gated::DeltaNet;
+use beetle_cuda::ops::{self, Matrix};
+use beetle_cuda::{DevBuf, Gpu};
+use beetle_runtime::Place;
 
 use crate::config::Config;
 use crate::offload::{self, Home, Packed};

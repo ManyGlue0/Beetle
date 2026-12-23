@@ -1,7 +1,7 @@
 //! Kernel arguments that are structs: the kernels take the addresses of several inputs of one kind together.
 
-use monopoly_cuda::Param;
-use monopoly_cuda::ops::Q8;
+use beetle_cuda::Param;
+use beetle_cuda::ops::Q8;
 
 macro_rules! kernel_args {
     ($($(#[$doc:meta])* struct $name:ident { $($(#[$fdoc:meta])* $field:ident: $t:ty,)* })*) => { $(

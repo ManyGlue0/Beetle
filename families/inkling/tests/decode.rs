@@ -1,17 +1,17 @@
 //! Continues a text greedily, and processes prompts in chunks:
-//! `INKLING_MODEL=file.gguf cargo test --release -p monopoly-inkling --test decode -- --ignored --nocapture`
+//! `INKLING_MODEL=file.gguf cargo test --release -p beetle-inkling --test decode -- --ignored --nocapture`
 
 use std::time::Instant;
 
-use monopoly_core::{Gguf, Tokenizer};
-use monopoly_cuda::Limits;
-use monopoly_cuda::sampler::Sampler;
-use monopoly_inkling::chunk::{Chunk, Room};
-use monopoly_inkling::decode::Step;
-use monopoly_inkling::kv::KvFormats;
-use monopoly_inkling::state::{Scratch, State};
-use monopoly_inkling::{Config, Weights};
-use monopoly_runtime::Place;
+use beetle_core::{Gguf, Tokenizer};
+use beetle_cuda::Limits;
+use beetle_cuda::sampler::Sampler;
+use beetle_inkling::chunk::{Chunk, Room};
+use beetle_inkling::decode::Step;
+use beetle_inkling::kv::KvFormats;
+use beetle_inkling::state::{Scratch, State};
+use beetle_inkling::{Config, Weights};
+use beetle_runtime::Place;
 
 const PROMPT: &str = "The three largest moons of Jupiter are";
 const TOKENS: usize = 128;
@@ -22,7 +22,7 @@ fn continues_a_text() {
     let model = Gguf::open(std::env::var("INKLING_MODEL").unwrap()).unwrap();
     let cfg = Config::from_gguf(&model).unwrap();
     let tokenizer = Tokenizer::from_gguf(&model).unwrap();
-    let gpu = monopoly_inkling::gpu(Limits::default()).unwrap();
+    let gpu = beetle_inkling::gpu(Limits::default()).unwrap();
     let weights = Weights::load(&gpu, &model, &cfg, &vec![Place::Gpu; cfg.n_layer], &mut |_| ()).unwrap();
     let state = State::new(&gpu, &cfg, KvFormats::default(), 9216, 3).unwrap();
     let scratch = Scratch::new(&gpu, &cfg).unwrap();

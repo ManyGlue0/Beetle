@@ -6,15 +6,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use monopoly_core::codecs;
-use monopoly_core::sampling::{Sampling, sample_allowed};
-use monopoly_core::{Gguf, Header, Tokenizer};
-use monopoly_cuda::kv::KvFormats;
-use monopoly_cuda::sampler::Sampler;
-use monopoly_cuda::{DevBuf, Gpu, Graph, Limits};
-use monopoly_runtime::{Footprint, Free, ImageRows, Place, Placed, Plan, Wishes};
-use monopoly_store::{Buffered, Profile};
-use monopoly_vision::{Home, Needs, Reader, Vision};
+use beetle_core::codecs;
+use beetle_core::sampling::{Sampling, sample_allowed};
+use beetle_core::{Gguf, Header, Tokenizer};
+use beetle_cuda::kv::KvFormats;
+use beetle_cuda::sampler::Sampler;
+use beetle_cuda::{DevBuf, Gpu, Graph, Limits};
+use beetle_runtime::{Footprint, Free, ImageRows, Place, Placed, Plan, Wishes};
+use beetle_store::{Buffered, Profile};
+use beetle_vision::{Home, Needs, Reader, Vision};
 
 use crate::chat::Chat;
 use crate::config::Config;
@@ -159,7 +159,7 @@ pub struct Engine {
 
 /// The engram's table stays in the model file, which the OS keeps in RAM as far as there is room.
 struct EngramTable {
-    tensor: monopoly_core::TensorInfo,
+    tensor: beetle_core::TensorInfo,
     scale: f32,
 }
 
@@ -251,7 +251,7 @@ impl Engine {
         let vision = options.images.as_ref().map(|path| encoder(&gpu, path, &cfg)).transpose()?;
         gpu.sync()?;
         let footprint = footprint(&model, &cfg, options)?;
-        let free_now = Free { vram: free()?, ram: monopoly_core::free_ram() };
+        let free_now = Free { vram: free()?, ram: beetle_core::free_ram() };
         let plan = footprint.plan(&options.wishes(&cfg), free_now)?;
         let Plan { chunk, head, ref places, .. } = plan;
         let elsewhere = footprint.experts.iter().zip(places).filter(|(_, place)| **place != Place::Gpu);
@@ -312,7 +312,7 @@ impl Engine {
             Some(buffer) => {
                 let profile = options.profile.as_deref().map(Profile::load).transpose()?.unwrap_or_default();
                 let (vram, ram) = (for_experts.min(options.stream.unwrap_or(usize::MAX)), plan.cache[1]);
-                let config = monopoly_store::Config { vram, ram, readers: options.readers, profile };
+                let config = beetle_store::Config { vram, ram, readers: options.readers, profile };
                 Some(crate::disk::new(&gpu, &model, (&weights, cfg.n_expert), buffer, config)?)
             }
             None => None,

@@ -5,7 +5,7 @@
 //! the last copy they have in common. Compressed rows are per position, and those that both have in common stay valid.
 
 use anyhow::{Context, Result, ensure};
-use monopoly_runtime::{Begun, Drafted, Input, Model, Row};
+use beetle_runtime::{Begun, Drafted, Input, Model, Row};
 
 use crate::engine::{Choice, Engine};
 use crate::pass::Part;

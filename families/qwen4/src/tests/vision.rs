@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use monopoly_runtime::{Image, ImageReader, Input, Model, Placed, Row};
+use beetle_runtime::{Image, ImageReader, Input, Model, Placed, Row};
 
 use super::tiny::{FUSED, IMAGE_TOKEN, TinyFile, VOCAB};
 use super::{GREEDY, close, noise, options, prompt};

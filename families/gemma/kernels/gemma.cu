@@ -3,7 +3,7 @@
 
 // What the layers read about each token besides the sums, grid (layers, T), P threads: x[t][l] = x[t][l] * scale +
 // y[t][l] / rms(y[t][l]) * w, rows of P values.
-MP_KERNEL void gm_per_layer(float* __restrict__ x, const float* __restrict__ y, const float* __restrict__ w, float scale, float share, float eps) {
+BT_KERNEL void gm_per_layer(float* __restrict__ x, const float* __restrict__ y, const float* __restrict__ w, float scale, float share, float eps) {
     const int P = blockDim.x, i = threadIdx.x;
     const size_t at = ((size_t)blockIdx.y * gridDim.x + blockIdx.x) * P + i;
     const float v = y[at];
@@ -12,7 +12,7 @@ MP_KERNEL void gm_per_layer(float* __restrict__ x, const float* __restrict__ y, 
 }
 
 // y = a / rms(a) * wa + y / rms(y) * wy for rows of D values, one per block of threads.
-MP_KERNEL void gm_sum_normed(const float* __restrict__ a, const float* __restrict__ wa, float* __restrict__ y, const float* __restrict__ wy, int D, float eps) {
+BT_KERNEL void gm_sum_normed(const float* __restrict__ a, const float* __restrict__ wa, float* __restrict__ y, const float* __restrict__ wy, int D, float eps) {
     const size_t row = (size_t)blockIdx.x * D;
     a += row;
     y += row;
@@ -23,7 +23,7 @@ MP_KERNEL void gm_sum_normed(const float* __restrict__ a, const float* __restric
 }
 
 // The input of the drafter, 2 D values: [e scale ; h], also quantized. D: a multiple of 32.
-MP_KERNEL void gm_draft_input(const float* __restrict__ e, float scale, const float* __restrict__ h, float* __restrict__ x, int8_t* __restrict__ xq,
+BT_KERNEL void gm_draft_input(const float* __restrict__ e, float scale, const float* __restrict__ h, float* __restrict__ x, int8_t* __restrict__ xq,
                               float* __restrict__ xd, int D) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= 2 * D) return;

@@ -1,0 +1,22 @@
+[package]
+name = "beetle-train"
+description = "Training LoRA adapters: reads datasets in any of the usual formats, and runs the training"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+beetle-core.workspace = true
+beetle-runtime.workspace = true
+parquet = { version = "60.2.0", default-features = false, features = [
+    "json",
+    "snap",
+    "zstd",
+    "flate2",
+    "flate2-rust_backend",
+    "lz4",
+] }
+serde_json.workspace = true

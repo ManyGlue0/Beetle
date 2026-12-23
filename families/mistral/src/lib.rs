@@ -9,15 +9,15 @@ mod pass;
 mod weights;
 
 pub use family::Mistral;
-pub use monopoly_engine::Options;
+pub use beetle_engine::Options;
 pub use pass::Reader;
 
-pub type Engine = monopoly_engine::Engine<model::Model>;
+pub type Engine = beetle_engine::Engine<model::Model>;
 
 /// The first GPU, with the kernels of this family, the engine and the image encoders.
-pub fn gpu(limits: monopoly_cuda::Limits) -> anyhow::Result<monopoly_cuda::Gpu> {
-    let kernels = [KERNELS, monopoly_engine::kernels(), monopoly_vision::kernels()].concat();
-    monopoly_cuda::Gpu::new(0, &kernels, limits)
+pub fn gpu(limits: beetle_cuda::Limits) -> anyhow::Result<beetle_cuda::Gpu> {
+    let kernels = [KERNELS, beetle_engine::kernels(), beetle_vision::kernels()].concat();
+    beetle_cuda::Gpu::new(0, &kernels, limits)
 }
 
 // KERNELS

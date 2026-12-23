@@ -9,7 +9,7 @@
 //! them runs out.
 
 use anyhow::{Context, Result, ensure};
-use monopoly_runtime::{Begun, Drafted, Input, Model, Row};
+use beetle_runtime::{Begun, Drafted, Input, Model, Row};
 
 use crate::engine::{Choice, Engine};
 use crate::ops::SHORT;

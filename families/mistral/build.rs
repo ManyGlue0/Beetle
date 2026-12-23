@@ -1,3 +1,3 @@
 fn main() {
-    monopoly_nvcc::build();
+    beetle_nvcc::build();
 }

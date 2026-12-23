@@ -100,4 +100,4 @@ __device__ __forceinline__ void gemm(const uint8_t *__restrict__ W, int64_t row_
 
 // K must be a multiple of 32 (and of the type's block size), x rows 16-byte aligned.
 
-#define MATMUL(F, Q) MP_KERNEL void __launch_bounds__(256) glm_mm_##F(const uint8_t *W, int64_t row_stride, int K, int rows, const float *X, int64_t x_stride, float *Y, int64_t y_stride, int N, int accumulate, int64_t w_bs, int64_t x_bs, int64_t y_bs) { gemm<Q>(W, row_stride, K, rows, X, x_stride, Y, y_stride, N, accumulate, w_bs, x_bs, y_bs); }
+#define MATMUL(F, Q) BT_KERNEL void __launch_bounds__(256) glm_mm_##F(const uint8_t *W, int64_t row_stride, int K, int rows, const float *X, int64_t x_stride, float *Y, int64_t y_stride, int N, int accumulate, int64_t w_bs, int64_t x_bs, int64_t y_bs) { gemm<Q>(W, row_stride, K, rows, X, x_stride, Y, y_stride, N, accumulate, w_bs, x_bs, y_bs); }

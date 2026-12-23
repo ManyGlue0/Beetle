@@ -1,10 +1,10 @@
-# Monopoly: design
+# Beetle: design
 
 One inference engine for many model families. It replaces FlashQwen, InklingEngine, GLM-SSD and DeepSeek-SSD, and
 makes adding a family a matter of writing one crate instead of one engine.
 
 Status: all milestones are done but the release itself. The four ported families are as fast as in their engines, and those
-written for Monopoly are measured against llama.cpp ([PORTS.md](PORTS.md), [PERFORMANCE.md](PERFORMANCE.md)).
+written for Beetle are measured against llama.cpp ([PORTS.md](PORTS.md), [PERFORMANCE.md](PERFORMANCE.md)).
 Sections marked **open** are not decided yet.
 
 ## Decisions
@@ -49,24 +49,24 @@ and the pending residual into the next layer's norm).
 
 ```
 crates/
-  monopoly-core      GGUF, tokenizer, quant codecs and tables, chat types, sampling rules. No GPU.
-  monopoly-cuda      driver API wrapper: buffers, streams, events, graphs, memory budgets, profiling.
+  beetle-core      GGUF, tokenizer, quant codecs and tables, chat types, sampling rules. No GPU.
+  beetle-cuda      driver API wrapper: buffers, streams, events, graphs, memory budgets, profiling.
                      The shared kernels: codecs, matvec, matmul, norms, sampling, KV formats.
-  monopoly-nvcc      build-script helper that compiles a crate's kernels.
-  monopoly-cpu       feed-forward blocks and experts on the CPU: products of rows, a thread pool. No GPU.
-  monopoly-store     experts in VRAM, in RAM and on the SSD: packed files, direct reads, what to keep where.
-  monopoly-runtime   planner, generation loop, prompt cache, parallel streams, speculative decoding,
+  beetle-nvcc      build-script helper that compiles a crate's kernels.
+  beetle-cpu       feed-forward blocks and experts on the CPU: products of rows, a thread pool. No GPU.
+  beetle-store     experts in VRAM, in RAM and on the SSD: packed files, direct reads, what to keep where.
+  beetle-runtime   planner, generation loop, prompt cache, parallel streams, speculative decoding,
                      the traits a family implements.
-  monopoly-server    the OpenAI-compatible API, structured output, access rules.
-  monopoly-engine    the engine of families that keep everything in VRAM: loading, streams, prompts, recorded
+  beetle-server    the OpenAI-compatible API, structured output, access rules.
+  beetle-engine    the engine of families that keep everything in VRAM: loading, streams, prompts, recorded
                      passes, drafts and adapters. A family brings its sizes and its layers.
-  monopoly-vision    the encoders of images, videos and sound, with a description of what sets each apart, and the
+  beetle-vision    the encoders of images, videos and sound, with a description of what sets each apart, and the
                      voices of models that speak.
-  monopoly-hub       model catalogue, downloads of models and datasets, local model lookup.
-  monopoly-train     from data in many forms to examples, and the training loop. The passes are the family's.
-  monopoly-families  the list of the families.
-  monopoly-testing   small models with random weights, and what the families' tests share.
-  monopoly-cli       the `monopoly` program.
+  beetle-hub       model catalogue, downloads of models and datasets, local model lookup.
+  beetle-train     from data in many forms to examples, and the training loop. The passes are the family's.
+  beetle-families  the list of the families.
+  beetle-testing   small models with random weights, and what the families' tests share.
+  beetle-cli       the `beetle` program.
 families/
   qwen4  glm  inkling  deepseek  qwen35  muse  lfm   one crate each: config, weights, forward pass, kernels, chat format.
 ```
@@ -76,14 +76,14 @@ core when the second one needs it, not before.
 
 **Kernels.** One launch path for all: the driver API with an embedded fatbin, since CUDA graphs and per-format kernel
 lookup already work that way in the two fastest engines. GLM's and DeepSeek's kernels keep their bodies and lose their
-runtime-API launchers. The kernels every family launches as they are belong to `monopoly-cuda`: copies, products of
+runtime-API launchers. The kernels every family launches as they are belong to `beetle-cuda`: copies, products of
 weights with one row, a few rows or a whole batch, routed experts, and sampling. A family's own kernels are in its crate,
 with the shared `.cuh` files on the include path. Every `.cu` file compiles to its own fatbin, side by side with the
 others and only when it or a file it includes has changed. A `Gpu` loads the shared fatbins and the running family's, and
 checks the number and size of the arguments of every launch against the kernel.
 
 **The shared engine.** Qwen4, GLM, Inkling and DeepSeek have engines of their own, as they had before. Dense models differ
-far less from each other: around the layers everything is the same. `monopoly-engine` has that part, generic over a
+far less from each other: around the layers everything is the same. `beetle-engine` has that part, generic over a
 `Network`, so Muse Glimmer is a config, a chat format and a hundred lines for its layers. What a layer is made of
 (norms, attention, feed-forward blocks) can come from there too, with the fused kernels, or be the family's own.
 
@@ -101,20 +101,20 @@ nothing else about it. Several questions share what they are about. A model that
 and reads each question after it; one that sees its whole prompt reads all at once, with a mask between the questions.
 
 **Weight formats.** `codecs.rs` and `codecs.cuh` decode the same formats, 32 values at a time, and `cargo test` compares
-them on random data; `monopoly dev codecs <model>` does it on a real model. They cover every format of the four engines
+them on random data; `beetle dev codecs <model>` does it on a real model. They cover every format of the four engines
 in the file's own layout. InklingEngine's "split" layout for expert tensors comes with that family.
 
 **Tokenizers.** One BPE for all, with a table of pre-tokenizers. DeepSeek-SSD splits words with its own approximation,
-which takes all non-ASCII characters for letters; Monopoly uses the model's real patterns instead, so prompts with
+which takes all non-ASCII characters for letters; Beetle uses the model's real patterns instead, so prompts with
 such characters can give other tokens than in DeepSeek-SSD.
 
 **Options.** The current engines are configured partly through environment variables (39 names in FlashQwen, 61 in
-InklingEngine) and process-wide flags. Monopoly passes one typed `Options` value down instead. Environment variables
+InklingEngine) and process-wide flags. Beetle passes one typed `Options` value down instead. Environment variables
 stay for developer diagnostics only.
 
 ## The family interface
 
-`monopoly-runtime` has the traits, `monopoly-families` the list of the families. Everything outside of a family's crate
+`beetle-runtime` has the traits, `beetle-families` the list of the families. Everything outside of a family's crate
 uses only these:
 
 - **`Family`**: the architectures it runs, the options it knows beyond those every family has, how to load a model, and
@@ -125,9 +125,9 @@ uses only these:
   and measurements.
 - **`ChatFormat`**: prompts, reasoning markers and tool calls.
 - **`Trainer`**: the passes of a training, for a family that can learn an adapter: `learn` goes through a sequence and
-  back and adds to the gradients, `update` takes a step. Data, order, learning rate and files are `monopoly-train`'s.
+  back and adds to the gradients, `update` takes a step. Data, order, learning rate and files are `beetle-train`'s.
 - **`Family::plan`** tells what would go where with so much free memory, before anything is loaded. A family describes
-  itself with a `Footprint`, and the planner in `monopoly-runtime` decides.
+  itself with a `Footprint`, and the planner in `beetle-runtime` decides.
 
 Calls are per pass, not per layer, so the indirection costs nothing measurable and a family is free to run a whole
 step as one CUDA graph. The prompt cache is the family's, because all but the simplest of these models carry recurrent
@@ -157,8 +157,8 @@ VRAM or the head that drafts does, and then:
 2. If the rest fits in RAM, and in what `--ram` allows, the fewest layers that make it fit become `Cpu`, spread over the depth as today.
 3. Otherwise the layers stream, and the caches take what is left of both budgets.
 
-Qwen4 can be in all three places, Inkling and the families of `monopoly-engine` in the first two, GLM and DeepSeek in the
-third. `monopoly plan <model>` prints
+Qwen4 can be in all three places, Inkling and the families of `beetle-engine` in the first two, GLM and DeepSeek in the
+third. `beetle plan <model>` prints
 the result without loading anything, with the read speed of the model's disk if experts come from there, and flags
 override each choice.
 
@@ -192,13 +192,13 @@ GLM-SSD. Its hard cap on resident RAM is a Windows call, and Linux needs an equi
 ## Command line
 
 ```
-monopoly pull  qwen4-35b            # picks the largest quant that suits this PC; qwen4-35b:UD-Q4_K_XL to choose
-monopoly chat  qwen4-35b
-monopoly serve qwen4-35b --parallel 4
-monopoly run   qwen4-35b "The three largest moons of Jupiter are" -n 64
-monopoly bench qwen4-35b
-monopoly train inkling-2-mini data.jsonl
-monopoly list | plan <model> | pack <model>
+beetle pull  qwen4-35b            # picks the largest quant that suits this PC; qwen4-35b:UD-Q4_K_XL to choose
+beetle chat  qwen4-35b
+beetle serve qwen4-35b --parallel 4
+beetle run   qwen4-35b "The three largest moons of Jupiter are" -n 64
+beetle bench qwen4-35b
+beetle train inkling-2-mini data.jsonl
+beetle list | plan <model> | pack <model>
 ```
 
 - `<model>` is a catalogue name, a folder or a `.gguf` file. The family always comes from the file's metadata, so an
@@ -206,7 +206,7 @@ monopoly list | plan <model> | pack <model>
 - The same flag means the same thing for every family: `--ctx`, `--kv`, `--vram`, `--ram`, `--draft`, `--parallel`,
   `--drafter`, `--images`, `--lora`, `--host`, `--port`, `--api-key`.
 - A flag a family cannot honour is an error naming the family, never silently ignored.
-- Developer tools (`inspect`, `tokenize`, `codecs`, `validate`, kernel benchmarks) sit under `monopoly dev`.
+- Developer tools (`inspect`, `tokenize`, `codecs`, `validate`, kernel benchmarks) sit under `beetle dev`.
 
 ## Checking a port
 

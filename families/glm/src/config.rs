@@ -1,7 +1,7 @@
 //! Model hyperparameters from the GGUF metadata (`glm5-next.*`), checked against what the kernels can run.
 
 use anyhow::{Context, Result, ensure};
-use monopoly_core::{Header, Value};
+use beetle_core::{Header, Value};
 
 use crate::ops::{HYPER, LATENT};
 

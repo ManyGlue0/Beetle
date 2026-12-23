@@ -1,0 +1,21 @@
+[package]
+name = "beetle-engine"
+description = "Streams, passes and drafts of models whose layers a family brings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[build-dependencies]
+beetle-nvcc.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+beetle-core.workspace = true
+beetle-cpu.workspace = true
+beetle-cuda.workspace = true
+beetle-runtime.workspace = true
+beetle-store.workspace = true
+beetle-vision.workspace = true
+half.workspace = true

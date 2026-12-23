@@ -1,15 +1,15 @@
 //! Several streams at once, and coming back to an earlier prompt:
 //!
-//! `INKLING_MODEL=model.gguf cargo test --release -p monopoly-inkling --test streams -- --ignored --nocapture`
+//! `INKLING_MODEL=model.gguf cargo test --release -p beetle-inkling --test streams -- --ignored --nocapture`
 //!
 //! `DRAFTER=path` adds a model that guesses tokens, `LORA=file` an adapter, and `CPU_LAYERS=n` leaves the experts of n
 //! layers to the CPU.
 
 use std::path::Path;
 
-use monopoly_core::{Gguf, Sampling};
-use monopoly_inkling::{Engine, Options};
-use monopoly_runtime::{Input, Model, Row};
+use beetle_core::{Gguf, Sampling};
+use beetle_inkling::{Engine, Options};
+use beetle_runtime::{Input, Model, Row};
 
 const N: usize = 64;
 

@@ -4,13 +4,13 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use monopoly_core::{Gguf, Sampling, Value};
-use monopoly_mistral::{Engine, Options};
-use monopoly_runtime::{Image, Model, Row};
-use monopoly_testing::{
+use beetle_core::{Gguf, Sampling, Value};
+use beetle_mistral::{Engine, Options};
+use beetle_runtime::{Image, Model, Row};
+use beetle_testing::{
     Build, GREEDY, ROUNDING, adapters, alone, apart, around, ask, begin, go_on, going_back, leads_to, picture, text,
 };
-use monopoly_vision::tiny;
+use beetle_vision::tiny;
 
 const ARCH: &str = "nemochonk";
 const D: usize = 384;
@@ -194,39 +194,39 @@ fn load(options: Options) -> Engine {
 #[test]
 fn chunks_and_steps() {
     let _alone = alone();
-    monopoly_testing::chunks_and_steps(|chunk| load(Options { chunk: Some(chunk), ..Options::default() }), VOCAB);
+    beetle_testing::chunks_and_steps(|chunk| load(Options { chunk: Some(chunk), ..Options::default() }), VOCAB);
 }
 
 #[test]
 fn every_logit() {
     let _alone = alone();
-    monopoly_testing::every_logit(&mut load(Options::default()), VOCAB);
+    beetle_testing::every_logit(&mut load(Options::default()), VOCAB);
 }
 
 #[test]
 fn recorded() {
     let _alone = alone();
-    monopoly_testing::recorded(|record| load(Options { record, streams: 2, ..Options::default() }), VOCAB);
+    beetle_testing::recorded(|record| load(Options { record, streams: 2, ..Options::default() }), VOCAB);
 }
 
 #[test]
 fn streams() {
     let _alone = alone();
     let mut e = load(Options { streams: 3, chunk: Some(16), ..Options::default() });
-    monopoly_testing::streams(&mut e, [100, 3, 170], VOCAB);
+    beetle_testing::streams(&mut e, [100, 3, 170], VOCAB);
 }
 
 #[test]
 fn on_the_disk() {
     let _alone = alone();
-    monopoly_testing::on_the_disk(load, VOCAB);
+    beetle_testing::on_the_disk(load, VOCAB);
 }
 
 #[test]
 fn on_the_cpu() {
     let _alone = alone();
     let experts = LAYERS[..LAYERS.len() - 1].iter().filter(|(_, what)| *what == Inner::Experts).count();
-    monopoly_testing::on_the_cpu(load, experts, VOCAB);
+    beetle_testing::on_the_cpu(load, experts, VOCAB);
 }
 
 /// Images in several streams, and in chunks that split them between the rows and in them.
@@ -377,11 +377,11 @@ fn drafts_among_streams() {
 #[test]
 fn halves() {
     let _alone = alone();
-    monopoly_testing::halves::<monopoly_mistral::model::Model>(&model());
+    beetle_testing::halves::<beetle_mistral::model::Model>(&model());
 }
 
 #[test]
 fn adapted() {
     let _alone = alone();
-    adapters::<monopoly_mistral::model::Model>(&model(), write);
+    adapters::<beetle_mistral::model::Model>(&model(), write);
 }

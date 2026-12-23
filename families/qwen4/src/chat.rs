@@ -18,10 +18,10 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use monopoly_core::Tokenizer;
-use monopoly_core::chat::{Effort, Marks, Message, Prompt, Role, in_call_order, python_json};
-use monopoly_runtime::{AnswerParser, CallForm, ChatFormat, ImageReader, Markers, TagParser, function_tags};
-use monopoly_vision::{Reader, Viewer, Words};
+use beetle_core::Tokenizer;
+use beetle_core::chat::{Effort, Marks, Message, Prompt, Role, in_call_order, python_json};
+use beetle_runtime::{AnswerParser, CallForm, ChatFormat, ImageReader, Markers, TagParser, function_tags};
+use beetle_vision::{Reader, Viewer, Words};
 use serde_json::{Value, json};
 
 const TOOLS: &str = "

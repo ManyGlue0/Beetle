@@ -1,0 +1,22 @@
+[package]
+name = "beetle-families"
+description = "The list of the families Beetle runs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+beetle-core.workspace = true
+beetle-deepseek.workspace = true
+beetle-gemma.workspace = true
+beetle-glm.workspace = true
+beetle-inkling.workspace = true
+beetle-lfm.workspace = true
+beetle-mistral.workspace = true
+beetle-muse.workspace = true
+beetle-qwen35.workspace = true
+beetle-qwen4.workspace = true
+beetle-runtime.workspace = true

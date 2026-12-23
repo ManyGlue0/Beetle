@@ -1,16 +1,16 @@
 //! Every GPU kernel against the same computation on the CPU. These need an NVIDIA GPU.
 
+use beetle_core::codecs::{self, BF16, F16, F32, IQ2_S, IQ2_XXS, IQ3_XXS, IQ4_XS, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0};
+use beetle_cuda::ops::{PAD, Rows, Weights};
+use beetle_cuda::{DevBuf, Gpu, Limits};
+use beetle_glm::ops::{self, *};
 use half::f16;
-use monopoly_core::codecs::{self, BF16, F16, F32, IQ2_S, IQ2_XXS, IQ3_XXS, IQ4_XS, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0};
-use monopoly_cuda::ops::{PAD, Rows, Weights};
-use monopoly_cuda::{DevBuf, Gpu, Limits};
-use monopoly_glm::ops::{self, *};
 
 const FORMATS: [u32; 13] =
     [F32, F16, BF16, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_S, IQ3_XXS, IQ4_XS];
 
 fn gpu() -> Gpu {
-    monopoly_glm::gpu(Limits::default()).unwrap()
+    beetle_glm::gpu(Limits::default()).unwrap()
 }
 
 fn noise(n: usize, mut seed: u64) -> Vec<f32> {

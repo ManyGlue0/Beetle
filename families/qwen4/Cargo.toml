@@ -1,5 +1,5 @@
 [package]
-name = "monopoly-qwen4"
+name = "beetle-qwen4"
 description = "The Qwen4 family"
 version.workspace = true
 edition.workspace = true
@@ -8,14 +8,14 @@ repository.workspace = true
 publish.workspace = true
 
 [build-dependencies]
-monopoly-nvcc.workspace = true
+beetle-nvcc.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-monopoly-core.workspace = true
-monopoly-cpu.workspace = true
-monopoly-cuda.workspace = true
-monopoly-runtime.workspace = true
-monopoly-store.workspace = true
-monopoly-vision.workspace = true
+beetle-core.workspace = true
+beetle-cpu.workspace = true
+beetle-cuda.workspace = true
+beetle-runtime.workspace = true
+beetle-store.workspace = true
+beetle-vision.workspace = true
 serde_json.workspace = true

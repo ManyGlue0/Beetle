@@ -4,9 +4,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
-use monopoly_core::{Gguf, Header, Tokenizer};
-use monopoly_engine::{Config as _, Network};
-use monopoly_runtime::{ChatFormat, Family, Free, ImageEncoder, Options, Plan};
+use beetle_core::{Gguf, Header, Tokenizer};
+use beetle_engine::{Config as _, Network};
+use beetle_runtime::{ChatFormat, Family, Free, ImageEncoder, Options, Plan};
 
 use crate::config::{ARCHITECTURE, Config};
 use crate::{Engine, drafter};
@@ -28,11 +28,11 @@ impl Family for Gemma {
     }
 
     fn streamed<'a>(&self, model: &'a Header) -> Option<Vec<&'a str>> {
-        monopoly_engine::expert_names(model)
+        beetle_engine::expert_names(model)
     }
 
     fn plan(&self, model: &Header, options: &Options, free: Free) -> Result<Plan> {
-        monopoly_engine::plan::<Model>(model, &Config::from_gguf(model)?, &from(options, model)?, free)
+        beetle_engine::plan::<Model>(model, &Config::from_gguf(model)?, &from(options, model)?, free)
     }
 
     fn load(
@@ -40,7 +40,7 @@ impl Family for Gemma {
         model: Gguf,
         options: &Options,
         progress: &mut dyn FnMut(&str, usize, usize),
-    ) -> Result<Box<dyn monopoly_runtime::Engine>> {
+    ) -> Result<Box<dyn beetle_runtime::Engine>> {
         let options = from(options, &model)?;
         Ok(Box::new(Engine::load(model, &options, &mut |done, all| progress("layers", done, all))?))
     }
@@ -50,20 +50,20 @@ impl Family for Gemma {
     }
 
     fn image_encoder(&self, model: &Header, encoder: &Path) -> Result<Box<dyn ImageEncoder>> {
-        monopoly_engine::image_encoder::<Model>(model, encoder)
+        beetle_engine::image_encoder::<Model>(model, encoder)
     }
 }
 
 /// The options in the engine's terms, with the drafter beside the model unless one is named or none is wanted. Keys and
 /// values are in 8 bits if nothing is said: 6 change what the small models write more than all other rounding together,
 /// and most layers only keep the last few of them anyway.
-fn from(options: &Options, model: &Header) -> Result<monopoly_engine::Options> {
-    let mut own: monopoly_engine::Options = options.try_into()?;
+fn from(options: &Options, model: &Header) -> Result<beetle_engine::Options> {
+    let mut own: beetle_engine::Options = options.try_into()?;
     if options.kv.is_none() {
         own.kv = "q8".parse()?;
     }
     if own.drafter.is_some() || own.drafts == Some(0) {
         return Ok(own);
     }
-    Ok(monopoly_engine::Options { drafter: drafter::beside(&model.paths[0], model), ..own })
+    Ok(beetle_engine::Options { drafter: drafter::beside(&model.paths[0], model), ..own })
 }

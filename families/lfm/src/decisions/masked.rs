@@ -5,10 +5,10 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use monopoly_core::chat::{Marks, Media, Prompt};
-use monopoly_core::python::python_json;
-use monopoly_core::{Header, Tokenizer};
-use monopoly_runtime::{Asked, Decisions, Input, Reading, Slot};
+use beetle_core::chat::{Marks, Media, Prompt};
+use beetle_core::python::python_json;
+use beetle_core::{Header, Tokenizer};
+use beetle_runtime::{Asked, Decisions, Input, Reading, Slot};
 use serde_json::{Map, Value};
 
 use super::answer::Calibration;
@@ -39,7 +39,7 @@ impl Masked {
     pub fn new(model: &Header, tokenizer: Arc<Tokenizer>, media: Hears, marks: Marks) -> Result<Self> {
         let mask = tokenizer.id("<|mask|>").context("the tokenizer has no <|mask|>")?;
         let template = model.str("tokenizer.chat_template.systemone")?;
-        ensure!(template.contains("<|reserved_9|><|mask|>"), "a template for questions that Monopoly does not know");
+        ensure!(template.contains("<|reserved_9|><|mask|>"), "a template for questions that Beetle does not know");
         let calibration = Arc::new(Calibration::read(model, false)?.cold_with_media());
         Ok(Self { calibration, tokenizer, media, marks, mask })
     }

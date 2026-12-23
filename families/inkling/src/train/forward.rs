@@ -1,7 +1,7 @@
 //! The way forward. What is computed on the way stays in the room, where the way back finds it.
 
 use anyhow::Result;
-use monopoly_cuda::args;
+use beetle_cuda::args;
 
 use super::Trainer;
 use super::ops::{Clip, Heads, Matrix, Plain, Product};
@@ -43,7 +43,7 @@ impl Trainer {
             each => (Matrix::of(&each[1], 0, relative), Matrix::of(&each[2], 0, QUERIES)),
         };
         let small = if w.small_f32 { Plain::F32 } else { Plain::BF16 };
-        let taps = |m: &monopoly_cuda::DevBuf| Matrix::plain(m.ptr, small, HEADS_KV * TAPS, WIDTH);
+        let taps = |m: &beetle_cuda::DevBuf| Matrix::plain(m.ptr, small, HEADS_KV * TAPS, WIDTH);
         Attention {
             q: Matrix::of(&w.queries[0], 0, QUERIES),
             r,

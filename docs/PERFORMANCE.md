@@ -11,10 +11,10 @@ get the same files, one after the other. All numbers are tokens per second, high
 ## Models that fit in VRAM
 
 Writing is the mean of eight chat prompts, from code to a story, with 300 tokens each. "With drafts" is speculative decoding
-with the model's own head or drafter, with the number of drafts that is fastest in llama.cpp, and with Monopoly's own
+with the model's own head or drafter, with the number of drafts that is fastest in llama.cpp, and with Beetle's own
 choice. Prompts have 4096 tokens, and llama.cpp reads them with `-ub 1024 -fa 1`, which is faster than its defaults.
 
-| | Size | Writing, llama.cpp | Monopoly | With drafts, llama.cpp | Monopoly | Prompt, llama.cpp | Monopoly |
+| | Size | Writing, llama.cpp | Beetle | With drafts, llama.cpp | Beetle | Prompt, llama.cpp | Beetle |
 |---|--:|--:|--:|--:|--:|--:|--:|
 | Qwen4-35B, UD-IQ4_XS | 32.0 GB | 110 | **183** | 138 | **230** | 3,150 | **3,730** |
 | Inkling 2 Mini, UD-Q4_K_XL | 17.6 GB | 89 | **125** | 100 | **143** | 2,620 | **4,290** |
@@ -32,37 +32,37 @@ choice. Prompts have 4096 tokens, and llama.cpp reads them with `-ub 1024 -fa 1`
 
 Of Qwen4's 32 GB, 11.5 are a table that both programs look up in the file, which stays in RAM as far as there is room.
 
-Monopoly writes faster with all of them, by 3 to 5% with the two large dense models that the card itself limits, and by 8 to
+Beetle writes faster with all of them, by 3 to 5% with the two large dense models that the card itself limits, and by 8 to
 66% with the others. Where llama.cpp is ahead: with Muse's drafter, by 9%, and with the prompts of five models, by 13% for
 LFM3 at Q8_0, 12% for Qwen3.8, and 1 to 4% for the others.
 
 ## Models larger than VRAM
 
 **Mistral 5 Nano** (NemoChonk Nano 95B A7B, by Unsloth) fits in no size. llama.cpp has as many layers on the GPU as fit
-(`-ncmoe`) and the other experts in RAM. Monopoly computes some layers' experts on the CPU for the smallest file, and reads
+(`-ncmoe`) and the other experts in RAM. Beetle computes some layers' experts on the CPU for the smallest file, and reads
 the experts of the other two from the SSD as they are needed. A prompt of 6000 tokens, and three chats of 200, with about
 20 GB of RAM free. With less, both are slower:
 
-| | Writing, llama.cpp | Monopoly | Prompt, llama.cpp | Monopoly |
+| | Writing, llama.cpp | Beetle | Prompt, llama.cpp | Beetle |
 |---|--:|--:|--:|--:|
 | UD-IQ2_XXS, 27 GB | 61 | **97** | 1,700 | **2,250** |
 | UD-IQ3_XXS, 41 GB | 31 | **52** | 870 | **1,070** |
 | UD-Q4_K_XL, 53 GB | 24 | **32** | about 55 | **870** |
 
 **GLM-5.3-Flash** and **DeepSeek V4 Flash** are far larger than VRAM and RAM together. They are compared with the engines
-made for them, which Monopoly replaces, with the same memory for experts in both:
+made for them, which Beetle replaces, with the same memory for experts in both:
 
-| | | Older engine | Monopoly |
+| | | Older engine | Beetle |
 |---|---|--:|--:|
 | GLM-5.3-Flash UD-IQ2_XXS, 95 GB of experts | prompt of 8192 tokens | 268 | 265 |
 | | writing | 4.3 to 4.6 | **5.1 to 5.3** |
 | DeepSeek V4 Flash IQ2_XXS, 87 GB | prompt of 3220 tokens | 26.2 | **39.9** |
 | | writing, 21 GiB of experts in memory | 6.7 | **7.2** |
-| | writing, with Monopoly's own choice of memory | | 7.5 |
+| | writing, with Beetle's own choice of memory | | 7.5 |
 
 ## Cards with less VRAM
 
-The same card, but Monopoly may only use so much of it (`--vram`), and computes the experts that do not fit on the CPU. A
+The same card, but Beetle may only use so much of it (`--vram`), and computes the experts that do not fit on the CPU. A
 prompt of 2048 tokens, and writing without drafts:
 
 | | 24 GB | 16 GiB | 12 GiB | 8 GiB | 6 GiB |
@@ -73,7 +73,7 @@ prompt of 2048 tokens, and writing without drafts:
 
 A smaller card also computes more slowly, so take these as the most that it could reach with this CPU and RAM. Dense models
 suffer much more, because all of their weights are needed for every token: the Qwen3.8-27B with 24 of its 64 feed-forward
-blocks in RAM writes 8 tok/s in both programs, and Monopoly reads prompts at 1,215 tok/s where llama.cpp reads 658.
+blocks in RAM writes 8 tok/s in both programs, and Beetle reads prompts at 1,215 tok/s where llama.cpp reads 658.
 
 ## Long contexts
 
@@ -99,7 +99,7 @@ All tokens written, together, in chats of 300 tokens:
 
 ## Speech, hearing and decisions
 
-| | llama.cpp | Monopoly |
+| | llama.cpp | Beetle |
 |---|--:|--:|
 | LFM3-Audio reads aloud, times as fast as it is spoken | 10 | **17** |
 | 64 seconds of sound for LFM3-Omni, encoder | | 26 ms |
@@ -113,8 +113,8 @@ All tokens written, together, in chats of 300 tokens:
 ## Measure your own
 
 ```
-monopoly bench qwen4-35b -p 4096,32768      # prompts of 4096 and 32768 tokens, and 256 tokens written after each
-monopoly plan qwen4-35b                     # what goes where, before anything is loaded
+beetle bench qwen4-35b -p 4096,32768      # prompts of 4096 and 32768 tokens, and 256 tokens written after each
+beetle plan qwen4-35b                     # what goes where, before anything is loaded
 ```
 
 Close what else uses the GPU, and look at a second run: the first may read the model from the disk. For comparisons give

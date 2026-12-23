@@ -1,13 +1,13 @@
 # Training a LoRA adapter
 
-`monopoly train` teaches a model a style or a subject from examples, on your own GPU. It writes a LoRA adapter, a small
+`beetle train` teaches a model a style or a subject from examples, on your own GPU. It writes a LoRA adapter, a small
 file that is loaded beside the model with `--lora`; the model itself stays as it is. It learns on the quantized file you
 already run, so there is nothing else to download or convert. For now it works with Inkling 2.
 
 ```
-monopoly train inkling-2-mini tweets.jsonl --dry-run
-monopoly train inkling-2-mini tweets.jsonl
-monopoly chat  inkling-2-mini --lora tweets-lora.gguf
+beetle train inkling-2-mini tweets.jsonl --dry-run
+beetle train inkling-2-mini tweets.jsonl
+beetle chat  inkling-2-mini --lora tweets-lora.gguf
 ```
 
 Start with `--dry-run`: it reads the data and trains nothing. It tells how many rows were kept and how many were left
@@ -19,7 +19,7 @@ with the parts it learns marked.
 Files, folders of files, or a dataset on Hugging Face as `owner/name`: `.json`, `.jsonl`, `.parquet`, and `.txt` or
 `.md` documents.
 
-- **Hugging Face:** a dataset is downloaded once, to `~/.monopoly/datasets`. `--config` and `--split` choose a part of
+- **Hugging Face:** a dataset is downloaded once, to `~/.beetle/datasets`. `--config` and `--split` choose a part of
   it; the dry run lists them. If a dataset's files have different columns, those with conversations or with questions
   and answers are used, and the others are named. The token in `HF_TOKEN`, or the one `hf auth login` saved, is sent
   only for a dataset that asks for it.

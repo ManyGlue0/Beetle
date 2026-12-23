@@ -1,0 +1,15 @@
+[package]
+name = "beetle-hub"
+description = "Short names for models, their downloads from Hugging Face, and finding them on this machine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+beetle-core.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+ureq = "3"

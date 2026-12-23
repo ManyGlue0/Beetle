@@ -1,7 +1,7 @@
 //! What the layers remember of each stream, and the buffers a pass works in.
 
 use anyhow::Result;
-use monopoly_cuda::{DevBuf, Gpu, PerStream};
+use beetle_cuda::{DevBuf, Gpu, PerStream};
 
 use crate::config::{Config, DELTA, SMALL};
 use crate::ops::{self, HYPER, LATENT, MIX, SHORT};

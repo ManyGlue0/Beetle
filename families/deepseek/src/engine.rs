@@ -5,12 +5,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Result, ensure};
-use monopoly_core::sampling::{Sampling, sample_allowed};
-use monopoly_core::{Gguf, Header, Tokenizer};
-use monopoly_cuda::sampler::Sampler;
-use monopoly_cuda::{DevBuf, Gpu, Limits};
-use monopoly_runtime::{Footprint, Free, Place, Plan, Wishes};
-use monopoly_store::{Profile, Store};
+use beetle_core::sampling::{Sampling, sample_allowed};
+use beetle_core::{Gguf, Header, Tokenizer};
+use beetle_cuda::sampler::Sampler;
+use beetle_cuda::{DevBuf, Gpu, Limits};
+use beetle_runtime::{Footprint, Free, Place, Plan, Wishes};
+use beetle_store::{Profile, Store};
 
 use crate::chat::Chat;
 use crate::config::Config;
@@ -119,7 +119,7 @@ pub(crate) fn plan(model: &Header, cfg: &Config, options: &Options, free: Free, 
             + SHORT * cfg.n_vocab * F32
     };
     let footprint = Footprint {
-        experts: monopoly_store::layers(model, &EXPERTS)?.iter().map(|l| l.shape.slot() * l.experts).collect(),
+        experts: beetle_store::layers(model, &EXPERTS)?.iter().map(|l| l.shape.slot() * l.experts).collect(),
         rest: Box::new(rest),
         ram: options.copies * State::copy_bytes(cfg),
         chunks: vec![chunk],
@@ -149,12 +149,12 @@ impl Engine {
         ensure!((1..=SHORT).contains(&streams), "{streams} streams (1 to {SHORT} are supported)");
 
         let tokenizer = Arc::new(Tokenizer::from_gguf(&model)?);
-        let layers = monopoly_store::layers(&model, &EXPERTS)?;
-        let packed = monopoly_store::find(&model, &layers)?;
+        let layers = beetle_store::layers(&model, &EXPERTS)?;
+        let packed = beetle_store::find(&model, &layers)?;
         let profile = options.profile.as_deref().map(Profile::load).transpose()?.unwrap_or_default();
 
         let gpu = crate::gpu(Limits { vram: options.vram.unwrap_or(usize::MAX), ..Limits::default() })?;
-        let free = Free { vram: gpu.free_vram()?, ram: monopoly_core::free_ram() };
+        let free = Free { vram: gpu.free_vram()?, ram: beetle_core::free_ram() };
         let Plan { context, chunk, cache: [_, ram], .. } = plan(&model, &cfg, options, free, gpu.info.shared)?;
         let positions = context.next_multiple_of(cfg.step());
 
@@ -165,7 +165,7 @@ impl Engine {
         let (logits, chosen) = (gpu.alloc(SHORT * cfg.n_vocab * F32)?, gpu.alloc(SHORT * F32)?);
         gpu.sync()?;
         let vram = room(gpu.free_vram()?).min(gpu.vram().remaining());
-        let mut store = Store::new(&gpu, &model, layers, packed, monopoly_store::Config { vram, ram, readers, profile })?;
+        let mut store = Store::new(&gpu, &model, layers, packed, beetle_store::Config { vram, ram, readers, profile })?;
         store.expect()?;
         Ok(Self {
             store,

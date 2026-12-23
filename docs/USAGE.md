@@ -1,19 +1,19 @@
-# Using Monopoly
+# Using Beetle
 
 [Models](#models) · [What goes where](#what-goes-where) · [Chatting](#chatting) ·
 [Pictures, sounds and videos](#pictures-sounds-and-videos) · [Speech](#speech) · [Drafts](#drafts) ·
 [LoRA adapters](#lora-adapters) · [Decisions](#decisions) · [Updating and removing](#updating-and-removing) ·
 the server has [a page of its own](SERVER.md)
 
-`monopoly --help` lists the commands, and `monopoly run --help` the options, with those that only some families have
+`beetle --help` lists the commands, and `beetle run --help` the options, with those that only some families have
 apart.
 
 ## Models
 
 `pull` downloads the largest version that fits in VRAM, or the one after a colon, as in
 `qwen4-35b:UD-Q4_K_XL`; `--dry-run` only tells which, `--images` adds the image encoder. A download that was interrupted
-goes on with the same command. Models go to `~/.monopoly/models`, or to the first of the folders in `MONOPOLY_MODELS`;
-`monopoly list` shows those that are there, in LM Studio's folder too if it is named in `MONOPOLY_MODELS`. Any model can
+goes on with the same command. Models go to `~/.beetle/models`, or to the first of the folders in `BEETLE_MODELS`;
+`beetle list` shows those that are there, in LM Studio's folder too if it is named in `BEETLE_MODELS`. Any model can
 also be given by its `.gguf` file or folder, and one from another repository on Hugging Face as
 `owner/name:quantization`.
 
@@ -22,11 +22,11 @@ also be given by its `.gguf` file or folder, and one from another repository on 
 What does not fit is worked out when the model is loaded: smaller chunks of the prompt come first, then a context of
 16384 tokens instead of 32768, then no drafting, then experts in RAM. Dense models keep parts of some layers in RAM too,
 and draft all the same, which pays there most. `--ctx`, `--kv`, `--draft`, `--cpu-layers` and `--vram` decide it
-instead. `monopoly plan qwen4-35b` tells what goes where without loading anything.
+instead. `beetle plan qwen4-35b` tells what goes where without loading anything.
 
 GLM's experts are kept where they are used most: in VRAM, in RAM (`--ram` GiB) or on the SSD. Which ones those are is
 noted in `hot-experts.txt` beside the model, so that the next run starts with them; `--forget` leaves the file alone.
-`monopoly pack glm-5.3-flash` copies all experts into one file beside the model, once: each then takes one read instead
+`beetle pack glm-5.3-flash` copies all experts into one file beside the model, once: each then takes one read instead
 of three. It takes as much room as the experts do in the model, 89 GiB for GLM-5.3-Flash.
 
 The other families but Inkling do the same when their experts fit neither in VRAM nor in the free RAM, or need more RAM
@@ -40,8 +40,8 @@ numbers](PORTS.md#mistral-5-nano-against-llamacpp).
 ## Chatting
 
 ```
-monopoly chat qwen4-35b --system "Answer in one sentence." --think low
-monopoly run qwen4-35b "The three largest moons of Jupiter are" -n 100 --temperature 0
+beetle chat qwen4-35b --system "Answer in one sentence." --think low
+beetle run qwen4-35b "The three largest moons of Jupiter are" -n 100 --temperature 0
 ```
 
 `chat` holds a conversation, in which only what is new has to be read. `/new` starts another one, `/exit` leaves, and
@@ -67,9 +67,9 @@ installed for that: `winget install Gyan.FFmpeg` on Windows, `sudo apt install f
 LFM3-Audio, LFM3-Omni and LFM2.5-Audio also speak:
 
 ```
-monopoly pull lfm3-audio-2b --images
-monopoly say lfm3-audio-2b "Good morning! The coffee is ready." --voice male -o morning.wav
-monopoly chat lfm3-audio-2b --voice
+beetle pull lfm3-audio-2b --images
+beetle say lfm3-audio-2b "Good morning! The coffee is ready." --voice male -o morning.wav
+beetle chat lfm3-audio-2b --voice
 ```
 
 `say` reads a text aloud, or writes the speech to a WAV file with `-o`. In `chat`, `--voice` has the answers spoken
@@ -89,7 +89,7 @@ model's folder or the one above is used without asking;
 ## LoRA adapters
 
 `--lora FILE` loads an adapter, in llama.cpp's format, that changes how Qwen3.5 to 3.8, Muse, LFM, Gemma or Inkling
-write. `monopoly train` makes one for Inkling from your own examples or from a dataset on Hugging Face: see
+write. `beetle train` makes one for Inkling from your own examples or from a dataset on Hugging Face: see
 [docs/TRAINING.md](TRAINING.md).
 
 ## Decisions
@@ -98,7 +98,7 @@ Liquid AI's d1 models do not write. They read a text, pictures, a video or a sou
 question is:
 
 ```
-monopoly decide d1-2b "I was charged twice and nobody answers!" --ask "Is the customer angry?" \
+beetle decide d1-2b "I was charged twice and nobody answers!" --ask "Is the customer angry?" \
     --ask "Which team should handle this? billing | shipping | technical"
 ```
 
@@ -110,10 +110,10 @@ for d1-Omni-2B.
 
 ## Updating and removing
 
-The command that installed Monopoly also updates it; close Monopoly first. The models stay where they are.
+The command that installed Beetle also updates it; close Beetle first. The models stay where they are.
 
-To remove it, delete its folder, and `.monopoly` in your home folder, which has the downloaded models:
+To remove it, delete its folder, and `.beetle` in your home folder, which has the downloaded models:
 
-- **Windows:** `%LOCALAPPDATA%\Programs\Monopoly`, and its entry in your `Path`, under "Edit environment variables for your
+- **Windows:** `%LOCALAPPDATA%\Programs\Beetle`, and its entry in your `Path`, under "Edit environment variables for your
   account".
-- **Linux:** `~/.local/share/monopoly`, and the link `~/.local/bin/monopoly`.
+- **Linux:** `~/.local/share/beetle`, and the link `~/.local/bin/beetle`.

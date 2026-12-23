@@ -5,11 +5,11 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use monopoly_core::{Gguf, Header, codecs};
-use monopoly_cuda::attention::{self, Attention, Cache, Cells, Heads, Places, SPAN};
-use monopoly_cuda::ops::{self, Matrix};
-use monopoly_cuda::{DevBuf, Gpu, args};
-use monopoly_engine::{
+use beetle_core::{Gguf, Header, codecs};
+use beetle_cuda::attention::{self, Attention, Cache, Cells, Heads, Places, SPAN};
+use beetle_cuda::ops::{self, Matrix};
+use beetle_cuda::{DevBuf, Gpu, args};
+use beetle_engine::{
     After, Config as _, Drafter, DrafterShape, Engine, FeedForward, Gating, Kept, Loader, Memory, Pass, PassRows,
     Tokens, Trunk, Work, room,
 };
@@ -100,7 +100,7 @@ pub fn shape(path: &Path, model: &Config) -> Result<DrafterShape> {
 /// The drafter for a model in the file `path`, if there is one beside it.
 pub fn beside(path: &Path, model: &Header) -> Option<PathBuf> {
     let model = Config::from_gguf(model).ok()?;
-    monopoly_runtime::beside(path, |path, name| {
+    beetle_runtime::beside(path, |path, name| {
         let fits = || Header::read(path).is_ok_and(|file| Sizes::from_gguf(&file, &model).is_ok());
         let named = ["mtp", "assistant"].iter().any(|word| name.contains(word)) && name.ends_with(".gguf");
         (named && fits()).then(|| name.to_owned())
@@ -189,7 +189,7 @@ impl Assistant {
         let (step, q) = (p.step(), b.q8.q8());
         let [x] = *b.drafter_list(0) else { unreachable!("one buffer") };
         let wide = model.config().n_embd;
-        ops::gather_rows(gpu, monopoly_engine::Network::trunk(model).embeddings(), b.tokens.ptr, 1, b.y.ptr)?;
+        ops::gather_rows(gpu, beetle_engine::Network::trunk(model).embeddings(), b.tokens.ptr, 1, b.y.ptr)?;
         gpu.launch("gm_draft_input", (2 * wide).div_ceil(256), 256, args![
             b.y.ptr, (wide as f32).sqrt(), self.before.ptr, x, q.values, q.scales, wide as i32,
         ])?;

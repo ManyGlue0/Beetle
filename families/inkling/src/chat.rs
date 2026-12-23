@@ -15,10 +15,10 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use monopoly_core::Tokenizer;
-use monopoly_core::chat::{Effort, Event, Message, Prompt, Role, ToolCall, Utf8Stream, in_call_order};
-use monopoly_runtime::{AnswerParser, Block, ChatFormat, ImageReader, Markers};
-use monopoly_vision::Reader;
+use beetle_core::Tokenizer;
+use beetle_core::chat::{Effort, Event, Message, Prompt, Role, ToolCall, Utf8Stream, in_call_order};
+use beetle_runtime::{AnswerParser, Block, ChatFormat, ImageReader, Markers};
+use beetle_vision::Reader;
 use serde_json::{Map, Value, json};
 
 

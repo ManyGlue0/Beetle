@@ -165,7 +165,7 @@ __device__ __forceinline__ void mla_combine(const float *part, float *o, int H, 
 // part must hold T * H * splits * (R + 2) floats when splits > 1.
 
 // Q8 latent rows: per block of 32 values, d = amax / 127, q = round(x / d)
-MP_KERNEL void glm_quant_q8_rows(const float *x, int8_t *q, half *d, int64_t n_blocks) {
+BT_KERNEL void glm_quant_q8_rows(const float *x, int8_t *q, half *d, int64_t n_blocks) {
     const int64_t b = (int64_t) blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
     const int lane = threadIdx.x & 31;
     if (b >= n_blocks) return;
@@ -177,10 +177,10 @@ MP_KERNEL void glm_quant_q8_rows(const float *x, int8_t *q, half *d, int64_t n_b
     if (lane == 0) d[b] = __float2half(dd);
 }
 
-MP_KERNEL void __launch_bounds__(256) glm_mla_f16(const float *q, const void *C, const half *Cs, const int *sel, int sel_stride, const int *cnt, float scale, float *o, float *part, int H, int splits) {
+BT_KERNEL void __launch_bounds__(256) glm_mla_f16(const float *q, const void *C, const half *Cs, const int *sel, int sel_stride, const int *cnt, float scale, float *o, float *part, int H, int splits) {
     mla_flash<512, false>(q, C, Cs, sel, sel_stride, cnt, scale, o, part, H, splits);
 }
-MP_KERNEL void __launch_bounds__(256) glm_mla_q8(const float *q, const void *C, const half *Cs, const int *sel, int sel_stride, const int *cnt, float scale, float *o, float *part, int H, int splits) {
+BT_KERNEL void __launch_bounds__(256) glm_mla_q8(const float *q, const void *C, const half *Cs, const int *sel, int sel_stride, const int *cnt, float scale, float *o, float *part, int H, int splits) {
     mla_flash<512, true>(q, C, Cs, sel, sel_stride, cnt, scale, o, part, H, splits);
 }
-MP_KERNEL void glm_mla_combine(const float *part, float *o, int H, int splits) { mla_combine<512>(part, o, H, splits); }
+BT_KERNEL void glm_mla_combine(const float *part, float *o, int H, int splits) { mla_combine<512>(part, o, H, splits); }

@@ -9,9 +9,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use monopoly_cpu::{Exchange, Gating, Pool, Projection, Rows};
-use monopoly_cuda::ops::Q8;
-use monopoly_cuda::{CopyQueue, DevBuf, Event, Gpu, HostBuf, HostFn, args};
+use beetle_cpu::{Exchange, Gating, Pool, Projection, Rows};
+use beetle_cuda::ops::Q8;
+use beetle_cuda::{CopyQueue, DevBuf, Event, Gpu, HostBuf, HostFn, args};
 
 use crate::args::ExpertWeights;
 use crate::config::{CHOSEN, Config, EXPERT, WIDTH};
@@ -32,7 +32,7 @@ pub fn group_bytes(c: &Config, bytes: usize) -> usize {
 
 /// The CPU's threads, and the memory that it shares with the GPU.
 pub struct Desk {
-    experts: Arc<monopoly_cpu::Experts>,
+    experts: Arc<beetle_cpu::Experts>,
     block: Arc<HostBuf>,
     /// Where things are in the block, for a single token (as `ink_moe_export` puts them) and for more.
     one: Exchange,
@@ -42,8 +42,8 @@ pub struct Desk {
 impl Desk {
     /// This comes before the weights, because the system may not pin any more memory after them.
     pub fn new(gpu: &Gpu, c: &Config) -> Result<Self> {
-        let experts = monopoly_cpu::Experts {
-            pool: Arc::new(Pool::new(monopoly_cpu::threads())),
+        let experts = beetle_cpu::Experts {
+            pool: Arc::new(Pool::new(beetle_cpu::threads())),
             d: WIDTH,
             hidden: EXPERT,
             n_expert: c.n_expert,
@@ -57,7 +57,7 @@ impl Desk {
 }
 
 /// A layer for the CPU, with the memory that its rows are in.
-type OnCpu = (Vec<Arc<HostBuf>>, monopoly_cpu::Layer);
+type OnCpu = (Vec<Arc<HostBuf>>, beetle_cpu::Layer);
 
 pub struct Offload {
     /// By layer.
@@ -82,9 +82,9 @@ fn rows(table: &Table) -> Rows {
     unsafe {
         match (table.format, scales) {
             (Format::Stored(id), None) => Rows::new(values, id, k, table.rows),
-            (Format::Q8, Some(scales)) => Rows::split(values, scales, monopoly_cpu::Layout::SplitQ8, k, table.rows),
+            (Format::Q8, Some(scales)) => Rows::split(values, scales, beetle_cpu::Layout::SplitQ8, k, table.rows),
             (Format::Nvfp4, Some(scales)) => {
-                Rows::split(values, scales, monopoly_cpu::Layout::SplitNvfp4, k, table.rows)
+                Rows::split(values, scales, beetle_cpu::Layout::SplitNvfp4, k, table.rows)
             }
             (format, _) => unreachable!("{format:?} is not for the CPU"),
         }
@@ -101,7 +101,7 @@ fn on_cpu(e: &Experts) -> Option<OnCpu> {
     let gate = Projection { rows: rows(&e.gate_up), first: 0, step: 2 * EXPERT };
     let factors = [&e.gate_up_scale, &e.down_scale].map(|s| s.as_ref().map_or(Vec::new(), |s| s.values.clone()));
     let down = Projection { rows: rows(&e.down), first: 0, step: WIDTH };
-    Some((memory, monopoly_cpu::Layer { gate: Some(gate), up: Projection { first: EXPERT, ..gate }, down, factors }))
+    Some((memory, beetle_cpu::Layer { gate: Some(gate), up: Projection { first: EXPERT, ..gate }, down, factors }))
 }
 
 /// Bytes of an expert's values and scales in a table.

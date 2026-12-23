@@ -1,7 +1,7 @@
-//! Reads the metadata of a real file: `INKLING_MODEL=file.gguf cargo test -p monopoly-inkling -- --ignored`.
+//! Reads the metadata of a real file: `INKLING_MODEL=file.gguf cargo test -p beetle-inkling -- --ignored`.
 
-use monopoly_core::Header;
-use monopoly_inkling::Config;
+use beetle_core::Header;
+use beetle_inkling::Config;
 
 #[test]
 #[ignore = "needs a model"]

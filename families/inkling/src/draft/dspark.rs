@@ -11,9 +11,9 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use monopoly_core::{Gguf, Header};
-use monopoly_cuda::ops::Q8;
-use monopoly_cuda::{DevBuf, Gpu, PerStream, args};
+use beetle_core::{Gguf, Header};
+use beetle_cuda::ops::Q8;
+use beetle_cuda::{DevBuf, Gpu, PerStream, args};
 
 use super::{BLOCK, Bench, Block, F32, Layer, MAX_DRAFT, RANK, Shape, Size};
 use crate::chunk::{embed, products};

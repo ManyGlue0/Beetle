@@ -4,11 +4,11 @@ use std::cell::RefCell;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
+use beetle_core::codecs::{self, BF16, Q8_0};
+use beetle_core::{Gguf, Header, TensorInfo};
+use beetle_cuda::{DevBuf, Gpu, HostBuf};
+use beetle_runtime::Place;
 use half::f16;
-use monopoly_core::codecs::{self, BF16, Q8_0};
-use monopoly_core::{Gguf, Header, TensorInfo};
-use monopoly_cuda::{DevBuf, Gpu, HostBuf};
-use monopoly_runtime::Place;
 
 use crate::config::{Config, EXPERT, HEADS, HEADS_KV, KV, QUERIES, RELATIVE, TAPS, WIDTH};
 use crate::format::{Format, split};

@@ -1,7 +1,7 @@
 //! What the chat format of Muse Glimmer 1.0 has different: the system message, and no channel for text before a call.
 
 use anyhow::{Context, Result};
-use monopoly_core::chat::{Effort, Message, Prompt, Role, python_json};
+use beetle_core::chat::{Effort, Message, Prompt, Role, python_json};
 use serde_json::Value;
 
 use crate::chat::{CALLS, CALLS_REST, END_TURN, MARKS, Version, function, write_messages};
@@ -109,7 +109,7 @@ fn write_tools(p: &mut Prompt, tools: &[Value]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use monopoly_core::chat::ToolCall;
+    use beetle_core::chat::ToolCall;
     use serde_json::json;
 
     use super::*;

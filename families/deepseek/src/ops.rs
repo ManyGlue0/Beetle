@@ -5,7 +5,7 @@
 //! matrices as Q8_K rows.
 
 use anyhow::{Result, ensure};
-use monopoly_cuda::{Gpu, Param, args};
+use beetle_cuda::{Gpu, Param, args};
 
 /// Hyper-connection streams, and the values per token that mix them.
 pub const HYPER: usize = 4;

@@ -4,11 +4,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Result;
-use monopoly_core::codecs::{BF16, F32};
-use monopoly_core::{Gguf, Header, TensorInfo, Tokenizer};
-use monopoly_cuda::{Gpu, Limits};
-use monopoly_runtime::{Adapter, ChatFormat, Family, Free, ImageEncoder, Plan};
-use monopoly_vision::{Encoder, Home, Senses, Vision};
+use beetle_core::codecs::{BF16, F32};
+use beetle_core::{Gguf, Header, TensorInfo, Tokenizer};
+use beetle_cuda::{Gpu, Limits};
+use beetle_runtime::{Adapter, ChatFormat, Family, Free, ImageEncoder, Plan};
+use beetle_vision::{Encoder, Home, Senses, Vision};
 
 use crate::chat::{Chat, image_token};
 use crate::config::{ARCHITECTURES, WIDTH};
@@ -42,16 +42,16 @@ impl Family for Inkling {
         &["cpu-layers", "drafter", "images", "kv", "lora", "no-record"]
     }
 
-    fn plan(&self, model: &Header, options: &monopoly_runtime::Options, free: Free) -> Result<Plan> {
+    fn plan(&self, model: &Header, options: &beetle_runtime::Options, free: Free) -> Result<Plan> {
         crate::engine::plan(model, &Config::from_gguf(model)?, &from(options, model)?, free)
     }
 
     fn load(
         &self,
         model: Gguf,
-        options: &monopoly_runtime::Options,
+        options: &beetle_runtime::Options,
         progress: &mut dyn FnMut(&str, usize, usize),
-    ) -> Result<Box<dyn monopoly_runtime::Engine>> {
+    ) -> Result<Box<dyn beetle_runtime::Engine>> {
         let options = from(options, &model)?;
         Ok(Box::new(Engine::load(model, &options, &mut |done, all| progress("layers", done, all))?))
     }
@@ -72,13 +72,13 @@ impl Family for Inkling {
         adapter: Adapter,
         longest: usize,
         progress: &mut dyn FnMut(&str, usize, usize),
-    ) -> Result<Box<dyn monopoly_runtime::Trainer>> {
+    ) -> Result<Box<dyn beetle_runtime::Trainer>> {
         Ok(Box::new(Trainer::load(model, adapter, longest, &mut |done, all| progress("layers", done, all))?))
     }
 }
 
 /// The options in this family's terms.
-fn from(options: &monopoly_runtime::Options, model: &Header) -> Result<Options> {
+fn from(options: &beetle_runtime::Options, model: &Header) -> Result<Options> {
     let drafter = match &options.drafter {
         None if options.draft != Some(0) => drafter_beside(&model.paths[0]),
         named => named.clone(),
@@ -101,7 +101,7 @@ fn from(options: &monopoly_runtime::Options, model: &Header) -> Result<Options> 
 
 /// A model that guesses tokens for this one.
 fn drafter_beside(model: &Path) -> Option<PathBuf> {
-    monopoly_runtime::beside(model, |path, name| {
+    beetle_runtime::beside(model, |path, name| {
         let dspark = name.starts_with("dspark") && name.ends_with(".gguf");
         let dflash2 = name.contains("dflash2") && path.is_dir();
         // more guesses of a DFlash2 are right
@@ -109,7 +109,7 @@ fn drafter_beside(model: &Path) -> Option<PathBuf> {
     })
 }
 
-impl monopoly_runtime::Engine for Engine {
+impl beetle_runtime::Engine for Engine {
     fn file(&self) -> &Gguf {
         self.model()
     }

@@ -1,26 +1,26 @@
 #!/bin/sh
-# Installs or updates Monopoly for the current user:
-#   curl -fsSL https://raw.githubusercontent.com/ManyGlue0/Monopoly/main/install.sh | sh
-# It goes to ~/.local/share/monopoly with a link in ~/.local/bin. MONOPOLY_INSTALL names another folder, which then has
-# all of it, and MONOPOLY_VERSION an older release, like v0.1.0.
+# Installs or updates Beetle for the current user:
+#   curl -fsSL https://raw.githubusercontent.com/ManyGlue0/Beetle/main/install.sh | sh
+# It goes to ~/.local/share/beetle with a link in ~/.local/bin. BEETLE_INSTALL names another folder, which then has
+# all of it, and BEETLE_VERSION an older release, like v0.1.0.
 set -eu
 
 main() {
     fail() { echo "error: $*" >&2; exit 1; }
     [ "$(uname -s) $(uname -m)" = "Linux x86_64" ] || fail "there is no program for $(uname -sm), only for Linux on x86-64"
 
-    releases=${MONOPOLY_RELEASES:-https://github.com/ManyGlue0/Monopoly/releases}
-    case ${MONOPOLY_VERSION:-latest} in
+    releases=${BEETLE_RELEASES:-https://github.com/ManyGlue0/Beetle/releases}
+    case ${BEETLE_VERSION:-latest} in
         latest) from=$releases/latest/download ;;
-        *) from=$releases/download/$MONOPOLY_VERSION ;;
+        *) from=$releases/download/$BEETLE_VERSION ;;
     esac
-    if [ -n "${MONOPOLY_INSTALL:-}" ]; then
-        folder=$MONOPOLY_INSTALL bin=
+    if [ -n "${BEETLE_INSTALL:-}" ]; then
+        folder=$BEETLE_INSTALL bin=
     else
-        folder=${XDG_DATA_HOME:-$HOME/.local/share}/monopoly bin=$HOME/.local/bin
+        folder=${XDG_DATA_HOME:-$HOME/.local/share}/beetle bin=$HOME/.local/bin
     fi
 
-    file=monopoly-linux-x64.tar.gz
+    file=beetle-linux-x64.tar.gz
     mkdir -p "$(dirname "$folder")"
     # beside the folder, so that moving it there takes no time
     new=$(mktemp -d "$folder.XXXXXX")
@@ -38,31 +38,31 @@ main() {
     done
     (cd "$new" && sha256sum -c --quiet "$file.sha256") || fail "the download is damaged, try again"
     tar -xzf "$new/$file" -C "$new"
-    "$new/monopoly/monopoly" --version > /dev/null || fail "the program does not run on this system"
+    "$new/beetle/beetle" --version > /dev/null || fail "the program does not run on this system"
 
     # only a folder with nothing but a release in it is replaced
     if [ -e "$folder" ]; then
         [ -d "$folder" ] || fail "$folder is not a folder"
-        other=$(ls -A "$folder" | grep -vxE 'monopoly|README\.md|LICENSE|NOTICE|THIRD_PARTY_LICENSES\.txt|docs' || true)
+        other=$(ls -A "$folder" | grep -vxE 'beetle|README\.md|LICENSE|NOTICE|THIRD_PARTY_LICENSES\.txt|docs' || true)
         [ -z "$other" ] || fail "$folder has something else in it: $(echo "$other" | head -n 1)"
         mv "$folder" "$new/old"
     fi
-    mv "$new/monopoly" "$folder" || { [ ! -e "$new/old" ] || mv "$new/old" "$folder"; exit 1; }
-    echo "Installed $("$folder/monopoly" --version) in $folder"
+    mv "$new/beetle" "$folder" || { [ ! -e "$new/old" ] || mv "$new/old" "$folder"; exit 1; }
+    echo "Installed $("$folder/beetle" --version) in $folder"
 
-    command=$folder/monopoly
+    command=$folder/beetle
     if [ -n "$bin" ]; then
         mkdir -p "$bin"
-        if [ -e "$bin/monopoly" ] && [ ! -L "$bin/monopoly" ]; then
-            fail "$bin/monopoly is another program, so no link was made to $folder/monopoly"
+        if [ -e "$bin/beetle" ] && [ ! -L "$bin/beetle" ]; then
+            fail "$bin/beetle is another program, so no link was made to $folder/beetle"
         fi
-        ln -sf "$folder/monopoly" "$bin/monopoly"
+        ln -sf "$folder/beetle" "$bin/beetle"
         case :$PATH: in
-            *:"$bin":*) command=monopoly ;;
-            *) echo "Add $bin to your PATH to start it as \`monopoly\`." ;;
+            *:"$bin":*) command=beetle ;;
+            *) echo "Add $bin to your PATH to start it as \`beetle\`." ;;
         esac
     fi
-    command -v nvidia-smi > /dev/null || echo "No NVIDIA driver was found. Monopoly needs one, and an RTX 20 card or later."
+    command -v nvidia-smi > /dev/null || echo "No NVIDIA driver was found. Beetle needs one, and an RTX 20 card or later."
     echo "Try: $command chat lfm3-1.7b"
 }
 

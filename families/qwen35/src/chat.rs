@@ -23,10 +23,10 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use monopoly_core::chat::{Effort, Marks, MediaFile, Message, Prompt, Role, in_call_order, python_json};
-use monopoly_core::{Header, Tokenizer};
-use monopoly_runtime::{AnswerParser, CallForm, ChatFormat, ImageReader, Markers, TagParser, function_tags};
-use monopoly_vision::{Reader, Viewer, Words};
+use beetle_core::chat::{Effort, Marks, MediaFile, Message, Prompt, Role, in_call_order, python_json};
+use beetle_core::{Header, Tokenizer};
+use beetle_runtime::{AnswerParser, CallForm, ChatFormat, ImageReader, Markers, TagParser, function_tags};
+use beetle_vision::{Reader, Viewer, Words};
 use serde_json::Value;
 
 const TOOLS: &str = "# Tools
@@ -296,7 +296,7 @@ fn argument(style: Style, value: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
-    use monopoly_core::chat::{Media, ToolCall};
+    use beetle_core::chat::{Media, ToolCall};
     use serde_json::json;
 
     use super::*;

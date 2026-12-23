@@ -6,7 +6,7 @@ model writes conversations, and what it needs in memory. Five lines elsewhere ma
 model needs something the core does not know, such as a tokenizer or a weight format, or shares a part with another
 family: that part then moves to the core.
 
-A model whose `general.architecture` is already in `FAMILIES` (`crates/monopoly-families`) needs none of this: it runs
+A model whose `general.architecture` is already in `FAMILIES` (`crates/beetle-families`) needs none of this: it runs
 by path, and gets a short name with a line in the catalogue ([step 8](#8-a-name-to-download-it-by)).
 
 [DESIGN.md](DESIGN.md) says why things are as they are. The families differ in what they are an example of:
@@ -25,10 +25,10 @@ by path, and gets a short name with a line in the catalogue ([step 8](#8-a-name-
 Before any code, look at a real file:
 
 ```
-monopoly dev inspect model.gguf --tensors     # metadata, names, shapes and formats of the tensors
-monopoly dev codecs model.gguf                # every tensor decodes the same on the CPU and the GPU
-monopoly dev tokenize model.gguf text.txt     # fails if the tokenizer is not known yet
-monopoly dev inspect model.gguf --key tokenizer.chat_template
+beetle dev inspect model.gguf --tensors     # metadata, names, shapes and formats of the tensors
+beetle dev codecs model.gguf                # every tensor decodes the same on the CPU and the GPU
+beetle dev tokenize model.gguf text.txt     # fails if the tokenizer is not known yet
+beetle dev inspect model.gguf --key tokenizer.chat_template
 ```
 
 Then find something to compare with: the engine the family comes from, llama.cpp, or the authors' code. Write down its
@@ -39,20 +39,20 @@ llama.cpp is a reference for most models. Its `llama-server` takes token ids as 
 ones are (`/completion` with `n_predict` 1 and `n_probs`), so the two can be compared after each token of a text. Its
 source for the architecture also shows where the file's names and the usual ones differ.
 
-**Look for what is there already.** A new model often shares parts with one that Monopoly runs. These are in the core
+**Look for what is there already.** A new model often shares parts with one that Beetle runs. These are in the core
 because two families use them:
 
 | | |
 |---|---|
-| `monopoly_cuda::gated` | gated DeltaNets and gated attention, with their states and rope |
-| `monopoly_cuda::kv` | formats of a KV cache |
-| `monopoly_engine` | everything around the layers of a model that fits in VRAM: [see below](#a-model-that-fits-in-vram) |
-| `monopoly_cuda::attention` | attention with fewer KV heads than queries, windows, norms and a gate, for prompts, single tokens and streams |
-| `monopoly_cuda::shortconv` | short convolutions over the last few tokens |
-| `monopoly_engine::experts` | feed-forward blocks with routed experts, all in VRAM |
-| `monopoly_vision` | image encoders: a new one is usually a new `Kind` in `kinds.rs`, and a small random one in `tiny.rs` for its test; `tiles.rs` cuts large pictures up |
-| `monopoly_runtime::TagParser`, `function_tags` | answers with `<think>`, and calls as `<function=...>` |
-| `monopoly_runtime::Rarity`, `Pace` | which part of the vocabulary to draft from, and how many drafts pay |
+| `beetle_cuda::gated` | gated DeltaNets and gated attention, with their states and rope |
+| `beetle_cuda::kv` | formats of a KV cache |
+| `beetle_engine` | everything around the layers of a model that fits in VRAM: [see below](#a-model-that-fits-in-vram) |
+| `beetle_cuda::attention` | attention with fewer KV heads than queries, windows, norms and a gate, for prompts, single tokens and streams |
+| `beetle_cuda::shortconv` | short convolutions over the last few tokens |
+| `beetle_engine::experts` | feed-forward blocks with routed experts, all in VRAM |
+| `beetle_vision` | image encoders: a new one is usually a new `Kind` in `kinds.rs`, and a small random one in `tiny.rs` for its test; `tiles.rs` cuts large pictures up |
+| `beetle_runtime::TagParser`, `function_tags` | answers with `<think>`, and calls as `<function=...>` |
+| `beetle_runtime::Rarity`, `Pace` | which part of the vocabulary to draft from, and how many drafts pay |
 
 If another family has a kernel, a format or a piece of host code that the new one needs, move it there first, check that
 the other family's tests and speed are as before, and commit that alone. A family never depends on another.
@@ -62,17 +62,17 @@ resized and their values scaled, how positions enter (tables, rotations, or both
 whether they are joined or averaged, and which norms and activations there are. Compare its output with llama.cpp's before
 anything else, on the CPU too: its GPU version can be the less exact one.
 
-**A tokenizer that is not known** is a new entry in `PRE_TOKENIZERS` in `crates/monopoly-core/src/tokenizer.rs`: the
+**A tokenizer that is not known** is a new entry in `PRE_TOKENIZERS` in `crates/beetle-core/src/tokenizer.rs`: the
 names `tokenizer.ggml.pre` has, llama.cpp's split patterns for them, and whether a piece that is a token itself is taken
 whole. There is byte-level BPE (`tokenizer.ggml.model` = `gpt2`), and Gemma's, which merges characters and falls back to
 bytes (`gemma4`). A family whose texts start with a token although the file does not say so belongs in `STARTED` too.
 
-**A weight format that is not known** has to be added to `codecs.rs` in `monopoly-core` and to `codecs.cuh` in
-`monopoly-cuda`. `cargo test` compares the two.
+**A weight format that is not known** has to be added to `codecs.rs` in `beetle-core` and to `codecs.cuh` in
+`beetle-cuda`. `cargo test` compares the two.
 
 ## A model that fits in VRAM
 
-Dense models need steps 3 to 5 only for their layers: `monopoly-engine` loads and plans, reads prompts in chunks, writes
+Dense models need steps 3 to 5 only for their layers: `beetle-engine` loads and plans, reads prompts in chunks, writes
 for several streams, records passes, checks drafts, places images and adds LoRA adapters. The family says what is
 different, in two traits:
 
@@ -89,15 +89,15 @@ Then:
 
 - **Images:** the token for a part of an image as `Network::IMAGE`, and `place_images` if positions depend on images.
 - **Sounds:** the token for a part of a sound as `Network::SOUND`, and `ChatFormat::sounds`. The encoders are in
-  `crates/monopoly-vision/src/hearing.rs`; what differs between them is a `Kind`.
+  `crates/beetle-vision/src/hearing.rs`; what differs between them is a `Kind`.
 - **Videos:** the encoder's `Kind` says which frames are looked at, how large they are and whether two become one, and a
   `Viewer` in the chat format says what is written between them (`families/gemma`).
 - **Speech:** the tokens that say when text and speech follow as `Network::SPEECH`, and `ChatFormat::speaker` for the prompts,
   voices and languages (`families/lfm/src/speech.rs`). The part that makes codes from the model's output and sound from the
-  codes is in `crates/monopoly-vision/src/speaking.rs`.
+  codes is in `crates/beetle-vision/src/speaking.rs`.
 - **Drafts:** `drafter_shape` and `drafter`. A head that guesses one token after the other is a `Chain`; a DFlash or DFlash2 file,
   which guesses a block at once, is a `DFlash`, and `dflash::beside` finds it next to the model; the tests have
-  a small one in `monopoly_testing::dflash`. Anything else implements `Drafter`.
+  a small one in `beetle_testing::dflash`. Anything else implements `Drafter`.
 - **Experts:** `Loader::experts` and `Pass::experts` in place of the feed-forward block (`families/lfm`).
 - **Decisions**, if the model scores answers instead of writing: `ChatFormat::decisions` returns what turns a request into
   prompts and scores into answers. `Config::both_ways` tells that tokens see those after them too, and
@@ -107,7 +107,7 @@ Then:
 - **Layers in RAM:** what `Loader::feed_forward` and `Loader::experts` load can stay in RAM for the CPU, and
   `Pass::feed_forward` and `Pass::experts` see to it. The family only lists `cpu-layers` among its options.
 - **Experts on the SSD:** `Family::streamed` names them; see step 4.
-- **Tests:** `monopoly-testing` writes small models with `Build` and has what all families check, such as `adapters`,
+- **Tests:** `beetle-testing` writes small models with `Build` and has what all families check, such as `adapters`,
   `on_the_disk`, `on_the_cpu`, `halves`, `hearing` and `speaking`.
 
 `families/muse/src/model.rs` shows all of it. Steps 1, 2 and 6 to 9 are the same as for any family.
@@ -115,19 +115,19 @@ Then:
 ## 1. The crate
 
 The workspace takes every folder in `families/` as a member. Copy `Cargo.toml` from `families/deepseek`, without
-`monopoly-store` and `monopoly-cpu` if no experts leave the VRAM. `build.rs` is one line:
+`beetle-store` and `beetle-cpu` if no experts leave the VRAM. `build.rs` is one line:
 
 | | |
 |---|---|
-| `monopoly_nvcc::build()` | the usual one: fast math, every `kernels/*.cu` a program of its own |
-| `monopoly_nvcc::build_exact()` | without fast math, if the logits have to match an engine that is built so |
-| `monopoly_nvcc::build_linked()` | compile and link apart, which gives large kernels more registers |
+| `beetle_nvcc::build()` | the usual one: fast math, every `kernels/*.cu` a program of its own |
+| `beetle_nvcc::build_exact()` | without fast math, if the logits have to match an engine that is built so |
+| `beetle_nvcc::build_linked()` | compile and link apart, which gives large kernels more registers |
 
 It compiles `kernels/*.cu` and writes a `KERNELS` constant, which `lib.rs` includes and opens the GPU with:
 
 ```rust
-pub fn gpu(limits: monopoly_cuda::Limits) -> anyhow::Result<monopoly_cuda::Gpu> {
-    monopoly_cuda::Gpu::new(0, KERNELS, limits)
+pub fn gpu(limits: beetle_cuda::Limits) -> anyhow::Result<beetle_cuda::Gpu> {
+    beetle_cuda::Gpu::new(0, KERNELS, limits)
 }
 
 include!(concat!(env!("OUT_DIR"), "/kernels.rs"));
@@ -153,9 +153,9 @@ The files most families have, in the order to write them:
 
 `Config::from_gguf(&Header)` reads the numbers with `model.u64(key)` and `f64`, which name a key that is missing. Check
 here what the code takes for granted, such as multiples of 32: a variant of the model then fails with a sentence, not
-with nonsense. It must not need the tensors' data, because `monopoly plan` has only the header.
+with nonsense. It must not need the tensors' data, because `beetle plan` has only the header.
 
-`Matrix::load(gpu, model, tensor)` in `monopoly_cuda::ops` puts a tensor on the GPU in the file's own format. After each
+`Matrix::load(gpu, model, tensor)` in `beetle_cuda::ops` puts a tensor on the GPU in the file's own format. After each
 layer call `model.release(tensor)` for what was uploaded, or the file stays in RAM. A table that a pass takes a few rows
 from, such as embeddings, can stay in RAM with `Matrix::pin`.
 
@@ -168,7 +168,7 @@ A pass takes some tokens of some streams through all layers. A prompt is a pass 
 pass with one token of each stream that writes. Write one that can do both. A second one, fused and recorded, for single
 tokens can come later if it is worth it.
 
-What `monopoly_cuda` has for it:
+What `beetle_cuda` has for it:
 
 | | |
 |---|---|
@@ -193,17 +193,17 @@ What has cost time before:
 - Fast math changes the last bit. Where activations are rounded to 8 bits afterwards, that shows in the logits.
 - Leave some 800 MiB of VRAM free. Windows moves memory out to RAM before the GPU is full, and everything gets slow
   without an error.
-- `monopoly bench <model> --profile` lists the time of each kernel, for a prompt, for a step and for a pass with drafts.
+- `beetle bench <model> --profile` lists the time of each kernel, for a prompt, for a step and for a pass with drafts.
 
 ## 4. The engine and the planner
 
 `Family::plan` answers from a `Header`, before anything is loaded, and `load` uses the same function. It fills in a
-`Footprint` (`crates/monopoly-runtime/src/plan.rs`) and calls `footprint.plan(&wishes, free)`:
+`Footprint` (`crates/beetle-runtime/src/plan.rs`) and calls `footprint.plan(&wishes, free)`:
 
 - `rest(context, chunk, head)`: the bytes of VRAM of everything but the routed experts: weights, state, buffers.
 - `experts`: the bytes of the routed experts of each layer, or of the feed-forward block for a dense model.
 - `places`: where the family can have them: `Gpu`, `Cpu`, `Disk`. The shared engine knows all three; a family on it only
-  has to name its tensors with experts in `Family::streamed`, with `monopoly_engine::expert_names`.
+  has to name its tensors with experts in `Family::streamed`, with `beetle_engine::expert_names`.
 - `keep_head`: whether drafting still pays when layers are on the CPU, as for dense models.
 - `chunks`: how many tokens of a prompt to process at once, and a smaller number for when room is short.
 - `long_chunks`: larger numbers for experts on the SSD, where a prompt reads faster the more of it shares a read. One is
@@ -217,7 +217,7 @@ is allocated later.
 
 ## 5. Streams
 
-`Model` (`crates/monopoly-runtime/src/model.rs`) is what the server and the terminal use. A stream is a sequence of
+`Model` (`crates/beetle-runtime/src/model.rs`) is what the server and the terminal use. A stream is a sequence of
 tokens with a state of its own. `begin` makes a prompt the sequence of a stream, reading only what is new, and chooses
 the token after it. `decode` reads the last chosen token of several streams and chooses the next ones.
 
@@ -232,13 +232,13 @@ What to get right:
   every question reads the whole conversation again: take the copy from before it (`stays` in `families/qwen35`).
 - When a pass fails halfway, forget the stream. Some layers have read a token that others have not.
 - If `reading` returns false, stop and return `None`. The tokens read so far stay valid.
-- A grammar gives `row.allowed`, a bit for each token. `sample_allowed` in `monopoly-core` chooses with it.
+- A grammar gives `row.allowed`, a bit for each token. `sample_allowed` in `beetle-core` chooses with it.
 
 ## 6. The chat format
 
-`ChatFormat` (`crates/monopoly-runtime/src/chat.rs`) writes prompts and reads answers. The model's own chat template is
+`ChatFormat` (`crates/beetle-runtime/src/chat.rs`) writes prompts and reads answers. The model's own chat template is
 the reference: render some conversations with it (a system message, tools, a tool's answer, several turns, reasoning on
-and off), and compare with `monopoly dev render`.
+and off), and compare with `beetle dev render`.
 
 `Family::chat` gets the file's header, because the format can depend on the version of a model. Qwen3.5 and 3.8 have the
 same architecture and different templates; `families/qwen35` tells them apart by what the template in the file contains.
@@ -260,21 +260,21 @@ same architecture and different templates; `families/qwen35` tells them apart by
 `Family` has the name, the architectures, `plan`, `load` and `chat`. `options` lists the flags it knows of those that
 not every family has; all others are refused with an error, so list only what works. Flags every family gets, such as
 `--draft`, it has to refuse itself if they mean nothing to it. `Engine` is mostly getters; `all_logits` and
-`last_logits` are for `monopoly dev` and for tests.
+`last_logits` are for `beetle dev` and for tests.
 
 To make it known:
 
 1. `Cargo.toml` of the workspace: the crate among `[workspace.dependencies]`.
-2. `crates/monopoly-families/Cargo.toml`: the dependency.
-3. `crates/monopoly-families/src/lib.rs`: a line in `FAMILIES`.
+2. `crates/beetle-families/Cargo.toml`: the dependency.
+3. `crates/beetle-families/src/lib.rs`: a line in `FAMILIES`.
 
 ## 8. A name to download it by
 
-4. A line in `CATALOGUE` in `crates/monopoly-hub/src/catalogue.rs`: the short name, the repository on Hugging Face, what
+4. A line in `CATALOGUE` in `crates/beetle-hub/src/catalogue.rs`: the short name, the repository on Hugging Face, what
    the names of the files start with, the quantization to take by default, and the image encoder's file.
 5. The family in the README's table.
 
-`monopoly pull <name> --dry-run` shows what it would download. On a large card that is a larger file than the usual one, so try
+`beetle pull <name> --dry-run` shows what it would download. On a large card that is a larger file than the usual one, so try
 that one too: the largest have some matrices in F16 or BF16. `Loader::quantized` turns those into Q8_0 where the kernels
 need it. If the family cannot read some format, `Family::reads` has to say so, and `pull` passes over such files.
 
@@ -284,20 +284,20 @@ In the order in which they help:
 
 1. **Kernels** against a plain Rust version of the same sums, on random data (`families/deepseek/tests/kernels.rs`).
 2. **The engine against itself**, on a small model with random weights that the test writes with
-   `monopoly_core::Writer` (`families/deepseek/tests/engine.rs`). A prompt in one chunk, in several and token by token;
+   `beetle_core::Writer` (`families/deepseek/tests/engine.rs`). A prompt in one chunk, in several and token by token;
    several streams together and each alone; a prompt after another one with the same start; drafts and none. All must
    give the same tokens, and logits that differ by rounding only. Rounding is not small here: products round their input
    to 8 bits, which turns a different last bit into differences of up to 4% of the largest logit on a small random model,
    and the tokens change at near-ties. So measure before setting a tolerance, and look at the two best logits before
    blaming rounding. A NaN, or a result that changes from run to run, is a bug. Give parameters values they could have:
    with a positive `ssm_a` a DeltaNet's state grows without end.
-3. **The real model against the reference**: `monopoly dev logits model.gguf text.txt out` writes the logits after each
+3. **The real model against the reference**: `beetle dev logits model.gguf text.txt out` writes the logits after each
    token as `.npy`, with `--steps` token by token. Compare the top token, and the largest and the mean difference. A
    long prompt finds what a short one does not, such as windows and positions beyond the first chunk;
    `--last 24` writes only the last 24, since all of them take a lot of room. Take plain text or the model's own answers:
-   many models foresee a user's words badly, and there every rounding shows. `monopoly dev loss` tells how well a model
+   many models foresee a user's words badly, and there every rounding shows. `beetle dev loss` tells how well a model
    foresees a text, which also finds a mistake that both engines make.
-4. **Greedy text** of a few hundred tokens: `monopoly run model.gguf "..." -n 300 --temperature 0`. Where it leaves the
+4. **Greedy text** of a few hundred tokens: `beetle run model.gguf "..." -n 300 --temperature 0`. Where it leaves the
    reference's, the two best logits have to be close.
 5. **The programs**: `chat` over several turns, `serve` with tools, JSON output and `--parallel`.
 

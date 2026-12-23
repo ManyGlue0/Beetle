@@ -1,7 +1,7 @@
 //! Model hyperparameters from the GGUF metadata (`deepseek4.*`), checked against what the kernels can run.
 
 use anyhow::{Context, Result, ensure};
-use monopoly_core::{Header, Value};
+use beetle_core::{Header, Value};
 
 use crate::ops::{BLOCK, GROUP, HYPER, Rope, Sinkhorn};
 

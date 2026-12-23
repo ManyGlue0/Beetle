@@ -1,4 +1,4 @@
-"""Write target/THIRD_PARTY_LICENSES.txt: the license texts of every Rust crate Monopoly is built from.
+"""Write target/THIRD_PARTY_LICENSES.txt: the license texts of every Rust crate Beetle is built from.
 
 The released programs link these crates statically, and their licenses (MIT, BSD, Apache-2.0, ...) ask that their
 notices travel with the binaries. The text comes from each crate's own LICENSE / COPYING / NOTICE files as cargo
@@ -31,7 +31,7 @@ PREFIXES = ("license", "licence", "copying", "notice", "unlicense")
 out = ["Third-party licenses",
        "====================",
        "",
-       "Monopoly's program includes the following Rust crates. Their license texts follow.",
+       "Beetle's program includes the following Rust crates. Their license texts follow.",
        ""]
 out += [f"  {p['name']} {p['version']}  ({p.get('license') or 'see below'})" for p in deps]
 missing = []

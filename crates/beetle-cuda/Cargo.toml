@@ -1,0 +1,18 @@
+[package]
+name = "beetle-cuda"
+description = "Beetle GPU layer: device, memory budgets, launches and the shared kernels"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[build-dependencies]
+beetle-nvcc.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+beetle-core.workspace = true
+cudarc.workspace = true
+half.workspace = true
+libloading.workspace = true

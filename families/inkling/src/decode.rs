@@ -2,9 +2,9 @@
 //! of the arithmetic.
 
 use anyhow::{Context, Result, ensure};
-use monopoly_core::codecs::Q8_0;
-use monopoly_cuda::ops::Q8;
-use monopoly_cuda::{DevBuf, Gpu, args};
+use beetle_core::codecs::Q8_0;
+use beetle_cuda::ops::Q8;
+use beetle_cuda::{DevBuf, Gpu, args};
 
 use crate::args::*;
 use crate::config::{CHOSEN, Config, EXPERT, HEADS, HEADS_KV, QUERIES, RELATIVE, TAPS, Visit, WIDTH};

@@ -229,11 +229,11 @@ __device__ __forceinline__ void moe_down(MoeBatch b, int64_t row_stride, int K, 
 // down: K = n_ff, rows = n_embd; y: [nt][rows]. nt = 1 or 2 tokens.
 
 #define MV_ARGS const uint8_t *W, int64_t row_stride, int K, int rows, const float *x, int64_t x_stride, float *y, int64_t y_stride, int accumulate, int64_t w_bs, int64_t x_bs, int64_t y_bs
-#define MV(F, Q, B, R) MP_KERNEL void __launch_bounds__(GEMV_WARPS * 32) glm_mv_##F##_##B##_##R(MV_ARGS) { gemv<Q, B, R>(W, row_stride, K, rows, x, x_stride, y, y_stride, accumulate, w_bs, x_bs, y_bs); }
-#define MV_WIDE(F, Q, B) MP_KERNEL void __launch_bounds__(GEMV_WIDE * 32) glm_mv_wide_##F##_##B(MV_ARGS) { gemv_wide<Q, B>(W, row_stride, K, rows, x, x_stride, y, y_stride, accumulate, w_bs, x_bs, y_bs); }
+#define MV(F, Q, B, R) BT_KERNEL void __launch_bounds__(GEMV_WARPS * 32) glm_mv_##F##_##B##_##R(MV_ARGS) { gemv<Q, B, R>(W, row_stride, K, rows, x, x_stride, y, y_stride, accumulate, w_bs, x_bs, y_bs); }
+#define MV_WIDE(F, Q, B) BT_KERNEL void __launch_bounds__(GEMV_WIDE * 32) glm_mv_wide_##F##_##B(MV_ARGS) { gemv_wide<Q, B>(W, row_stride, K, rows, x, x_stride, y, y_stride, accumulate, w_bs, x_bs, y_bs); }
 #define EXPERTS(F, Q, NT) \
-    MP_KERNEL void __launch_bounds__(GEMV_WARPS * 32) glm_moe_gateup_##F##_##NT(MoeBatch b, int64_t row_stride, int K, int rows, const float *x, float *h, float lim) { moe_gateup<Q, NT>(b, row_stride, K, rows, x, h, lim); } \
-    MP_KERNEL void __launch_bounds__(GEMV_WARPS * 32) glm_moe_down_##F##_##NT(MoeBatch b, int64_t row_stride, int K, int rows, const float *h, float *y) { moe_down<Q, NT>(b, row_stride, K, rows, h, y); }
+    BT_KERNEL void __launch_bounds__(GEMV_WARPS * 32) glm_moe_gateup_##F##_##NT(MoeBatch b, int64_t row_stride, int K, int rows, const float *x, float *h, float lim) { moe_gateup<Q, NT>(b, row_stride, K, rows, x, h, lim); } \
+    BT_KERNEL void __launch_bounds__(GEMV_WARPS * 32) glm_moe_down_##F##_##NT(MoeBatch b, int64_t row_stride, int K, int rows, const float *h, float *y) { moe_down<Q, NT>(b, row_stride, K, rows, h, y); }
 
 #define EACH_COUNT(M, F, Q) M(F, Q, 1) M(F, Q, 2) M(F, Q, 3) M(F, Q, 4) M(F, Q, 5) M(F, Q, 6) M(F, Q, 7) M(F, Q, 8)
 #define MV1(F, Q, B) MV(F, Q, B, 1)

@@ -2,9 +2,9 @@
 //! of several streams.
 
 use anyhow::{Context, Result, ensure};
-use monopoly_core::codecs::Q8_0;
-use monopoly_cuda::ops::{Q8, Q8Buf};
-use monopoly_cuda::{DevBuf, Gpu, args};
+use beetle_core::codecs::Q8_0;
+use beetle_cuda::ops::{Q8, Q8Buf};
+use beetle_cuda::{DevBuf, Gpu, args};
 
 use crate::args::*;
 use crate::config::{CHOSEN, Config, EXPERT, HEAD, HEADS, HEADS_KV, KV, QUERIES, RELATIVE, TAPS, Visit, WIDTH};

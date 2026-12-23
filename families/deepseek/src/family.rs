@@ -3,10 +3,10 @@
 use std::sync::Arc;
 
 use anyhow::{Result, ensure};
-use monopoly_core::codecs::{F16, F32, IQ2_XXS, Q2_K, Q8_0};
-use monopoly_core::{GgmlType, Gguf, Header, TensorInfo, Tokenizer, gib};
-use monopoly_cuda::Gpu;
-use monopoly_runtime::{ChatFormat, Family, Free, Plan};
+use beetle_core::codecs::{F16, F32, IQ2_XXS, Q2_K, Q8_0};
+use beetle_core::{GgmlType, Gguf, Header, TensorInfo, Tokenizer, gib};
+use beetle_cuda::Gpu;
+use beetle_runtime::{ChatFormat, Family, Free, Plan};
 
 use crate::chat::Chat;
 use crate::config::{ARCHITECTURE, Config};
@@ -44,16 +44,16 @@ impl Family for DeepSeek {
         Some(EXPERTS.to_vec())
     }
 
-    fn plan(&self, model: &Header, options: &monopoly_runtime::Options, free: Free) -> Result<Plan> {
+    fn plan(&self, model: &Header, options: &beetle_runtime::Options, free: Free) -> Result<Plan> {
         crate::engine::plan(model, &Config::from_gguf(model)?, &from(model, options)?, free, SHARED)
     }
 
     fn load(
         &self,
         model: Gguf,
-        options: &monopoly_runtime::Options,
+        options: &beetle_runtime::Options,
         progress: &mut dyn FnMut(&str, usize, usize),
-    ) -> Result<Box<dyn monopoly_runtime::Engine>> {
+    ) -> Result<Box<dyn beetle_runtime::Engine>> {
         let options = from(&model, options)?;
         Ok(Box::new(Engine::load(model, &options, progress)?))
     }
@@ -64,7 +64,7 @@ impl Family for DeepSeek {
 }
 
 /// The options in this family's terms.
-fn from(model: &Header, options: &monopoly_runtime::Options) -> Result<Options> {
+fn from(model: &Header, options: &beetle_runtime::Options) -> Result<Options> {
     ensure!(options.draft.is_none_or(|n| n == 0), "DeepSeek models have no layer for drafting");
     // experts are always added up in the same order, so only a margin makes what is in memory matter
     ensure!(!options.repeatable || options.margin.is_none(), "--margin makes answers depend on what is in memory");
@@ -82,7 +82,7 @@ fn from(model: &Header, options: &monopoly_runtime::Options) -> Result<Options> 
     })
 }
 
-impl monopoly_runtime::Engine for Engine {
+impl beetle_runtime::Engine for Engine {
     fn file(&self) -> &Gguf {
         self.model()
     }

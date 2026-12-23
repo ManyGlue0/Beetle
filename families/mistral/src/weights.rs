@@ -1,11 +1,11 @@
 //! The model's tensors on the GPU.
 
 use anyhow::{Result, ensure};
-use monopoly_core::codecs;
-use monopoly_cuda::DevBuf;
-use monopoly_cuda::attention::Attention;
-use monopoly_cuda::ops::Matrix;
-use monopoly_engine::{Experts, FeedForward, Loader, Trunk};
+use beetle_core::codecs;
+use beetle_cuda::DevBuf;
+use beetle_cuda::attention::Attention;
+use beetle_cuda::ops::Matrix;
+use beetle_engine::{Experts, FeedForward, Loader, Trunk};
 
 use crate::config::{Block, Config, INDEX, Inner, KEYS, Mixer, STREAMS, UPDATES, VALUES};
 

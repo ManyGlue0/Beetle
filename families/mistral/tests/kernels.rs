@@ -1,8 +1,8 @@
 //! The family's kernels against plain arithmetic.
 
-use monopoly_core::sampling::Rng;
-use monopoly_cuda::ops::Q8Buf;
-use monopoly_cuda::{Gpu, Limits, args};
+use beetle_core::sampling::Rng;
+use beetle_cuda::ops::Q8Buf;
+use beetle_cuda::{Gpu, Limits, args};
 
 const KEYS: usize = 128;
 const VALUES: usize = 64;
@@ -14,7 +14,7 @@ fn noise(n: usize, seed: u64, size: f64) -> Vec<f32> {
 }
 
 fn gpu() -> Gpu {
-    monopoly_mistral::gpu(Limits::default()).unwrap()
+    beetle_mistral::gpu(Limits::default()).unwrap()
 }
 
 fn close(what: &str, got: &[f32], want: &[f32], most: f32) {
@@ -177,9 +177,9 @@ fn streams_between_blocks() {
         for (output, with_more, readers) in [(false, false, 2), (true, false, 1), (true, true, 2), (true, true, 0)] {
             let (hb, yb, mb, sb, tb) = (on(&h), on(&y), on(&more), on(&streams), on(&table));
             let to = [0, 1].map(|i| (gpu.alloc(t * d * 4).unwrap(), Q8Buf::new(&gpu, t * d).unwrap(), on(&norms[i])));
-            let reader = |i: usize| -> monopoly_mistral::Reader {
+            let reader = |i: usize| -> beetle_mistral::Reader {
                 let (x, q, w) = &to[i];
-                if i < readers { monopoly_mistral::Reader::new(w, x.ptr, q.q8()) } else { Default::default() }
+                if i < readers { beetle_mistral::Reader::new(w, x.ptr, q.q8()) } else { Default::default() }
             };
             let [y_ptr, more_ptr] = [(output, yb.ptr), (with_more, mb.ptr)].map(|(on, ptr)| if on { ptr } else { 0 });
             gpu.launch("ms_turn", t, 1024, args![

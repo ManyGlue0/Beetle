@@ -2,12 +2,12 @@
 //! run.
 
 use anyhow::{Context, Result, ensure};
-use monopoly_core::{Header, Value};
-use monopoly_cuda::attention::{Heads, Sets};
-use monopoly_cuda::kv::KvFormats;
-use monopoly_cuda::shortconv::ShortConv;
-use monopoly_engine::{Memory, Mixture, Rope, Shape};
-use monopoly_vision::ScorerShape;
+use beetle_core::{Header, Value};
+use beetle_cuda::attention::{Heads, Sets};
+use beetle_cuda::kv::KvFormats;
+use beetle_cuda::shortconv::ShortConv;
+use beetle_engine::{Memory, Mixture, Rope, Shape};
+use beetle_vision::ScorerShape;
 
 /// `general.architecture` of the models.
 pub const ARCHITECTURES: [&str; 3] = ["lfm2", "lfm2moe", "lfm3"];
@@ -45,7 +45,7 @@ pub struct Config {
     pub scorer: Option<ScorerShape>,
 }
 
-impl monopoly_engine::Config for Config {
+impl beetle_engine::Config for Config {
     fn from_gguf(g: &Header) -> Result<Self> {
         let arch = g.arch()?;
         ensure!(ARCHITECTURES.contains(&arch), "a `{arch}` model is not an LFM model");
@@ -124,7 +124,7 @@ impl monopoly_engine::Config for Config {
         let layer = |&mixer: &Mixer| match mixer {
             Mixer::Conv => vec![Memory::Last { bytes: self.n_embd * size_of::<f32>(), reach: self.conv - 1 }],
             Mixer::Attention { kv: heads, window } => {
-                let rows = |f: monopoly_cuda::kv::KvFormat| heads * f.row_bytes(self.heads.size);
+                let rows = |f: beetle_cuda::kv::KvFormat| heads * f.row_bytes(self.heads.size);
                 [kv.keys, kv.values].map(|f| Memory::Rows { bytes: rows(f), window }).to_vec()
             }
         };

@@ -12,9 +12,9 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use monopoly_core::Tokenizer;
-use monopoly_core::chat::{Effort, Message, Prompt, Role, ToolCall, in_call_order, python_json};
-use monopoly_runtime::{
+use beetle_core::Tokenizer;
+use beetle_core::chat::{Effort, Message, Prompt, Role, ToolCall, in_call_order, python_json};
+use beetle_runtime::{
     AnswerParser, CallForm, ChatFormat, ImageReader, Markers, ParameterTypes, TagParser, parse_value,
 };
 use serde_json::{Map, Value};
@@ -185,7 +185,7 @@ fn parse_call(body: &str, types: &ParameterTypes) -> Option<ToolCall> {
 
 #[cfg(test)]
 mod tests {
-    use monopoly_runtime::parameter_types;
+    use beetle_runtime::parameter_types;
     use serde_json::json;
 
     use super::*;

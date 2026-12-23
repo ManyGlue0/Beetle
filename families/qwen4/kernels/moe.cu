@@ -4,11 +4,11 @@
 #include "route.cuh"
 
 // The MoE router, 256 threads: y = W x for an F32 W [N][K] (two warps per row, each half of K: 4 rows per block)
-// and, by the first K / 256 blocks, x quantized to q8_1 (xq, xd) as mp_quant_q8_1 for the expert projections (K a
+// and, by the first K / 256 blocks, x quantized to q8_1 (xq, xd) as bt_quant_q8_1 for the expert projections (K a
 // multiple of 256).
 // The last block to finish (counted in *done, zero between launches) routes over the first n_expert logits
 // (moe_route_warp).
-MP_KERNEL void __launch_bounds__(256) qw_router(const uint8_t* __restrict__ wt, const float* __restrict__ x, float* __restrict__ y, int N, int K,
+BT_KERNEL void __launch_bounds__(256) qw_router(const uint8_t* __restrict__ wt, const float* __restrict__ x, float* __restrict__ y, int N, int K,
                                                 int8_t* __restrict__ xq, float* __restrict__ xd, int* __restrict__ ids, float* __restrict__ wts,
                                                 int n_expert, int n_used, unsigned* __restrict__ done) {
     const int i = blockIdx.x * 256 + threadIdx.x, w = threadIdx.x >> 5, row = blockIdx.x * 4 + (w >> 1), lane = threadIdx.x & 31;
@@ -36,14 +36,14 @@ MP_KERNEL void __launch_bounds__(256) qw_router(const uint8_t* __restrict__ wt, 
 }
 
 // The routing of T tokens: grid T, 32 threads; logits rows ld apart, ids / wts [T][n_used].
-MP_KERNEL void qw_route(const float* __restrict__ logits, int ld, int* __restrict__ ids, float* __restrict__ wts, int n_expert, int n_used) {
+BT_KERNEL void qw_route(const float* __restrict__ logits, int ld, int* __restrict__ ids, float* __restrict__ wts, int n_expert, int n_used) {
     const int t = blockIdx.x;
     moe_route_warp(logits + (size_t)t * ld, ids + t * n_used, wts + t * n_used, n_expert, n_used);
 }
 
 // eg = [S][gate FF | up FF]: silu(gate) * up of slot s quantized to q8_1 at xq + s FF (FF a multiple of 32; the
-// math of mp_quant_q8_1)
-MP_KERNEL void qw_swiglu(const float* __restrict__ eg, int8_t* __restrict__ xq, float* __restrict__ xd, int S, int FF) {
+// math of bt_quant_q8_1)
+BT_KERNEL void qw_swiglu(const float* __restrict__ eg, int8_t* __restrict__ xq, float* __restrict__ xd, int S, int FF) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= S * FF) return;  // whole warps: S FF is a multiple of 32
     const int s = i / FF, j = i % FF;
@@ -55,7 +55,7 @@ MP_KERNEL void qw_swiglu(const float* __restrict__ eg, int8_t* __restrict__ xq, 
 }
 
 // y[t][i] = sum_s wts[t][s] ed[t n_used + s][i] + sigmoid(logits[t][n_expert]) sd[t][i]
-MP_KERNEL void qw_moe_sum(const float* __restrict__ ed, const float* __restrict__ wts, const float* __restrict__ sd, const float* __restrict__ logits, int ld,
+BT_KERNEL void qw_moe_sum(const float* __restrict__ ed, const float* __restrict__ wts, const float* __restrict__ sd, const float* __restrict__ logits, int ld,
                             int n_expert, float* __restrict__ y, int D, int n_used, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;

@@ -5,12 +5,12 @@
 //! they come first, and their output waits for that of the shared expert.
 
 use anyhow::Result;
-use monopoly_cuda::attention::{self, Cache, Cells, Places, Prefix};
-use monopoly_cuda::gated::Conv;
-use monopoly_cuda::gated::Step;
-use monopoly_cuda::ops::{Q8, Rows};
-use monopoly_cuda::{DevBuf, Param, args, gated};
-use monopoly_engine::{After, Kept, Later, Pass, Tokens};
+use beetle_cuda::attention::{self, Cache, Cells, Places, Prefix};
+use beetle_cuda::gated::Conv;
+use beetle_cuda::gated::Step;
+use beetle_cuda::ops::{Q8, Rows};
+use beetle_cuda::{DevBuf, Param, args, gated};
+use beetle_engine::{After, Kept, Later, Pass, Tokens};
 
 use crate::config::{INDEX, KEYS, SCORED, STREAMS, UPDATES, VALUES};
 use crate::model::Model;
@@ -207,7 +207,7 @@ impl Model {
         let (gpu, t, d, q) = (p.gpu, p.t, self.cfg.latent, p.b.q8.q8());
         let (y, normed) = (Common::of(p).routed, list(p, 3)[0]);
         experts.wait(gpu)?;
-        gpu.launch("mp_norm", t, 256, args![
+        gpu.launch("bt_norm", t, 256, args![
             y, 0u64, w.norm_sum.ptr, normed, q.values, q.scales, d as i32, self.cfg.rms_eps,
         ])?;
         p.step().product(&w.up, y)
@@ -244,12 +244,12 @@ fn turn(p: &Pass<Model>, w: &Turn, output: Option<(u64, u64)>, [first, second]: 
     ])
 }
 
-impl monopoly_engine::Head<Model> for Head {
+impl beetle_engine::Head<Model> for Head {
     fn pass(&self, p: &Pass<Model>, before: u64, states: u64) -> Result<()> {
         let (b, model, routed) = (p.b, p.net, Common::of(p).routed);
         let (d, q) = (model.cfg.n_embd, b.q8.q8());
         p.embed()?;
-        p.gpu.launch("mp_head_input", (2, p.t), 1024, args![
+        p.gpu.launch("bt_head_input", (2, p.t), 1024, args![
             b.h.ptr, before, states, self.norm_embedding.ptr, self.norm_state.ptr, q.values, q.scales, d as i32, p.eps,
         ])?;
         p.step().product(&self.project, b.h.ptr)?;
@@ -279,7 +279,7 @@ impl monopoly_engine::Head<Model> for Head {
     fn logits(&self, p: &Pass<Model>, vocabulary: usize, logits: u64) -> Result<()> {
         p.norm(&self.norm, p.t - 1, 1, After::Add)?;
         let output = p.net.weights.trunk.output.rows(0, vocabulary);
-        monopoly_cuda::ops::matvec(p.gpu, &output, p.b.x.ptr, p.b.q8.q8(), logits, false)
+        beetle_cuda::ops::matvec(p.gpu, &output, p.b.x.ptr, p.b.q8.q8(), logits, false)
     }
 }
 

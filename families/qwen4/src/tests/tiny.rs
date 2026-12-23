@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use monopoly_core::codecs::{BF16, F32, random_rows};
-use monopoly_core::Gguf;
+use beetle_core::codecs::{BF16, F32, random_rows};
+use beetle_core::Gguf;
 
 const Q8_0: u32 = 8;
 
@@ -275,7 +275,7 @@ impl TinyFile {
     /// An image encoder for the tiny models.
     pub fn vision() -> Self {
         let file = Self::unwritten();
-        monopoly_vision::tiny::write(&file.0, &monopoly_vision::tiny::QWEN3, D).unwrap();
+        beetle_vision::tiny::write(&file.0, &beetle_vision::tiny::QWEN3, D).unwrap();
         file
     }
 
@@ -286,7 +286,7 @@ impl TinyFile {
     fn unwritten() -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        Self(std::env::temp_dir().join(format!("monopoly-tiny-qwen4-{}-{n}.gguf", std::process::id())))
+        Self(std::env::temp_dir().join(format!("beetle-tiny-qwen4-{}-{n}.gguf", std::process::id())))
     }
 
     pub fn open(&self) -> Gguf {

@@ -15,9 +15,9 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use monopoly_core::Tokenizer;
-use monopoly_core::chat::{Effort, Event, Message, Prompt, Role, ToolCall, Utf8Stream, in_call_order, python_json};
-use monopoly_runtime::{
+use beetle_core::Tokenizer;
+use beetle_core::chat::{Effort, Event, Message, Prompt, Role, ToolCall, Utf8Stream, in_call_order, python_json};
+use beetle_runtime::{
     AnswerParser, ChatFormat, ImageReader, Markers, ParameterTypes, parameter_types, parse_value,
 };
 use serde_json::{Map, Value};

@@ -1,10 +1,10 @@
 //! Model hyperparameters from the GGUF metadata (`gemma4.*`), checked against what the kernels can run.
 
 use anyhow::{Context, Result, ensure};
-use monopoly_core::{Header, Value};
-use monopoly_cuda::attention::Heads;
-use monopoly_cuda::kv::{KvFormat, KvFormats};
-use monopoly_engine::{Gating, Memory, Mixture, Rope, Shape, Soften};
+use beetle_core::{Header, Value};
+use beetle_cuda::attention::Heads;
+use beetle_cuda::kv::{KvFormat, KvFormats};
+use beetle_engine::{Gating, Memory, Mixture, Rope, Shape, Soften};
 
 /// `general.architecture` of the models.
 pub const ARCHITECTURE: &str = "gemma4";
@@ -102,7 +102,7 @@ impl Numbers<'_> {
     }
 }
 
-impl monopoly_engine::Config for Config {
+impl beetle_engine::Config for Config {
     fn from_gguf(g: &Header) -> Result<Self> {
         let arch = g.arch()?;
         ensure!(arch == ARCHITECTURE, "a `{arch}` model is not a Gemma 4 model");

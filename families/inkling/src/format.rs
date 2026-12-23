@@ -4,8 +4,8 @@
 //! Splitting moves bytes and changes no value.
 
 use anyhow::{Result, ensure};
-use monopoly_core::GgmlType;
-use monopoly_core::codecs::*;
+use beetle_core::GgmlType;
+use beetle_core::codecs::*;
 
 pub const NVFP4: u32 = 40;
 

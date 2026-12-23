@@ -5,7 +5,7 @@
 // streams: [T][HC][D]. mixes: [T][24] = fn @ rmsnorm(flatten(streams)) (computed by gemv).
 // Writes hcw[T][24] = pre[4] | post[4] | comb[4][4] (comb[src][dst]) and collapsed[T][D] = sum_i pre_i * stream_i.
 constexpr int HC = 4;
-MP_KERNEL void glm_hc_pre(const float *streams, const float *mixes, const float *scale, const float *base,
+BT_KERNEL void glm_hc_pre(const float *streams, const float *mixes, const float *scale, const float *base,
                          float *hcw, float *collapsed, int D, float eps, int iters) {
     const int t = blockIdx.x;
     __shared__ float w[24];
@@ -64,7 +64,7 @@ MP_KERNEL void glm_hc_pre(const float *streams, const float *mixes, const float 
 }
 
 // streams[t][d][:] = post[d] * out[t][:] + sum_s comb[s][d] * streams[t][s][:]   (in place)
-MP_KERNEL void glm_hc_post(float *streams, const float *out, const float *hcw, int D) {
+BT_KERNEL void glm_hc_post(float *streams, const float *out, const float *hcw, int D) {
     const int t = blockIdx.y;
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     if (x >= D) return;
@@ -84,7 +84,7 @@ MP_KERNEL void glm_hc_post(float *streams, const float *out, const float *hcw, i
 }
 
 // y[t][:] = mean over the 4 streams (Glm5NextTextHyperHead)
-MP_KERNEL void glm_hc_mean(const float *streams, float *y, int D) {
+BT_KERNEL void glm_hc_mean(const float *streams, float *y, int D) {
     const int t = blockIdx.y;
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     if (x >= D) return;
@@ -93,7 +93,7 @@ MP_KERNEL void glm_hc_mean(const float *streams, float *y, int D) {
 }
 
 // streams[t][i][:] = x[t][:] for all 4 streams (model input expansion)
-MP_KERNEL void glm_hc_expand(const float *x, float *streams, int D) {
+BT_KERNEL void glm_hc_expand(const float *x, float *streams, int D) {
     const int t = blockIdx.y;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= D) return;

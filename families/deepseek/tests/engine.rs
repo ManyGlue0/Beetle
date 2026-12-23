@@ -4,11 +4,11 @@
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
+use beetle_core::sampling::Rng;
+use beetle_core::{Gguf, Sampling, Value, Writer, codecs};
+use beetle_deepseek::{Engine, Options};
+use beetle_runtime::{Input, Model, Row};
 use half::f16;
-use monopoly_core::sampling::Rng;
-use monopoly_core::{Gguf, Sampling, Value, Writer, codecs};
-use monopoly_deepseek::{Engine, Options};
-use monopoly_runtime::{Input, Model, Row};
 
 /// The least the experts' kernels are written for, as `FF`.
 const D: usize = 2048;

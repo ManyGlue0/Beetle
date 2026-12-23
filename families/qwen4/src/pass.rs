@@ -8,13 +8,13 @@
 use std::ops::Range;
 
 use anyhow::Result;
-use monopoly_core::codecs::{self, Q8_0R};
-use monopoly_cuda::attention::{Cache, Cells, Places, Prefix};
-use monopoly_cuda::gated::{self, Conv, DeltaState, Step};
-use monopoly_cuda::ops::{self, Matrix, Q8, Routed, Rows, SharedExpert};
-use monopoly_cuda::{DevBuf, Gpu, PerStream, args};
-use monopoly_runtime::ImageRows;
-use monopoly_store::Buffered;
+use beetle_core::codecs::{self, Q8_0R};
+use beetle_cuda::attention::{Cache, Cells, Places, Prefix};
+use beetle_cuda::gated::{self, Conv, DeltaState, Step};
+use beetle_cuda::ops::{self, Matrix, Q8, Routed, Rows, SharedExpert};
+use beetle_cuda::{DevBuf, Gpu, PerStream, args};
+use beetle_runtime::ImageRows;
+use beetle_store::Buffered;
 
 use crate::config::Config;
 use crate::offload::{CPU_TOKENS, Offload};

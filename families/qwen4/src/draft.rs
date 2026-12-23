@@ -9,10 +9,10 @@ use std::sync::atomic::{Ordering, fence};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
-use monopoly_core::sampling::sample_allowed;
-use monopoly_cuda::ops::Rows;
-use monopoly_cuda::{DevBuf, Gpu, HostBuf, args};
-use monopoly_runtime::Row;
+use beetle_core::sampling::sample_allowed;
+use beetle_cuda::ops::Rows;
+use beetle_cuda::{DevBuf, Gpu, HostBuf, args};
+use beetle_runtime::Row;
 
 use crate::config::Config;
 use crate::engine::{Engine, Work};

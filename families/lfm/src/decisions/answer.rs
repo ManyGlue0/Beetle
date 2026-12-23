@@ -3,8 +3,8 @@
 use std::collections::HashMap;
 
 use anyhow::{Result, ensure};
-use monopoly_core::python::python_str;
-use monopoly_core::{Header, Value as Meta};
+use beetle_core::python::python_str;
+use beetle_core::{Header, Value as Meta};
 use serde_json::{Map, Value, json};
 
 use super::prompt::is_empty;

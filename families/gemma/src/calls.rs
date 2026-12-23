@@ -2,8 +2,8 @@
 //! `declaration:f{description:<|"|>...<|"|>,parameters:{...}}` tells of a tool, and `call:f{a:<|"|>x<|"|>,b:2}` calls
 //! it.
 
-use monopoly_core::chat::{Prompt, ToolCall, python_json};
-use monopoly_runtime::ParameterTypes;
+use beetle_core::chat::{Prompt, ToolCall, python_json};
+use beetle_runtime::ParameterTypes;
 use serde_json::{Map, Value};
 
 /// The token around strings.

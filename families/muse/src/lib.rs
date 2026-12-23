@@ -7,6 +7,6 @@ mod first;
 pub mod model;
 
 pub use family::Muse;
-pub use monopoly_engine::Options;
+pub use beetle_engine::Options;
 
-pub type Engine = monopoly_engine::Engine<model::Model>;
+pub type Engine = beetle_engine::Engine<model::Model>;

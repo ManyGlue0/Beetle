@@ -1,9 +1,9 @@
 //! Routed experts that stay on the disk, with the ones used most in VRAM and RAM.
 
 use anyhow::Result;
-use monopoly_core::{Gguf, codecs};
-use monopoly_cuda::{DevBuf, Gpu, ops};
-use monopoly_store::{Buffered, Config, Stacked};
+use beetle_core::{Gguf, codecs};
+use beetle_cuda::{DevBuf, Gpu, ops};
+use beetle_store::{Buffered, Config, Stacked};
 
 use crate::weights::{EXPERTS, Moe, Weights};
 

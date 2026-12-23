@@ -5,10 +5,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use monopoly_core::{Gguf, Value};
-use monopoly_muse::{Engine, Options};
-use monopoly_runtime::Model;
-use monopoly_testing::{
+use beetle_core::{Gguf, Value};
+use beetle_muse::{Engine, Options};
+use beetle_runtime::Model;
+use beetle_testing::{
     Build, GREEDY, ROUNDING, adapters, alone, apart, around, ask, begin, dflash, go_on, going_back, input, picture,
 };
 
@@ -95,7 +95,7 @@ fn load(mixed: bool, options: Options) -> Engine {
 }
 
 fn text(n: usize, seed: u64) -> Vec<u32> {
-    monopoly_testing::text(n, seed, VOCAB)
+    beetle_testing::text(n, seed, VOCAB)
 }
 
 #[test]
@@ -103,7 +103,7 @@ fn chunks_and_steps() {
     let _alone = alone();
     for mixed in [false, true] {
         let load = |chunk| load(mixed, Options { chunk: Some(chunk), ..Options::default() });
-        monopoly_testing::chunks_and_steps(load, VOCAB);
+        beetle_testing::chunks_and_steps(load, VOCAB);
     }
 }
 
@@ -111,14 +111,14 @@ fn chunks_and_steps() {
 fn on_the_cpu() {
     let _alone = alone();
     for mixed in [false, true] {
-        monopoly_testing::on_the_cpu(|options| load(mixed, options), LAYERS, VOCAB);
+        beetle_testing::on_the_cpu(|options| load(mixed, options), LAYERS, VOCAB);
     }
 }
 
 #[test]
 fn recorded() {
     let _alone = alone();
-    monopoly_testing::recorded(|record| load(true, Options { record, streams: 2, ..Options::default() }), VOCAB);
+    beetle_testing::recorded(|record| load(true, Options { record, streams: 2, ..Options::default() }), VOCAB);
 }
 
 /// The windows of some go around.
@@ -126,7 +126,7 @@ fn recorded() {
 fn streams() {
     let _alone = alone();
     let mut e = load(false, Options { streams: 3, chunk: Some(16), ..Options::default() });
-    monopoly_testing::streams(&mut e, [100, 3, 170], VOCAB);
+    beetle_testing::streams(&mut e, [100, 3, 170], VOCAB);
 }
 
 #[test]
@@ -164,7 +164,7 @@ fn limits() {
 fn images() {
     let _alone = alone();
     let encoder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("small-muse-vision.gguf");
-    monopoly_vision::tiny::write(&encoder, &monopoly_vision::tiny::MUSE, D).unwrap();
+    beetle_vision::tiny::write(&encoder, &beetle_vision::tiny::MUSE, D).unwrap();
     let load = |chunk, streams, drafter| {
         let images = Some(encoder.clone());
         load(false, Options { images, chunk: Some(chunk), streams, drafter, ..Options::default() })
@@ -193,7 +193,7 @@ fn images() {
 fn halves() {
     let _alone = alone();
     for mixed in [false, true] {
-        monopoly_testing::halves::<monopoly_muse::model::Model>(&model(mixed));
+        beetle_testing::halves::<beetle_muse::model::Model>(&model(mixed));
     }
 }
 
@@ -201,6 +201,6 @@ fn halves() {
 fn adapted() {
     let _alone = alone();
     for mixed in [false, true] {
-        adapters::<monopoly_muse::model::Model>(&model(mixed), |changes| write(mixed, changes));
+        adapters::<beetle_muse::model::Model>(&model(mixed), |changes| write(mixed, changes));
     }
 }

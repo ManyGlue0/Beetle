@@ -10,9 +10,9 @@ mod question;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
-use monopoly_core::chat::{Marks, Media};
-use monopoly_core::{Header, Tokenizer};
-use monopoly_runtime::{Asked, Decisions, ImageReader, Input, Readers, Reading, Slot, SoundReader};
+use beetle_core::chat::{Marks, Media};
+use beetle_core::{Header, Tokenizer};
+use beetle_runtime::{Asked, Decisions, ImageReader, Input, Readers, Reading, Slot, SoundReader};
 use serde_json::{Map, Value};
 
 use answer::Calibration;
@@ -57,7 +57,7 @@ pub fn judge(
         "lfm3-d1" => Takes { typed: true, ..Takes::default() },
         "lfm3-d1-omni" => Takes { typed: true, spoken: true, ..Takes::default() },
         "lfm2-d1-omni" => return Ok(Some(Box::new(Masked::new(model, tokenizer, media, bare)?))),
-        _ => bail!("Monopoly does not know models for decisions of the type {kind}"),
+        _ => bail!("Beetle does not know models for decisions of the type {kind}"),
     };
     Ok(Some(Box::new(Judge::new(model, tokenizer, media, marks, takes)?)))
 }
@@ -160,8 +160,8 @@ impl Decisions for Judge {
 
 #[cfg(test)]
 mod tests {
-    use monopoly_core::Value as Meta;
-    use monopoly_runtime::{Prepared, Sound};
+    use beetle_core::Value as Meta;
+    use beetle_runtime::{Prepared, Sound};
     use serde_json::json;
 
     use super::*;

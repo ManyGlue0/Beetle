@@ -4,10 +4,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Result;
-use monopoly_core::{Gguf, Header, Tokenizer, gib};
-use monopoly_cuda::{Gpu, Limits};
-use monopoly_runtime::{ChatFormat, Family, Free, ImageEncoder, Plan};
-use monopoly_vision::{Encoder, Senses};
+use beetle_core::{Gguf, Header, Tokenizer, gib};
+use beetle_cuda::{Gpu, Limits};
+use beetle_runtime::{ChatFormat, Family, Free, ImageEncoder, Plan};
+use beetle_vision::{Encoder, Senses};
 
 use crate::chat::Chat;
 use crate::weights::EXPERTS;
@@ -35,16 +35,16 @@ impl Family for Qwen4 {
         Some(EXPERTS.to_vec())
     }
 
-    fn plan(&self, model: &Header, options: &monopoly_runtime::Options, free: Free) -> Result<Plan> {
+    fn plan(&self, model: &Header, options: &beetle_runtime::Options, free: Free) -> Result<Plan> {
         crate::engine::plan(model, &Config::from_gguf(model)?, &from(model, options)?, free)
     }
 
     fn load(
         &self,
         model: Gguf,
-        options: &monopoly_runtime::Options,
+        options: &beetle_runtime::Options,
         progress: &mut dyn FnMut(&str, usize, usize),
-    ) -> Result<Box<dyn monopoly_runtime::Engine>> {
+    ) -> Result<Box<dyn beetle_runtime::Engine>> {
         let options = from(&model, options)?;
         Ok(Box::new(Engine::load(model, &options, &mut |done, all| progress("layers", done, all))?))
     }
@@ -61,7 +61,7 @@ impl Family for Qwen4 {
 }
 
 /// The options in this family's terms.
-fn from(model: &Header, options: &monopoly_runtime::Options) -> Result<Options> {
+fn from(model: &Header, options: &beetle_runtime::Options) -> Result<Options> {
     Ok(Options {
         context: options.context,
         kv: options.kv.as_deref().map(str::parse).transpose()?.unwrap_or_default(),
@@ -80,7 +80,7 @@ fn from(model: &Header, options: &monopoly_runtime::Options) -> Result<Options> 
     })
 }
 
-impl monopoly_runtime::Engine for Engine {
+impl beetle_runtime::Engine for Engine {
     fn file(&self) -> &Gguf {
         self.model()
     }

@@ -10,7 +10,7 @@ static __device__ __forceinline__ const float *idx_row(const float *chunk, const
 }
 
 // Pooled key of every pool j in [j0, j0+n_pools): P[j][c] = sum_m softmax_m(gate + ape)[m][c] * key[m][c]
-MP_KERNEL void glm_idx_pool(const float *kc, const float *gc, const float *rk, const float *rg, const float *ape, float *P,
+BT_KERNEL void glm_idx_pool(const float *kc, const float *gc, const float *rk, const float *rg, const float *ape, float *P,
                            int p0, int j0, int Dk, int kpool) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t j = j0 + blockIdx.y;
@@ -30,7 +30,7 @@ MP_KERNEL void glm_idx_pool(const float *kc, const float *gc, const float *rk, c
     P[j * Dk + c] = acc / sum;
 }
 // After a chunk: copy rows of the trailing incomplete pool into the ring.
-MP_KERNEL void glm_idx_ring_store(const float *kc, const float *gc, float *rk, float *rg, int p0, int first, int last,
+BT_KERNEL void glm_idx_ring_store(const float *kc, const float *gc, float *rk, float *rg, int p0, int first, int last,
                                  int Dk, int kpool) {
     const int64_t pos = first + blockIdx.y;
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -41,7 +41,7 @@ MP_KERNEL void glm_idx_ring_store(const float *kc, const float *gc, float *rk, f
 
 // score[t][p] = sum_h w[t][h] * relu(scale * q[t][h] . P[p])   for p < n_pool(t) = (pos0 + t + 1) / kpool
 // One block per (group of 8 pools, query); a warp per pool.
-MP_KERNEL void glm_idx_score(const float *q, const float *w, const float *P, float *score, int64_t score_stride, int pos0,
+BT_KERNEL void glm_idx_score(const float *q, const float *w, const float *P, float *score, int64_t score_stride, int pos0,
                             int kpool, int Hq, int Dk, float scale) {
     const int t = blockIdx.y;
     const int n_pool = (pos0 + t + 1) / kpool;
@@ -157,9 +157,9 @@ __device__ __forceinline__ void idx_select(const float *score, int64_t score_str
     if (threadIdx.x == 0) cnt[t] = base + (pos + 1 - tail0);
 }
 
-MP_KERNEL void glm_idx_select(const float *score, int64_t score_stride, int pos0, int kpool, int top_k, int *sel, int sel_stride, int *cnt) {
+BT_KERNEL void glm_idx_select(const float *score, int64_t score_stride, int pos0, int kpool, int top_k, int *sel, int sel_stride, int *cnt) {
     idx_select<false>(score, score_stride, pos0, kpool, top_k, sel, sel_stride, cnt);
 }
-MP_KERNEL void glm_idx_select_ordered(const float *score, int64_t score_stride, int pos0, int kpool, int top_k, int *sel, int sel_stride, int *cnt) {
+BT_KERNEL void glm_idx_select_ordered(const float *score, int64_t score_stride, int pos0, int kpool, int top_k, int *sel, int sel_stride, int *cnt) {
     idx_select<true>(score, score_stride, pos0, kpool, top_k, sel, sel_stride, cnt);
 }

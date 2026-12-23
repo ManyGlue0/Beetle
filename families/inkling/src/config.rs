@@ -4,7 +4,7 @@
 //! Mini, though there are weights for 24. In the newer one (`inkling2_loop`) it counts the layers.
 
 use anyhow::{Context, Result, bail, ensure};
-use monopoly_core::{Header, Value};
+use beetle_core::{Header, Value};
 
 pub const ARCHITECTURES: [&str; 2] = ["inkling2", "inkling2_loop"];
 

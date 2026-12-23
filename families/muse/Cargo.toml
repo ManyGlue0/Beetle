@@ -1,5 +1,5 @@
 [package]
-name = "monopoly-muse"
+name = "beetle-muse"
 description = "The Muse Glimmer family"
 version.workspace = true
 edition.workspace = true
@@ -9,12 +9,12 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-monopoly-core.workspace = true
-monopoly-cuda.workspace = true
-monopoly-engine.workspace = true
-monopoly-runtime.workspace = true
-monopoly-vision.workspace = true
+beetle-core.workspace = true
+beetle-cuda.workspace = true
+beetle-engine.workspace = true
+beetle-runtime.workspace = true
+beetle-vision.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-monopoly-testing.workspace = true
+beetle-testing.workspace = true

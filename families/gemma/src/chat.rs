@@ -21,10 +21,10 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use monopoly_core::chat::{Effort, Event, Marks, Message, Prompt, Role, in_call_order};
-use monopoly_core::{Header, Tokenizer};
-use monopoly_runtime::{AnswerParser, CallForm, ChatFormat, ImageReader, Markers, SoundReader, TagParser};
-use monopoly_vision::{Listener, Reader, Viewer, Words};
+use beetle_core::chat::{Effort, Event, Marks, Message, Prompt, Role, in_call_order};
+use beetle_core::{Header, Tokenizer};
+use beetle_runtime::{AnswerParser, CallForm, ChatFormat, ImageReader, Markers, SoundReader, TagParser};
+use beetle_vision::{Listener, Reader, Viewer, Words};
 use serde_json::Value;
 
 use crate::calls;

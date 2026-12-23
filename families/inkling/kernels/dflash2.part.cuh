@@ -1,4 +1,4 @@
-// DFlash2 drafter (Inco AI, block diffusion with dynamic convolutions; its candidate selector is monopoly-cuda's), reference:
+// DFlash2 drafter (Inco AI, block diffusion with dynamic convolutions; its candidate selector is beetle-cuda's), reference:
 // llama.cpp src/models/dflash.cpp + dflash2.cpp, common/speculative.cpp (draft-dflash2). Shares the block attention,
 // q/k norm + RoPE and SwiGLU kernels of dspark.cu.
 

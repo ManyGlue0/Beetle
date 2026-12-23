@@ -1,5 +1,5 @@
 [package]
-name = "monopoly-mistral"
+name = "beetle-mistral"
 description = "The Mistral family: Mistral 5 Nano"
 version.workspace = true
 edition.workspace = true
@@ -8,16 +8,16 @@ repository.workspace = true
 publish.workspace = true
 
 [build-dependencies]
-monopoly-nvcc.workspace = true
+beetle-nvcc.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-monopoly-core.workspace = true
-monopoly-cuda.workspace = true
-monopoly-engine.workspace = true
-monopoly-runtime.workspace = true
-monopoly-vision.workspace = true
+beetle-core.workspace = true
+beetle-cuda.workspace = true
+beetle-engine.workspace = true
+beetle-runtime.workspace = true
+beetle-vision.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-monopoly-testing.workspace = true
+beetle-testing.workspace = true

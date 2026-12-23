@@ -14,7 +14,7 @@ constexpr int GRAMS = 6;
 // Divide the queries and keys of a head by their length, and the queries also by sqrt(128), in place, and write the products
 // of them with each other to grams [T][H][6]. conv: [T][C], each row [q (H) | k0 (H) | k1 (H) | k2 (H) | v0.. (H 64 each)].
 // Grid (H, T), 128 threads.
-MP_KERNEL void __launch_bounds__(128) ms_delta_norm(float* __restrict__ conv, int C, float* __restrict__ grams, float eps) {
+BT_KERNEL void __launch_bounds__(128) ms_delta_norm(float* __restrict__ conv, int C, float* __restrict__ grams, float eps) {
     const int h = blockIdx.x, H = gridDim.x, i = threadIdx.x;
     float* row = conv + (size_t)blockIdx.y * C;
     float v[1 + UPDATES], by[1 + UPDATES];
@@ -35,7 +35,7 @@ MP_KERNEL void __launch_bounds__(128) ms_delta_norm(float* __restrict__ conv, in
 // logarithm of the decay is a softplus(alpha + db), and at least `least` if that is negative. S [H][128][64], o [T][H][64].
 // slots: the state after each of the first ns tokens. With a row table rt the grid is (H, 2, T), and row t is the next token
 // of stream rt[2 t], whose state is sstride values after the one before.
-MP_KERNEL void __launch_bounds__(128) ms_delta(const float* __restrict__ conv, int C, const float* __restrict__ grams, const float* __restrict__ raw,
+BT_KERNEL void __launch_bounds__(128) ms_delta(const float* __restrict__ conv, int C, const float* __restrict__ grams, const float* __restrict__ raw,
                                                int ldr, const float* __restrict__ db, const float* __restrict__ a, float least,
                                                float* __restrict__ S, int64_t sstride, const int* __restrict__ rt, float* __restrict__ o, int T,
                                                float* __restrict__ slots, int ns) {
@@ -104,7 +104,7 @@ MP_KERNEL void __launch_bounds__(128) ms_delta(const float* __restrict__ conv, i
 
 // The output of each head times silu(gate), then divided by its root mean square and times w, as quantized activations.
 // Grid (H, T), 64 threads. o [T][H][64], the rows of gate ldg apart.
-MP_KERNEL void __launch_bounds__(64) ms_delta_out(const float* __restrict__ o, const float* __restrict__ gate, int ldg, const float* __restrict__ w,
+BT_KERNEL void __launch_bounds__(64) ms_delta_out(const float* __restrict__ o, const float* __restrict__ gate, int ldg, const float* __restrict__ w,
                                                   int8_t* __restrict__ xq, float* __restrict__ xd, float eps) {
     const int c = blockIdx.x * VALUES + threadIdx.x;
     const size_t at = (size_t)blockIdx.y * gridDim.x * VALUES + c;
@@ -119,7 +119,7 @@ MP_KERNEL void __launch_bounds__(64) ms_delta_out(const float* __restrict__ o, c
 // All of it from the conv on for the next token of one stream. Grid (H), 256 threads: a warp has 32 of the 64 values and 32
 // of the 128 keys. row: [C] conv inputs | gate [H][64] | b0 (H) | b1 (H) | b2 (H) | alpha (H). cs: the last K - 1 inputs of
 // the conv, oldest first, which become those after this token. The output as in ms_delta_out.
-MP_KERNEL void __launch_bounds__(256) ms_delta_one(const float* __restrict__ row, int C, float* __restrict__ cs, const float* __restrict__ cw, int K,
+BT_KERNEL void __launch_bounds__(256) ms_delta_one(const float* __restrict__ row, int C, float* __restrict__ cs, const float* __restrict__ cw, int K,
                                                    const float* __restrict__ db, const float* __restrict__ a, float least, float* __restrict__ S,
                                                    const float* __restrict__ nw, int8_t* __restrict__ xq, float* __restrict__ xd, float eps_keys,
                                                    float eps) {

@@ -1,7 +1,7 @@
 //! The way back: from the loss to the gradients of the adapter.
 
 use anyhow::Result;
-use monopoly_cuda::args;
+use beetle_cuda::args;
 
 use super::Trainer;
 use super::ops::{Heads, Matrix, Product};

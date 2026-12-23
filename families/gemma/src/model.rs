@@ -3,15 +3,15 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use monopoly_core::{Header, Tokenizer, codecs};
-use monopoly_cuda::attention::Attention;
-use monopoly_cuda::ops::{self, Matrix, Rows};
-use monopoly_cuda::{DevBuf, Gpu, Limits, args};
-use monopoly_engine::{
+use beetle_core::{Header, Tokenizer, codecs};
+use beetle_cuda::attention::Attention;
+use beetle_cuda::ops::{self, Matrix, Rows};
+use beetle_cuda::{DevBuf, Gpu, Limits, args};
+use beetle_engine::{
     After, Drafter, DrafterShape, Embed, Experts, FeedForward, Gating, Loader, Network, Options, Pass, Tokens, Trunk,
 };
-use monopoly_runtime::ChatFormat;
-use monopoly_vision::Senses;
+use beetle_runtime::ChatFormat;
+use beetle_vision::Senses;
 
 use crate::chat::{Chat, IMAGE_TOKEN, SOUND_TOKEN};
 use crate::config::{Config, Layer as Numbers};

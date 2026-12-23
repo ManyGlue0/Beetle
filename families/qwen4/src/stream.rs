@@ -5,9 +5,9 @@
 //! so far, or from that copy: in a chat the last answer often comes back a little different from how it was written.
 
 use anyhow::{Context, Result, ensure};
-use monopoly_core::sampling::sample_allowed;
-use monopoly_cuda::DevBuf;
-use monopoly_runtime::{Begun, Drafted, Input, Model, Rarity, Row, Span};
+use beetle_core::sampling::sample_allowed;
+use beetle_cuda::DevBuf;
+use beetle_runtime::{Begun, Drafted, Input, Model, Rarity, Row, Span};
 
 use crate::engine::{Engine, Work};
 use crate::pass::Tokens;

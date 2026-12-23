@@ -1,12 +1,12 @@
 //! What a pass reads and writes on the GPU besides the weights: the state of the streams and the scratch.
 
 use anyhow::Result;
-use monopoly_cuda::attention::{self, rope_table};
-use monopoly_cuda::gated::DeltaScratch;
-use monopoly_cuda::kv::KvFormats;
-use monopoly_cuda::ops::{GroupBuf, Q8Buf};
-use monopoly_cuda::{DevBuf, Gpu, PerStream};
-use monopoly_runtime::Span;
+use beetle_cuda::attention::{self, rope_table};
+use beetle_cuda::gated::DeltaScratch;
+use beetle_cuda::kv::KvFormats;
+use beetle_cuda::ops::{GroupBuf, Q8Buf};
+use beetle_cuda::{DevBuf, Gpu, PerStream};
+use beetle_runtime::Span;
 
 use crate::config::Config;
 
@@ -88,7 +88,7 @@ impl State {
 
     /// Say where the images of a stream are, of which some were known already if there are any.
     pub fn place_images(&self, gpu: &Gpu, c: &Config, stream: usize, images: &[Span]) -> Result<()> {
-        monopoly_vision::place_images(gpu, self.rope.of(stream), c.n_rot, images)
+        beetle_vision::place_images(gpu, self.rope.of(stream), c.n_rot, images)
     }
 
     /// The pieces of a stream's state that every token changes, as (address, bytes). The rest is per position, and

@@ -6,9 +6,9 @@
 //! no use any more once too much has been read after it.
 
 use anyhow::{Context, Result, ensure};
-use monopoly_core::sampling::sample_allowed;
-use monopoly_cuda::DevBuf;
-use monopoly_runtime::{Begun, Drafted, Input, Model, Row, Span};
+use beetle_core::sampling::sample_allowed;
+use beetle_cuda::DevBuf;
+use beetle_runtime::{Begun, Drafted, Input, Model, Row, Span};
 
 use crate::draft::MAX_DRAFT;
 use crate::engine::{Engine, Work};

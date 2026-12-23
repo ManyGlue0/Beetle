@@ -23,13 +23,13 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use monopoly_core::chat::{Effort, Marks, Message, Prompt, Role, in_call_order, python_json};
-use monopoly_core::{Header, Tokenizer};
-use monopoly_runtime::{
+use beetle_core::chat::{Effort, Marks, Message, Prompt, Role, in_call_order, python_json};
+use beetle_core::{Header, Tokenizer};
+use beetle_runtime::{
     AnswerParser, CallForm, ChatFormat, Decisions, Film, Image, ImageReader, Markers, Parts, Prepared, SoundReader,
     Speaker, TagParser, Tone, function_tags, python_calls,
 };
-use monopoly_vision::{Listener, Reader, Tiles, Viewer, Words};
+use beetle_vision::{Listener, Reader, Tiles, Viewer, Words};
 use serde_json::Value;
 
 use crate::decisions::{self, Hears};
@@ -415,7 +415,7 @@ fn write_calls(p: &mut Prompt, style: Style, m: &Message) {
 
 #[cfg(test)]
 mod tests {
-    use monopoly_core::chat::{Media, MediaFile, ToolCall};
+    use beetle_core::chat::{Media, MediaFile, ToolCall};
     use serde_json::json;
 
     use super::*;

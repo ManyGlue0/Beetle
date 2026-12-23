@@ -2,9 +2,9 @@
 
 use anyhow::{Context, Result, ensure};
 
-use monopoly_core::{Header, Value};
-use monopoly_cuda::attention::Heads;
-use monopoly_cuda::gated::{DeltaShape, Gate};
+use beetle_core::{Header, Value};
+use beetle_cuda::attention::Heads;
+use beetle_cuda::gated::{DeltaShape, Gate};
 
 /// `general.architecture` of the family.
 pub const ARCHITECTURE: &str = "qwen4exp";

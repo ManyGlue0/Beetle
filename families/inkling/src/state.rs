@@ -1,8 +1,8 @@
 //! What the streams remember on the GPU, and the scratch of a decoded token.
 
 use anyhow::{Result, ensure};
-use monopoly_cuda::ops::Q8Buf;
-use monopoly_cuda::{DevBuf, Gpu, PerStream};
+use beetle_cuda::ops::Q8Buf;
+use beetle_cuda::{DevBuf, Gpu, PerStream};
 
 use crate::config::{CHOSEN, Config, EXPERT, HEAD, HEADS, HEADS_KV, KV, QUERIES, RELATIVE, TAPS, WIDTH};
 use crate::kv::KvFormats;

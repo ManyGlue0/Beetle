@@ -1,7 +1,7 @@
 //! Requests as the System One API writes them.
 
 use anyhow::{Context, Result, bail, ensure};
-use monopoly_core::chat::{Media, MediaFile, data_url, sound, video};
+use beetle_core::chat::{Media, MediaFile, data_url, sound, video};
 use serde_json::{Map, Value};
 
 /// The models that take all types of questions.

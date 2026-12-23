@@ -8,6 +8,6 @@ pub mod pass;
 pub mod weights;
 
 pub use family::Qwen35;
-pub use monopoly_engine::Options;
+pub use beetle_engine::Options;
 
-pub type Engine = monopoly_engine::Engine<pass::Model>;
+pub type Engine = beetle_engine::Engine<pass::Model>;

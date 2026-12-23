@@ -4,11 +4,11 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
-use monopoly_core::{Gguf, Sampling, Value};
-use monopoly_lfm::{Engine, Options};
-use monopoly_runtime::{Input, Model, Reading, Row, Slot};
-use monopoly_testing::{Build, adapters, alone, apart, begin, dflash, going_back, input, text};
-use monopoly_vision::tiny;
+use beetle_core::{Gguf, Sampling, Value};
+use beetle_lfm::{Engine, Options};
+use beetle_runtime::{Input, Model, Reading, Row, Slot};
+use beetle_testing::{Build, adapters, alone, apart, begin, dflash, going_back, input, text};
+use beetle_vision::tiny;
 
 const D: usize = 384;
 const FF: usize = 640;
@@ -183,20 +183,20 @@ fn chunks_and_steps() {
     let _alone = alone();
     for version in [Lfm2, Moe, Lfm3] {
         let load = |chunk| load(version, Options { chunk: Some(chunk), ..Options::default() });
-        monopoly_testing::chunks_and_steps(load, VOCAB);
+        beetle_testing::chunks_and_steps(load, VOCAB);
     }
 }
 
 #[test]
 fn every_logit() {
     let _alone = alone();
-    monopoly_testing::every_logit(&mut load(Lfm3, Options::default()), VOCAB);
+    beetle_testing::every_logit(&mut load(Lfm3, Options::default()), VOCAB);
 }
 
 #[test]
 fn recorded() {
     let _alone = alone();
-    monopoly_testing::recorded(|record| load(Lfm3, Options { record, streams: 2, ..Options::default() }), VOCAB);
+    beetle_testing::recorded(|record| load(Lfm3, Options { record, streams: 2, ..Options::default() }), VOCAB);
 }
 
 /// The rows of the convolutions go around, and the windows.
@@ -205,14 +205,14 @@ fn streams() {
     let _alone = alone();
     for version in [Lfm2, Moe, Lfm3] {
         let mut e = load(version, Options { streams: 3, chunk: Some(16), ..Options::default() });
-        monopoly_testing::streams(&mut e, [100, 3, 170], VOCAB);
+        beetle_testing::streams(&mut e, [100, 3, 170], VOCAB);
     }
 }
 
 #[test]
 fn on_the_disk() {
     let _alone = alone();
-    monopoly_testing::on_the_disk(|options| load(Moe, options), VOCAB);
+    beetle_testing::on_the_disk(|options| load(Moe, options), VOCAB);
 }
 
 #[test]
@@ -221,7 +221,7 @@ fn on_the_cpu() {
     for version in [Lfm2, Moe, Lfm3] {
         // the layers before the first with experts stay where they are
         let layers = LAYERS.len() - if version == Moe { EXPERTS[3] } else { 0 };
-        monopoly_testing::on_the_cpu(|options| load(version, options), layers, VOCAB);
+        beetle_testing::on_the_cpu(|options| load(version, options), layers, VOCAB);
     }
     // questions that are read as a whole, copied to the GPU and not
     for n in [300, 20] {
@@ -354,7 +354,7 @@ fn answers_with_scores_of_their_own() {
 fn halves() {
     let _alone = alone();
     for version in [Lfm2, Lfm3, Moe] {
-        monopoly_testing::halves::<monopoly_lfm::model::Model>(&model(version));
+        beetle_testing::halves::<beetle_lfm::model::Model>(&model(version));
     }
 }
 
@@ -362,7 +362,7 @@ fn halves() {
 fn adapted() {
     let _alone = alone();
     for version in [Lfm2, Lfm3] {
-        adapters::<monopoly_lfm::model::Model>(&model(version), |changes| write(version, changes));
+        adapters::<beetle_lfm::model::Model>(&model(version), |changes| write(version, changes));
     }
 }
 
@@ -372,7 +372,7 @@ fn hearing() {
     for kind in ["lfm3a", "lfm2a"] {
         let encoder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("small-{kind}.gguf"));
         tiny::write_hearing(&encoder, kind, D).unwrap();
-        monopoly_testing::hearing(|options| load(Lfm3, options), &encoder, VOCAB);
+        beetle_testing::hearing(|options| load(Lfm3, options), &encoder, VOCAB);
     }
 }
 
@@ -384,6 +384,6 @@ fn speaking() {
         std::fs::create_dir_all(&folder).unwrap();
         let encoder = folder.join("small.gguf");
         tiny::write_voice(&encoder, kind, D).unwrap();
-        monopoly_testing::speaking(|options| load(Lfm3, options), &encoder, [6, 12], 284, 280);
+        beetle_testing::speaking(|options| load(Lfm3, options), &encoder, [6, 12], 284, 280);
     }
 }

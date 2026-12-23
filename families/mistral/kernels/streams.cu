@@ -37,7 +37,7 @@ __device__ __forceinline__ void read_mix(const Reader& to, const float (&v)[EACH
 // block before, y and `more` if there is any: stream_i = sum over j of mix[i][j] stream_j + write[i] (y + more). Without y
 // all streams become h, the embeddings. Then the first reader gets the sum over i of read[i] stream_i, and the second one
 // that with the other weights. Without readers the first sum becomes h. streams [T][3][D].
-MP_KERNEL void __launch_bounds__(1024) ms_turn(float* __restrict__ h, const float* __restrict__ y, const float* __restrict__ more,
+BT_KERNEL void __launch_bounds__(1024) ms_turn(float* __restrict__ h, const float* __restrict__ y, const float* __restrict__ more,
                                                float* __restrict__ streams, const float* __restrict__ table, Reader first, Reader second, int D,
                                                float eps) {
     const size_t row = (size_t)blockIdx.x * D;
@@ -78,7 +78,7 @@ MP_KERNEL void __launch_bounds__(1024) ms_turn(float* __restrict__ h, const floa
 }
 
 // y += x for n values.
-MP_KERNEL void ms_add(float* __restrict__ y, const float* __restrict__ x, int64_t n) {
+BT_KERNEL void ms_add(float* __restrict__ y, const float* __restrict__ x, int64_t n) {
     const int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] += x[i];
 }

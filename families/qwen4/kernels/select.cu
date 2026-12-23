@@ -4,7 +4,7 @@
 #include "rope.cuh"
 
 // qw_norm_rope over T tokens: grid (heads, T), hd threads; x / y [T][heads][hd]
-MP_KERNEL void qw_norm_rope(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y, int hd, const int* __restrict__ posp, int n_rot,
+BT_KERNEL void qw_norm_rope(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y, int hd, const int* __restrict__ posp, int n_rot,
                               const float* __restrict__ freq, float eps) {
     extern __shared__ float tb[];
     const int i = threadIdx.x, pos = *posp + blockIdx.y;
@@ -19,7 +19,7 @@ MP_KERNEL void qw_norm_rope(const float* __restrict__ x, const float* __restrict
 // Store this cell's raw indexer key (kr -> kraw[pos % bs], a ring of the block's bs keys); when it completes block
 // b = pos / bs, pool the block:
 // rope(rms(mean of its raw keys) * w, pos of the first cell) -> kpool[b]. One block of hd threads.
-MP_KERNEL void qw_idx_step(const float* __restrict__ kr, float* __restrict__ kraw, const float* __restrict__ w, float* __restrict__ kpool,
+BT_KERNEL void qw_idx_step(const float* __restrict__ kr, float* __restrict__ kraw, const float* __restrict__ w, float* __restrict__ kpool,
                                  const int* __restrict__ posp, int bs, int hd, int n_rot, const float* __restrict__ freq, float eps, int wrap) {
     extern __shared__ float t[];
     const int i = threadIdx.x, pos = *posp, b = pos / bs;
@@ -38,13 +38,13 @@ MP_KERNEL void qw_idx_step(const float* __restrict__ kr, float* __restrict__ kra
 // block from before the chunk come from the ring kraw [bs][hd], slot = position % bs): grid T / bs + 1, block i the
 // i-th block completed in the batch (if any). Then (qw_idx_store, grid T, hd threads) the last bs keys go into
 // the ring.
-MP_KERNEL void qw_idx_store(const float* __restrict__ kr, float* __restrict__ kraw, const int* __restrict__ posp, int T, int bs, int hd) {
+BT_KERNEL void qw_idx_store(const float* __restrict__ kr, float* __restrict__ kraw, const int* __restrict__ posp, int T, int bs, int hd) {
     const int y = blockIdx.x;
     if (y < T - bs) return;
     kraw[(size_t)((*posp + y) % bs) * hd + threadIdx.x] = kr[(size_t)y * hd + threadIdx.x];
 }
 
-MP_KERNEL void qw_idx_pool(const float* __restrict__ kr, const float* __restrict__ kraw, const float* __restrict__ w, float* __restrict__ kpool,
+BT_KERNEL void qw_idx_pool(const float* __restrict__ kr, const float* __restrict__ kraw, const float* __restrict__ w, float* __restrict__ kpool,
                              const int* __restrict__ posp, int T, int bs, int hd, int n_rot, const float* __restrict__ freq, float eps, int wrap) {
     extern __shared__ float tb[];
     const int p0 = *posp, i = threadIdx.x;
@@ -82,7 +82,7 @@ __device__ __forceinline__ void idx_score(const float* __restrict__ qi, const fl
 
 // Batched: grid (blocks / 8, T), token y at position *posp + y0 + y with its query qi + y n_ih hd and scores at
 // score + y ld (a slice of the chunk's rows from row y0).
-MP_KERNEL void qw_idx_score(const float* __restrict__ qi, const float* __restrict__ kpool, float* __restrict__ score, const int* __restrict__ posp, int bs,
+BT_KERNEL void qw_idx_score(const float* __restrict__ qi, const float* __restrict__ kpool, float* __restrict__ score, const int* __restrict__ posp, int bs,
                               int n_ih, int hd, float scale, int ld, int y0, int wrap) {
     const int y = blockIdx.y;
     idx_score(qi + (size_t)y * n_ih * hd, kpool, score + (size_t)y * ld, *posp + y0 + y, bs, n_ih, hd, scale, wrap);
@@ -201,7 +201,7 @@ __device__ __forceinline__ void qsa_select(const float* __restrict__ score, int 
 
 // Batched: grid T, token x at position *posp + x0 + x: scores score + x ld_s, cells + x ld_c, n_cells + x (a slice of
 // the chunk's rows from row x0).
-MP_KERNEL void __launch_bounds__(1024) qw_select(const float* __restrict__ score, int ld_s, const int* __restrict__ posp, int topb, int bs,
+BT_KERNEL void __launch_bounds__(1024) qw_select(const float* __restrict__ score, int ld_s, const int* __restrict__ posp, int topb, int bs,
                                                        int* __restrict__ cells, int ld_c, int* __restrict__ n_cells, int x0, int wrap) {
     const int x = blockIdx.x;
     qsa_select(score + (size_t)x * ld_s, *posp + x0 + x, topb, bs, cells + (size_t)x * ld_c, n_cells + x, 0, wrap);
@@ -209,7 +209,7 @@ MP_KERNEL void __launch_bounds__(1024) qw_select(const float* __restrict__ score
 
 // Before qw_idx_store, for taking drafts back: the ring after each of the first ns tokens, slots [ns][bs][hd]. Grid
 // (ns, bs), hd threads.
-MP_KERNEL void qw_ring_slots(const float* __restrict__ kr, const float* __restrict__ kraw, float* __restrict__ slots, const int* __restrict__ posp, int bs,
+BT_KERNEL void qw_ring_slots(const float* __restrict__ kr, const float* __restrict__ kraw, float* __restrict__ slots, const int* __restrict__ posp, int bs,
                              int hd) {
     const int t = blockIdx.x, k = blockIdx.y, i = threadIdx.x, p0 = *posp, p = p0 + t;
     const int q = p - ((p - k) % bs + bs) % bs;  // the last position up to p in ring slot k
@@ -218,7 +218,7 @@ MP_KERNEL void qw_ring_slots(const float* __restrict__ kr, const float* __restri
 
 // The kernels for a stream and a position per row (rt, as in delta.cu). Each stream has ctx cells, and fstride floats of
 // the rope tables.
-MP_KERNEL void qw_norm_rope_rows(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y, int hd, const int* __restrict__ rt, int n_rot,
+BT_KERNEL void qw_norm_rope_rows(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y, int hd, const int* __restrict__ rt, int n_rot,
                                 const float* __restrict__ freq, int fstride, float eps) {
     extern __shared__ float tb[];
     const int i = threadIdx.x, r = blockIdx.y, pos = rt[2 * r + 1];
@@ -231,7 +231,7 @@ MP_KERNEL void qw_norm_rope_rows(const float* __restrict__ x, const float* __res
 }
 
 // Grid T: a row pools the block that its token completes, if it does.
-MP_KERNEL void qw_idx_pool_rows(const float* __restrict__ kr, const float* __restrict__ kraw, const float* __restrict__ w, float* __restrict__ kpool,
+BT_KERNEL void qw_idx_pool_rows(const float* __restrict__ kr, const float* __restrict__ kraw, const float* __restrict__ w, float* __restrict__ kpool,
                                const int* __restrict__ rt, int ctx, int bs, int hd, int n_rot, const float* __restrict__ freq, int fstride, float eps) {
     extern __shared__ float tb[];
     const int t = blockIdx.x, s = rt[2 * t], p = rt[2 * t + 1], i = threadIdx.x;
@@ -248,20 +248,20 @@ MP_KERNEL void qw_idx_pool_rows(const float* __restrict__ kr, const float* __res
 }
 
 // After qw_idx_pool_rows. Grid T, hd threads.
-MP_KERNEL void qw_idx_store_rows(const float* __restrict__ kr, float* __restrict__ kraw, const int* __restrict__ rt, int bs, int hd) {
+BT_KERNEL void qw_idx_store_rows(const float* __restrict__ kr, float* __restrict__ kraw, const int* __restrict__ rt, int bs, int hd) {
     const int t = blockIdx.x, s = rt[2 * t], p = rt[2 * t + 1];
     kraw[((size_t)s * bs + p % bs) * hd + threadIdx.x] = kr[(size_t)t * hd + threadIdx.x];
 }
 
 // Grid (blocks / 8, T).
-MP_KERNEL void qw_idx_score_rows(const float* __restrict__ qi, const float* __restrict__ kpool, float* __restrict__ score, const int* __restrict__ rt, int ctx,
+BT_KERNEL void qw_idx_score_rows(const float* __restrict__ qi, const float* __restrict__ kpool, float* __restrict__ score, const int* __restrict__ rt, int ctx,
                                 int bs, int n_ih, int hd, float scale, int ld) {
     const int y = blockIdx.y, s = rt[2 * y], pos = rt[2 * y + 1];
     idx_score(qi + (size_t)y * n_ih * hd, kpool + (size_t)s * (ctx / bs) * hd, score + (size_t)y * ld, pos, bs, n_ih, hd, scale);
 }
 
 // The cells are numbered over all streams. Grid T.
-MP_KERNEL void __launch_bounds__(1024) qw_select_rows(const float* __restrict__ score, int ld_s, const int* __restrict__ rt, int ctx, int topb, int bs,
+BT_KERNEL void __launch_bounds__(1024) qw_select_rows(const float* __restrict__ score, int ld_s, const int* __restrict__ rt, int ctx, int topb, int bs,
                                                          int* __restrict__ cells, int ld_c, int* __restrict__ n_cells) {
     const int x = blockIdx.x;
     qsa_select(score + (size_t)x * ld_s, rt[2 * x + 1], topb, bs, cells + (size_t)x * ld_c, n_cells + x, rt[2 * x] * ctx);

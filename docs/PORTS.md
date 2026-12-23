@@ -10,7 +10,7 @@ Machine: RTX 3090 (24 GB), Ryzen 9 5950X, 32 GB DDR4-3200, Windows 11.
 Qwen4-35B-A3B UD-IQ4_XS, greedy, q6 KV cache, context of 16384 tokens, December 2026. Downloads were running on another
 drive at the same time, for both engines.
 
-| | FlashQwen | Monopoly |
+| | FlashQwen | Beetle |
 |---|---|---|
 | Prompt of 2048 tokens, without the drafting head | 4851, 4908 tok/s | 4912, 4926 tok/s |
 | Prompt of 8192 tokens, without the drafting head | 3608, 3597 tok/s | 3609, 3615 tok/s |
@@ -35,7 +35,7 @@ What is different on purpose:
 - Experts on the CPU work together with parallel requests and with drafting.
 - If Windows does not let the experts in RAM be pinned, they are copied from ordinary memory. FlashQwen stops there.
 
-What FlashQwen cannot do is read the experts from the disk while it runs. Monopoly does so when they fit neither in VRAM
+What FlashQwen cannot do is read the experts from the disk while it runs. Beetle does so when they fit neither in VRAM
 nor in RAM. A prompt of 2711 tokens and 200 tokens written without drafts, with an NVMe drive, the experts used most
 loaded at the start, and at most so much VRAM:
 
@@ -63,7 +63,7 @@ December 2026. The first four rows are with the same peak VRAM (20.0 GiB, the de
 experts, a context of 8448 tokens and the hot experts loaded before the start. The last two are what each engine does
 with its default settings.
 
-| | GLM-SSD | Monopoly |
+| | GLM-SSD | Beetle |
 |---|---|---|
 | Prompt of 512 tokens | 40.9, 41.0 tok/s | 40.9 tok/s |
 | Prompt of 2048 tokens | 125.4 tok/s | 125.3 tok/s |
@@ -93,7 +93,7 @@ Not ported: conversations saved to disk, and unloading the model when the server
 
 Inkling-2-Mini UD-Q4_K_XL (16.4 GiB, whole in VRAM), greedy, q6 KV cache, December 2026.
 
-| | InklingEngine | Monopoly |
+| | InklingEngine | Beetle |
 |---|---|---|
 | Text of 5344 tokens as the prompt | 4157 tok/s | 3841 tok/s |
 | 200 tokens written after it | 121.1 tok/s | 118.9 tok/s |
@@ -106,7 +106,7 @@ Inkling-2-Mini UD-Q4_K_XL (16.4 GiB, whole in VRAM), greedy, q6 KV cache, Decemb
 
 With the experts of some layers in RAM, computed by a Ryzen 9 5950X with DDR4-3200:
 
-| | InklingEngine | Monopoly |
+| | InklingEngine | Beetle |
 |---|---|---|
 | 4 layers in RAM (4.0 GiB): 128 tokens | 63.9 tok/s | 64.0 tok/s |
 | 14 layers in RAM (9.4 GiB): 128 tokens | 32.8 tok/s | 32.9 tok/s |
@@ -119,7 +119,7 @@ With the experts of some layers in RAM, computed by a Ryzen 9 5950X with DDR4-32
 
 With a drafter, 3 guesses in each pass:
 
-| | InklingEngine | Monopoly |
+| | InklingEngine | Beetle |
 |---|---|---|
 | DFlash2: 128 tokens of code | 156 tok/s | 156 tok/s |
 | DSpark: 128 tokens of code | 182 tok/s | 177 tok/s |
@@ -132,7 +132,7 @@ With a drafter, 3 guesses in each pass:
   tokens are as good as equal, and then both engines leave it at the same place for the same other text.
 - **Formats:** all 13 quantizations tried, from IQ1_S to Q5_K, write the same 128 tokens in both engines.
 - **KV cache:** f16, q8, q5, q4, q8 keys with q4 values and the reverse: the same 200 tokens in both engines.
-- **7 guesses in each pass,** 300 tokens: 141.3 tok/s with InklingEngine and 136 with Monopoly. Each repeats itself
+- **7 guesses in each pass,** 300 tokens: 141.3 tok/s with InklingEngine and 136 with Beetle. Each repeats itself
   exactly, but they leave the text without a drafter at different near-ties, so they don't write the same text.
 - **VRAM limits:** with `--vram 14` and `--vram 18` the peak stayed 0.9 to 1.3 GiB below the limit, with and without a
   drafter. A drafter that moves layers to the CPU costs more than it gains (93 against 99 tok/s at 18 GiB), so it is
@@ -140,33 +140,33 @@ With a drafter, 3 guesses in each pass:
 - **Images:** the encoder's output for a test image is the same to the last digit printed. A picture of 2560 x 2560
   pixels takes 655 ms, 729 ms in InklingEngine.
   Through the server, six requests with one or two pictures, a follow-up question and `reasoning_effort: none` get the
-  same answers from both engines when neither drafts. Monopoly also drafts in conversations with pictures, which
+  same answers from both engines when neither drafts. Beetle also drafts in conversations with pictures, which
   InklingEngine does not: 130 to 180 tok/s instead of 125.
 - **Linux** writes the same 200 tokens as Windows to the last character, with DFlash2 at 173 tok/s and with `--vram 14`,
   which keeps 5 layers in RAM.
 - **Several requests** at once write what each writes alone, also with a drafter, an adapter and 4 layers on the CPU
   together. The one exception found was a choice between two tokens 0.07 apart.
-- **Without reasoning** (`none`, or a closed budget) and without tools to call, Monopoly opens the answer for the model.
+- **Without reasoning** (`none`, or a closed budget) and without tools to call, Beetle opens the answer for the model.
   InklingEngine leaves that to the model, which may then write its thoughts, unseen, where a tool's name would stand.
 
 Training, 8 examples in each step, rank 16:
 
-| | InklingEngine | Monopoly |
+| | InklingEngine | Beetle |
 |---|---|---|
 | Conversations of about 600 tokens | 536 tok/s, 20.0 GiB | 534 tok/s, 18.9 GiB |
 | Tweets of about 90 tokens | 175 tok/s, 19.2 GiB | 175 tok/s, 18.1 GiB |
 
 - **Adapter:** after 6 steps on conversations it was the same to the last bit. The tweets came out as close to
-  InklingEngine's as two runs of InklingEngine are to each other. Monopoly's runs are now all the same: InklingEngine
+  InklingEngine's as two runs of InklingEngine are to each other. Beetle's runs are now all the same: InklingEngine
   adds up the size of the gradient in an order that changes from run to run.
 
 ## DeepSeek V4 Flash, against DeepSeek-SSD (its only commit, 1f09840)
 
 DeepSeek-V4-Flash IQ2XXS (80.8 GiB) on an NVMe drive that reads 6.5 GB/s, greedy, 64 tokens written, December 2026.
-Both engines get the same memory for experts. Monopoly needs at least 0.16 GiB of RAM for them, so in the first two rows
+Both engines get the same memory for experts. Beetle needs at least 0.16 GiB of RAM for them, so in the first two rows
 it has 0.2 GiB where DeepSeek-SSD has none.
 
-| Experts in VRAM + RAM | | DeepSeek-SSD | Monopoly |
+| Experts in VRAM + RAM | | DeepSeek-SSD | Beetle |
 |---|---|---|---|
 | 4 GiB, prompt of 87 tokens | prompt | 7.6 tok/s | 10.1 tok/s |
 | | decoding | 4.2 tok/s | 4.1 tok/s |
@@ -181,7 +181,7 @@ it has 0.2 GiB where DeepSeek-SSD has none.
 | | decoding | 6.7 tok/s | 7.2 tok/s |
 | | peak VRAM | 23.0 GiB | 22.4 GiB |
 
-Without any options Monopoly takes 13.9 GiB of VRAM and 12.4 GiB of RAM for experts here and writes 7.5 tok/s.
+Without any options Beetle takes 13.9 GiB of VRAM and 12.4 GiB of RAM for experts here and writes 7.5 tok/s.
 
 - **Tokens:** the same text as DeepSeek-SSD for a short question, for code and after a prompt of 3224 tokens.
 - **Logits:** identical to the last bit, on Windows, where the two were compared.
@@ -210,7 +210,7 @@ This family comes from no other engine. It is compared with llama.cpp b13638: a 
 December 2026. When it writes, the card is at its limit of 390 W. llama.cpp reads the prompt with `-ub 1024 -fa 1`, and its
 drafts are 4 per pass, which is its fastest.
 
-| | llama.cpp | Monopoly |
+| | llama.cpp | Beetle |
 |---|---|---|
 | Prompt of 4096 tokens | 1575 tok/s | 1405 tok/s |
 | Writing, mean of eight chat prompts, without drafts | 41.2 tok/s | 42.6 tok/s |
@@ -240,7 +240,7 @@ The automatic context has 135168 tokens on this card, or 102400 with the image e
 With the feed-forward blocks of 24 of the 64 layers in RAM, a context of 8192 tokens, and llama.cpp with the same tensors
 in RAM (`-ot`):
 
-| | llama.cpp | Monopoly |
+| | llama.cpp | Beetle |
 |---|---|---|
 | Prompt of 512 tokens | 547 tok/s | 1077 to 1131 tok/s |
 | Prompt of 4096 tokens | 658 tok/s | 1215 tok/s |
@@ -260,20 +260,20 @@ most likely token is the same as in llama.cpp with the same adapter after 39 of 
 Compared in the same way: both 30B models at UD-Q4_K_XL, greedy, December 2026, each with its drafter from the same
 repository in both programs, a DFlash2 at Q4_K_M for 1.5 and a DFlash for 1.0.
 
-| Muse Glimmer 1.5 | llama.cpp | Monopoly |
+| Muse Glimmer 1.5 | llama.cpp | Beetle |
 |---|---|---|
 | Prompt of 4096 tokens | 1601 tok/s | 1574 tok/s |
 | Writing, mean of eight chat prompts, without drafts | 45.0 tok/s | 47.1 tok/s |
 | The same with drafts | 110.5 tok/s (7 per pass), 108.6 (15) | 101.3 tok/s |
 
-| Muse Glimmer 1.0 | llama.cpp | Monopoly |
+| Muse Glimmer 1.0 | llama.cpp | Beetle |
 |---|---|---|
 | Writing without drafts | 42.7 tok/s | 46.0 tok/s |
 | Mean of the eight prompts, with drafts | 109 tok/s (7), 112 (15) | 103 tok/s |
 
-Monopoly chooses between 7 and 15 drafts by itself; the numbers for llama.cpp are with one or the other set by hand. The
+Beetle chooses between 7 and 15 drafts by itself; the numbers for llama.cpp are with one or the other set by hand. The
 texts are not the same in both, and how much of them can be guessed differs: a pass with 15 drafts takes 41.5 ms in
-Monopoly and 40.6 in llama.cpp.
+Beetle and 40.6 in llama.cpp.
 
 - **Logits:** the most likely token is the same after all 24 tokens that were compared, also after 2700 tokens, where the
   windows of most layers have moved on. With 1.0 it is after all 40, with a KL divergence of 0.0012 on average.
@@ -281,7 +281,7 @@ Monopoly and 40.6 in llama.cpp.
   invoice's number and total are read right. A picture and 300 tokens take 4.1 s, and 8.5 s in llama.cpp, which had no
   drafter in that comparison. With 1.0 it is 4.9 s and 8.6 s.
 - **Prompts:** 18 conversations are written as the template in the file writes them. The template of 1.0 leaves out what the
-  model wrote before a call; Monopoly keeps it.
+  model wrote before a call; Beetle keeps it.
 - **Adapters:** one for all 416 matrices of the layers, of rank 16, makes prompts 6% and writing 5% slower.
 
 The automatic context has 786432 tokens with the drafter, and 143360 with the image encoder in VRAM too. For more, the
@@ -292,7 +292,7 @@ encoder stays in RAM.
 Compared in the same way, greedy, December 2026. All of the model is in VRAM. Prompts have 4096 tokens, and llama.cpp reads them
 with `-ub 1024 -fa 1`. Writing is the mean of eight chat prompts with 300 tokens each.
 
-| | Prompt, llama.cpp | Monopoly | Writing, llama.cpp | Monopoly |
+| | Prompt, llama.cpp | Beetle | Writing, llama.cpp | Beetle |
 |---|---|---|---|---|
 | LFM2-1.2B, Q4_K_M | 30,600 tok/s | 29,500 tok/s | 626 tok/s | 784 tok/s |
 | LFM3-1.7B, Q8_0 | 20,700 tok/s | 18,300 tok/s | 251 tok/s | 328 tok/s |
@@ -303,7 +303,7 @@ With `--chunk 2048` LFM3 reads 20,200 tok/s.
 
 Liquid AI's DFlash2 drafters for LFM3-1.7B and LFM3-VL-2B, at Q8_0, with the same eight chat prompts:
 
-| | llama.cpp, without | with 7 drafts | Monopoly, without | with 7 or 15, as it chooses |
+| | llama.cpp, without | with 7 drafts | Beetle, without | with 7 or 15, as it chooses |
 |---|--:|--:|--:|--:|
 | LFM3-1.7B, Q8_0 | 251 tok/s | 329 tok/s | 328 tok/s | 541 tok/s |
 | LFM3-VL-2B, Q8_0 | 253 tok/s | 298 tok/s | 332 tok/s | 481 tok/s |
@@ -314,7 +314,7 @@ eight comparisons. Both programs check one series of guesses; Liquid AI's own pr
 accepts more. The DSpark drafters, which are meant for slower devices, are not supported for LFM3.
 
 With the experts of 20 of the 24B's 40 layers in RAM, llama.cpp reads 4096 tokens at 861 tok/s and writes 50 to 51 tok/s, and
-Monopoly 3270 to 3310 and 57 to 60 tok/s.
+Beetle 3270 to 3310 and 57 to 60 tok/s.
 
 - **Logits:** the most likely token is the same after all 40 tokens that were compared with LFM2-1.2B, and after 39 with
   LFM3-1.7B; the KL divergence is 0.003 and 0.007 on average. With experts, a small difference can choose another expert,
@@ -323,14 +323,14 @@ Monopoly 3270 to 3310 and 57 to 60 tok/s.
 - **Images:** prompts have the same number of tokens. LFM2.5-VL-3B and LFM3-VL-2B answer 33 of 40 short questions about two
   pictures word for word the same, and the others in other words.
 - **Prompts:** 18 conversations for LFM3 and 9 for each of the 8B, the 24B and LFM2.5-VL-3B are written as the templates in the
-  files write them. The template of LFM2.5-1.2B-Instruct leaves out the calls a model has made; Monopoly writes them.
+  files write them. The template of LFM2.5-1.2B-Instruct leaves out the calls a model has made; Beetle writes them.
 - **Tools:** calls, forced calls, JSON of a schema and three requests at once were tried through the server with LFM2-1.2B,
   LFM3-1.7B, LFM2.5-VL-3B, the 8B and the 24B.
 
 **The decision models**, both at Q8_0. The time is that of a whole request that is new to the server; for d1-2B, the best of
 three. For d1-3B llama.cpp had `-np 4 --kv-unified`, with which it too reads only once what several questions share:
 
-| | Tokens | llama.cpp | Monopoly |
+| | Tokens | llama.cpp | Beetle |
 |---|---|---|---|
 | d1-2B, one question | | 12.9 ms | 9.7 ms |
 | d1-2B, 20 questions | | 47.6 ms | 38.4 ms |
@@ -347,7 +347,7 @@ number was three steps of 0.5 away.
 
 The two that hear, at Q8_0 with an encoder in F16, the best of three:
 
-| | Tokens | llama.cpp | Monopoly |
+| | Tokens | llama.cpp | Beetle |
 |---|---|---|---|
 | d1-Omni-2B, one question | | 10.6 ms | 9.9 ms |
 | d1-Omni-2B, 20 questions | | 44.5 ms | 36.9 ms |
@@ -367,7 +367,7 @@ All prompts have the same number of tokens as in llama.cpp. Over 26 requests the
 why many short ones take longer.
 
 If a client's text has the name of a control token in it, such as `<|im_end|>`, llama.cpp gives d1-3B the token itself.
-Monopoly gives it the characters, as everywhere, and the answers can differ then.
+Beetle gives it the characters, as everywhere, and the answers can differ then.
 
 ## Gemma 4, against llama.cpp
 
@@ -376,7 +376,7 @@ Prompts have 4096 tokens, and llama.cpp reads them with `-ub 1024`, which is fas
 of eight chat prompts with 300 tokens each. llama.cpp's drafts are 3 or 7 per pass, whichever is faster: 7 with
 E4B, and 3 with the others.
 
-| | Prompt, llama.cpp | Monopoly | Writing, llama.cpp | Monopoly | With drafts, llama.cpp | Monopoly |
+| | Prompt, llama.cpp | Beetle | Writing, llama.cpp | Beetle | With drafts, llama.cpp | Beetle |
 |---|---|---|---|---|---|---|
 | E2B | 23,750 tok/s | 28,500 tok/s | 213 tok/s | 256 tok/s | 240 tok/s | 301 tok/s |
 | E4B | 10,000 tok/s | 11,000 tok/s | 124 tok/s | 162 tok/s | 209 tok/s | 251 tok/s |
@@ -384,7 +384,7 @@ E4B, and 3 with the others.
 | 26B-A4B | 4,590 tok/s | 5,590 tok/s | 121 tok/s | 156 tok/s | 169 tok/s | 233 tok/s |
 | 31B | 945 tok/s | 1,060 tok/s | 34.5 tok/s | 37.3 tok/s | 73.7 tok/s | 88.4 tok/s |
 
-With the experts of 24 of the 26B's 30 layers in RAM, llama.cpp writes 31.5 tok/s, or 39.5 with drafts, and Monopoly 39.8,
+With the experts of 24 of the 26B's 30 layers in RAM, llama.cpp writes 31.5 tok/s, or 39.5 with drafts, and Beetle 39.8,
 without drafts, which do not pay there (three of the prompts, 100 tokens each). The 31B with 48 of its 60 layers in RAM writes 3.6 tok/s, which is what the RAM
 gives.
 
@@ -410,17 +410,17 @@ encoder visits the GPU from RAM.
 
 Compared in December 2026 with Unsloth's files of NemoChonk Nano 95B A7B. None fits in 24 GB of VRAM. llama.cpp has as
 many layers in VRAM as fit (`-ncmoe`) and the other experts in RAM, which it reads from the file again when RAM is short;
-Monopoly keeps the experts of 6 layers in RAM for the CPU with the smallest file, and streams those of the other two from
+Beetle keeps the experts of 6 layers in RAM for the CPU with the smallest file, and streams those of the other two from
 the SSD. About 20 GB of RAM were free. The prompt has 6000 tokens, and llama.cpp reads it with `-ub 2048`. Writing is the
 mean of three chat prompts with 200 tokens each, through the servers, after both have written before.
 
-| | Prompt, llama.cpp | Monopoly | Writing, llama.cpp | Monopoly | Loss |
+| | Prompt, llama.cpp | Beetle | Writing, llama.cpp | Beetle | Loss |
 |---|---|---|---|---|---|
 | UD-IQ2_XXS, 27 GB | 1,700 tok/s | 2,250 tok/s | 61 tok/s | 97 tok/s | 2.10 |
 | UD-IQ3_XXS, 41 GB | 870 tok/s | 1,070 tok/s | 31 tok/s | 52 tok/s | 2.00 |
 | UD-Q4_K_XL, 53 GB | about 55 tok/s | 870 tok/s | 24 tok/s | 32 tok/s | 1.99 |
 
-The loss is that of `monopoly dev loss` over 4000 tokens of this project's texts and code; lower is better. With the 53 GB
+The loss is that of `beetle dev loss` over 4000 tokens of this project's texts and code; lower is better. With the 53 GB
 file packed (45 GB more on the SSD), prompts of 2048 and 8192 tokens go from 630 and 910 to 930 and 1,100 tok/s, and
 writing gets 7 to 10% faster. Drafts do not pay: with 27 GB it writes 60 to 73 tok/s with them.
 
@@ -458,7 +458,7 @@ the MP3, which each program converts to 16,000 samples a second in its own way.
 Compared in December 2026 with LFM3-Audio and LFM3-Omni. A moment of speech lasts 80 ms and has 12 codes, from which a second
 network makes the sound.
 
-- **Codes:** from the same 71 outputs of the model, choosing the best code each time and in the same order, Monopoly chooses the
+- **Codes:** from the same 71 outputs of the model, choosing the best code each time and in the same order, Beetle chooses the
   codes that llama.cpp chooses on the CPU, but for 1 to 3 of 852 that are exact ties. The samples differ by 0.15 to 0.5%.
 - **Speed:** LFM3-Audio reads aloud at 4.8 ms for a moment, 17 times as fast as it is spoken. llama-server takes 7.7 ms,
   10 times. LFM2.5-Audio takes about 4.6 ms. Streamed by the server, the first sound comes about 9 ms after the request.
@@ -469,7 +469,7 @@ network makes the sound.
 
 ## Videos, against llama.cpp
 
-Compared in December 2026 on films of 10 to 60 seconds. Both programs let FFmpeg decode them. Monopoly only takes the frames
+Compared in December 2026 on films of 10 to 60 seconds. Both programs let FFmpeg decode them. Beetle only takes the frames
 that the model looks at out of it, and prepares them on all cores.
 
 | | Frames, at most | Of a film of 10 s, 720 x 358 | Difference |
@@ -483,7 +483,7 @@ that the model looks at out of it, and prepares them on all cores.
 
 - **Difference:** of the embeddings from llama.cpp's, relative to their size, for frames that need no resizing but Muse's.
   LFM3's and Muse 1.5's are compared with llama.cpp on the CPU, from which its own ones on the GPU are 1.6% and 10% away. Where
-  frames are resized the difference grows to 5%, as FFmpeg does that for llama.cpp, and Monopoly does it as Pillow does.
+  frames are resized the difference grows to 5%, as FFmpeg does that for llama.cpp, and Beetle does it as Pillow does.
 - **Prompts** have the same tokens as llama.cpp's, times included, for LFM3, Qwen and Muse, and the models tell the same story.
   LFM3-Omni hears the speech in a film word for word alike. d1-2B and d1-Omni-2B give the same answers, their probabilities
   within 0.03, in 0.5 s instead of 0.67 s.

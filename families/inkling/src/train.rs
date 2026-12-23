@@ -10,9 +10,9 @@ mod order;
 mod room;
 
 use anyhow::{Result, bail, ensure};
-use monopoly_core::{Gguf, Header};
-use monopoly_cuda::{DevBuf, Gpu, Limits, args};
-use monopoly_runtime::{Adapter, Pair, Place, Sequence};
+use beetle_core::{Gguf, Header};
+use beetle_cuda::{DevBuf, Gpu, Limits, args};
+use beetle_runtime::{Adapter, Pair, Place, Sequence};
 
 use self::order::Order;
 use self::room::{F32, Room, STEP};
@@ -188,7 +188,7 @@ impl Trainer {
     }
 }
 
-impl monopoly_runtime::Trainer for Trainer {
+impl beetle_runtime::Trainer for Trainer {
     fn pairs(&self) -> &[Pair] {
         &self.adapter.pairs
     }
@@ -240,7 +240,7 @@ impl monopoly_runtime::Trainer for Trainer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use monopoly_runtime::Trainer as _;
+    use beetle_runtime::Trainer as _;
 
     /// Training twice from the same values gives the same losses and the same adapter, to the last bit.
     #[test]

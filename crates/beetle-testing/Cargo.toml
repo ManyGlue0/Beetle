@@ -1,0 +1,15 @@
+[package]
+name = "beetle-testing"
+description = "Small models with random weights, for the families' tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+beetle-core.workspace = true
+beetle-engine.workspace = true
+beetle-runtime.workspace = true
+beetle-store.workspace = true
+half.workspace = true

@@ -1,10 +1,10 @@
 //! Model hyperparameters from the GGUF metadata (`muse-glimmer.*`), checked against what the kernels can run.
 
 use anyhow::{Context, Result, ensure};
-use monopoly_core::{Header, Value};
-use monopoly_cuda::attention::Heads;
-use monopoly_cuda::kv::KvFormats;
-use monopoly_engine::{Memory, Rope, Shape, Soften};
+use beetle_core::{Header, Value};
+use beetle_cuda::attention::Heads;
+use beetle_cuda::kv::KvFormats;
+use beetle_engine::{Memory, Rope, Shape, Soften};
 
 /// `general.architecture` of the family.
 pub const ARCHITECTURE: &str = "muse-glimmer";
@@ -25,7 +25,7 @@ pub struct Config {
     pub logit_cap: f32,
 }
 
-impl monopoly_engine::Config for Config {
+impl beetle_engine::Config for Config {
     fn from_gguf(g: &Header) -> Result<Self> {
         let arch = g.arch()?;
         ensure!(arch == ARCHITECTURE, "a `{arch}` model is not a Muse Glimmer (`{ARCHITECTURE}`) model");

@@ -5,10 +5,10 @@
 //! that each expert is read from the disk once.
 
 use anyhow::{Result, ensure};
-use monopoly_core::{Gguf, codecs};
-use monopoly_cuda::{Gpu, PerStream};
-use monopoly_cuda::ops::{Rows, Weights as Matrix};
-use monopoly_store::{Fetch, Store};
+use beetle_core::{Gguf, codecs};
+use beetle_cuda::{Gpu, PerStream};
+use beetle_cuda::ops::{Rows, Weights as Matrix};
+use beetle_store::{Fetch, Store};
 
 use crate::config::{Config, DELTA};
 use crate::ops::{self, BATCH, BATCH_TOKENS, Experts, HYPER, LATENT, MIX, NOWHERE, SHORT, Save};

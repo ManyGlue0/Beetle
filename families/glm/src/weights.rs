@@ -4,9 +4,9 @@
 use std::cell::{Cell, RefCell};
 
 use anyhow::{Context, Result, ensure};
-use monopoly_core::{Gguf, TensorInfo, codecs};
-use monopoly_cuda::ops::{PAD, Weights as Matrix};
-use monopoly_cuda::{DevBuf, Gpu};
+use beetle_core::{Gguf, TensorInfo, codecs};
+use beetle_cuda::ops::{PAD, Weights as Matrix};
+use beetle_cuda::{DevBuf, Gpu};
 
 use crate::config::{Config, DELTA, SMALL};
 use crate::ops::{self, ExpertShape, HYPER, LATENT, MIX};

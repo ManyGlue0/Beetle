@@ -10,8 +10,8 @@ Needs Rust, Python 3.11 and the CUDA toolkit 12.9 on both systems. For Linux, WS
 2. Build the programs. This compiles the kernels for seven architectures, which takes a while the first time:
 
    ```
-   python tools/build.py                              # Windows: target/portable/dist/monopoly.exe
-   python3 tools/build.py ~/monopoly-portable         # Linux: ~/monopoly-portable/dist/monopoly
+   python tools/build.py                              # Windows: target/portable/dist/beetle.exe
+   python3 tools/build.py ~/beetle-portable         # Linux: ~/beetle-portable/dist/beetle
    ```
 
    It fails if the program still contains a path of your machine.
@@ -21,27 +21,27 @@ Needs Rust, Python 3.11 and the CUDA toolkit 12.9 on both systems. For Linux, WS
    compiles them:
 
    ```
-   MONOPOLY_CUDA_ARCHS=75 MONOPOLY_COMPUTE_CAPABILITY=7.5 cargo test --release --target-dir target/rtx20 --no-fail-fast
+   BEETLE_CUDA_ARCHS=75 BEETLE_COMPUTE_CAPABILITY=7.5 cargo test --release --target-dir target/rtx20 --no-fail-fast
    ```
 4. Pack them, with the licenses of all crates in them:
 
    ```
    python tools/third_party.py
-   python tools/package.py target/portable/dist/monopoly.exe windows-x64
-   python3 tools/package.py ~/monopoly-portable/dist/monopoly linux-x64
+   python tools/package.py target/portable/dist/beetle.exe windows-x64
+   python3 tools/package.py ~/beetle-portable/dist/beetle linux-x64
    ```
 
-5. Try the installers with these files before anyone else does. They take another address from `MONOPOLY_RELEASES`, and
-   another folder, without changing your PATH, from `MONOPOLY_INSTALL`:
+5. Try the installers with these files before anyone else does. They take another address from `BEETLE_RELEASES`, and
+   another folder, without changing your PATH, from `BEETLE_INSTALL`:
 
    ```
    mkdir -p /tmp/releases/latest && cp -r target/dist /tmp/releases/latest/download
    python3 -m http.server 8000 --bind 127.0.0.1 --directory /tmp/releases &
-   MONOPOLY_RELEASES=http://127.0.0.1:8000 MONOPOLY_INSTALL=/tmp/monopoly sh install.sh
+   BEETLE_RELEASES=http://127.0.0.1:8000 BEETLE_INSTALL=/tmp/beetle sh install.sh
    ```
 
 6. Tag the commit (`v0.1.0`) and publish all four files of `target/dist`:
 
    ```
-   gh release create v0.1.0 target/dist/* --title "Monopoly 0.1.0" --notes-file NOTES.md
+   gh release create v0.1.0 target/dist/* --title "Beetle 0.1.0" --notes-file NOTES.md
    ```

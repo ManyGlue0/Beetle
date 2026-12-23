@@ -76,7 +76,7 @@ mod tests {
     use super::*;
 
     fn write(name: &str, header: &str, data: &[u8]) -> PathBuf {
-        let path = std::env::temp_dir().join(format!("monopoly-{}-{name}.safetensors", std::process::id()));
+        let path = std::env::temp_dir().join(format!("beetle-{}-{name}.safetensors", std::process::id()));
         let bytes = [&(header.len() as u64).to_le_bytes(), header.as_bytes(), data].concat();
         std::fs::write(&path, bytes).unwrap();
         path

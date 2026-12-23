@@ -4,9 +4,9 @@
 use std::path::Path;
 
 use anyhow::Result;
-use monopoly_cuda::ops::Rows;
-use monopoly_cuda::{DevBuf, Gpu, Param, args};
-use monopoly_runtime::Row;
+use beetle_cuda::ops::Rows;
+use beetle_cuda::{DevBuf, Gpu, Param, args};
+use beetle_runtime::Row;
 
 use crate::chunk::{Chunk, FEW, History};
 use crate::config::{Config, KV, WIDTH};

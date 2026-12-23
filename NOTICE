@@ -1,8 +1,8 @@
-Monopoly
-Copyright (c) 2026 The Monopoly authors
+Beetle
+Copyright (c) 2026 The Beetle authors
 Licensed under the MIT License (see LICENSE).
 
-Monopoly is built from these engines, all under the MIT License (https://github.com/ManyGlue0):
+Beetle is built from these engines, all under the MIT License (https://github.com/ManyGlue0):
    FlashQwen       Copyright (c) 2026 The FlashQwen authors
    InklingEngine   Copyright (c) 2026 The InklingEngine authors
    GLM-SSD         Copyright (c) 2026 ManyGlue0
@@ -19,8 +19,8 @@ Symphonia (https://github.com/pdeljanov/Symphonia), which decodes sounds, is one
    at https://crates.io/crates/symphonia.
 
 ggml / llama.cpp (https://github.com/ggml-org/llama.cpp)
-   The codebook tables of the IQ quantization formats (crates/monopoly-core/src/codec_tables.rs and
-   crates/monopoly-cuda/kernels/codec_tables.cuh) are data from ggml's ggml-common.h. The block layouts and the
+   The codebook tables of the IQ quantization formats (crates/beetle-core/src/codec_tables.rs and
+   crates/beetle-cuda/kernels/codec_tables.cuh) are data from ggml's ggml-common.h. The block layouts and the
    decoding arithmetic follow ggml, and the pre-tokenizer patterns follow llama.cpp. Its license:
 
    MIT License

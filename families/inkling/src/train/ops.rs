@@ -1,7 +1,7 @@
 //! The operations that training is made of, on rows of `self.t` tokens.
 
 use anyhow::{Result, ensure};
-use monopoly_cuda::args;
+use beetle_cuda::args;
 
 use super::Trainer;
 use super::room::{F32, PARTS_FEW, tiles};

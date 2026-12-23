@@ -1,0 +1,16 @@
+[package]
+name = "beetle-runtime"
+description = "What Beetle's families implement, and what is built on that"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+beetle-core.workspace = true
+beetle-cuda.workspace = true
+image.workspace = true
+serde_json.workspace = true
+symphonia.workspace = true

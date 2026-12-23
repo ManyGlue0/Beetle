@@ -11,10 +11,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use monopoly_core::codecs;
-use monopoly_cpu::{Exchange, Experts, Gating, Pool, Projection, Rows};
-use monopoly_cuda::ops::{Matrix, PAD, Q8, Weights};
-use monopoly_cuda::{DevBuf, Gpu, HostBuf, HostFn, SideCopy};
+use beetle_core::codecs;
+use beetle_cpu::{Exchange, Experts, Gating, Pool, Projection, Rows};
+use beetle_cuda::ops::{Matrix, PAD, Q8, Weights};
+use beetle_cuda::{DevBuf, Gpu, HostBuf, HostFn, SideCopy};
 
 use crate::config::Config;
 use crate::weights::Moe;
@@ -85,7 +85,7 @@ pub fn room(bytes: usize, n: usize) -> usize {
 
 pub struct Offload {
     /// By layer; the closures that compute them share the memory.
-    layers: Vec<Option<(Arc<Packed>, monopoly_cpu::Layer)>>,
+    layers: Vec<Option<(Arc<Packed>, beetle_cpu::Layer)>>,
     resident: usize,
     /// The buffer on the GPU, and whose experts are in it.
     buffer: DevBuf,
@@ -117,7 +117,7 @@ impl Offload {
                 _ => unreachable!("gate and up are one or two matrices"),
             };
             let down = projection(&moe.down, cfg.n_embd);
-            let layer = monopoly_cpu::Layer { gate: Some(gate), up, down, factors: [Vec::new(), Vec::new()] };
+            let layer = beetle_cpu::Layer { gate: Some(gate), up, down, factors: [Vec::new(), Vec::new()] };
             (Arc::new(packed), layer)
         };
         let homes = std::mem::take(&mut weights.homes).into_iter().zip(&weights.layers);
@@ -128,7 +128,7 @@ impl Offload {
         let layers: Vec<_> = homes.map(of).collect();
         let resident = layers.iter().rposition(Option::is_some).context("no layer has its experts in RAM")?;
         let experts = Arc::new(Experts {
-            pool: Arc::new(Pool::new(monopoly_cpu::threads())),
+            pool: Arc::new(Pool::new(beetle_cpu::threads())),
             d: cfg.n_embd,
             hidden: ff,
             n_expert: cfg.n_expert,

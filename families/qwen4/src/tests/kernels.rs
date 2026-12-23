@@ -1,4 +1,4 @@
-use monopoly_cuda::{DevBuf, Gpu, Limits, args};
+use beetle_cuda::{DevBuf, Gpu, Limits, args};
 
 use super::{close, noise};
 
@@ -65,7 +65,7 @@ fn routing() {
         close("router", &read(&gpu, &y), &logits, 1e-5);
         check("one token");
         let q: Vec<i8> = gpu.read(xq.ptr, d).unwrap();
-        let off = monopoly_core::codecs::quant_q8_1(&x).0.iter().zip(&q).map(|(a, b)| (a - b).abs()).max();
+        let off = beetle_core::codecs::quant_q8_1(&x).0.iter().zip(&q).map(|(a, b)| (a - b).abs()).max();
         assert!(off <= Some(1));
     }
     gpu.launch("qw_route", 1, 32, args![y.ptr, n, ids.ptr, weights.ptr, e, u]).unwrap();

@@ -4,7 +4,7 @@
 // The head's input rows, token b of grid.x: out[b][s] = [rms(e) * enorm ; (rms(H) * hnorm)[s]] for each of the HC
 // streams, e the token's embedding (D values) and H the HC D streams after the token before (one norm over all of it).
 // 1024 threads.
-MP_KERNEL void __launch_bounds__(1024) qw_head_input(const float* __restrict__ e, const float* __restrict__ H, const float* __restrict__ enorm,
+BT_KERNEL void __launch_bounds__(1024) qw_head_input(const float* __restrict__ e, const float* __restrict__ H, const float* __restrict__ enorm,
                                                 const float* __restrict__ hnorm, float* __restrict__ out, int D, int HC, float eps) {
     const int n = HC * D;
     e += (size_t)blockIdx.x * D;
@@ -24,13 +24,13 @@ MP_KERNEL void __launch_bounds__(1024) qw_head_input(const float* __restrict__ e
 }
 
 // dst[0] = src[0] + add
-MP_KERNEL void qw_add_i32(const int* __restrict__ src, int add, int* __restrict__ dst) {
+BT_KERNEL void qw_add_i32(const int* __restrict__ src, int add, int* __restrict__ dst) {
     if (threadIdx.x == 0) dst[0] = src[0] + add;
 }
 
 // After the drafts: the tokens of the pass that checks them, tok[0..n] = {tok[t - 1], drafts[0..n)}, and the drafts to
 // pinned memory, host[0..n), then host[15] = 1 for the waiting CPU.
-MP_KERNEL void qw_draft_tokens(int* __restrict__ tok, int t, const int* __restrict__ drafts, int n, int* __restrict__ host) {
+BT_KERNEL void qw_draft_tokens(int* __restrict__ tok, int t, const int* __restrict__ drafts, int n, int* __restrict__ host) {
     if (threadIdx.x == 0) {
         tok[0] = tok[t - 1];
         for (int i = 0; i < n; i++) {

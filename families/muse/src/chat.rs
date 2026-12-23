@@ -19,13 +19,13 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
-use monopoly_core::{Header, Tokenizer};
-use monopoly_core::chat::{
+use beetle_core::{Header, Tokenizer};
+use beetle_core::chat::{
     Effort, Event, Marks, Message, Prompt, Role, ToolCall, Utf8Stream, in_call_order, python_json,
 };
-use monopoly_runtime::{AnswerParser, Block, ChatFormat, ImageReader, Markers, ParameterTypes};
-use monopoly_vision::{Reader, Viewer, Words};
-use monopoly_runtime::{parameter_types, parse_value};
+use beetle_runtime::{AnswerParser, Block, ChatFormat, ImageReader, Markers, ParameterTypes};
+use beetle_vision::{Reader, Viewer, Words};
+use beetle_runtime::{parameter_types, parse_value};
 use serde_json::{Map, Value};
 
 use crate::first;

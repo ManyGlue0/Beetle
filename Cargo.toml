@@ -6,34 +6,34 @@ members = ["crates/*", "families/*"]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/ManyGlue0/Monopoly"
+repository = "https://github.com/ManyGlue0/Beetle"
 publish = false
 
 [workspace.dependencies]
-monopoly-core = { path = "crates/monopoly-core" }
-monopoly-cpu = { path = "crates/monopoly-cpu" }
-monopoly-engine = { path = "crates/monopoly-engine" }
-monopoly-cuda = { path = "crates/monopoly-cuda" }
-monopoly-nvcc = { path = "crates/monopoly-nvcc" }
-monopoly-hub = { path = "crates/monopoly-hub" }
-monopoly-runtime = { path = "crates/monopoly-runtime" }
-monopoly-store = { path = "crates/monopoly-store" }
-monopoly-testing = { path = "crates/monopoly-testing" }
-monopoly-train = { path = "crates/monopoly-train" }
-monopoly-vision = { path = "crates/monopoly-vision" }
-monopoly-server = { path = "crates/monopoly-server" }
-monopoly-families = { path = "crates/monopoly-families" }
-monopoly-deepseek = { path = "families/deepseek" }
-monopoly-glm = { path = "families/glm" }
-monopoly-inkling = { path = "families/inkling" }
-monopoly-gemma = { path = "families/gemma" }
-monopoly-lfm = { path = "families/lfm" }
-monopoly-mistral = { path = "families/mistral" }
-monopoly-muse = { path = "families/muse" }
-monopoly-qwen35 = { path = "families/qwen35" }
-monopoly-qwen4 = { path = "families/qwen4" }
 anyhow = "1.0.104"
 base64 = "0.22"
+beetle-core = { path = "crates/beetle-core" }
+beetle-cpu = { path = "crates/beetle-cpu" }
+beetle-cuda = { path = "crates/beetle-cuda" }
+beetle-deepseek = { path = "families/deepseek" }
+beetle-engine = { path = "crates/beetle-engine" }
+beetle-families = { path = "crates/beetle-families" }
+beetle-gemma = { path = "families/gemma" }
+beetle-glm = { path = "families/glm" }
+beetle-hub = { path = "crates/beetle-hub" }
+beetle-inkling = { path = "families/inkling" }
+beetle-lfm = { path = "families/lfm" }
+beetle-mistral = { path = "families/mistral" }
+beetle-muse = { path = "families/muse" }
+beetle-nvcc = { path = "crates/beetle-nvcc" }
+beetle-qwen35 = { path = "families/qwen35" }
+beetle-qwen4 = { path = "families/qwen4" }
+beetle-runtime = { path = "crates/beetle-runtime" }
+beetle-server = { path = "crates/beetle-server" }
+beetle-store = { path = "crates/beetle-store" }
+beetle-testing = { path = "crates/beetle-testing" }
+beetle-train = { path = "crates/beetle-train" }
+beetle-vision = { path = "crates/beetle-vision" }
 clap = { version = "4", features = ["derive", "env"] }
 cudarc = { version = "0.19.10", default-features = false, features = [
     "std",

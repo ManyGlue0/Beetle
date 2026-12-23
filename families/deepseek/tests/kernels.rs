@@ -1,14 +1,14 @@
 //! The GPU kernels against the same computations on the CPU. These need an NVIDIA GPU.
 
+use beetle_core::codecs::{self, F16, IQ2_XXS, Q2_K, Q8_0};
+use beetle_cuda::{DevBuf, Gpu, Limits};
+use beetle_deepseek::ops::{self, *};
 use half::f16;
-use monopoly_core::codecs::{self, F16, IQ2_XXS, Q2_K, Q8_0};
-use monopoly_cuda::{DevBuf, Gpu, Limits};
-use monopoly_deepseek::ops::{self, *};
 
 const EPS: f32 = 1e-6;
 
 fn gpu() -> Gpu {
-    monopoly_deepseek::gpu(Limits::default()).unwrap()
+    beetle_deepseek::gpu(Limits::default()).unwrap()
 }
 
 fn noise(n: usize, mut seed: u64) -> Vec<f32> {

@@ -1,0 +1,27 @@
+[package]
+name = "beetle-cli"
+description = "The beetle program"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "beetle"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+beetle-core.workspace = true
+beetle-cuda.workspace = true
+beetle-families.workspace = true
+beetle-hub.workspace = true
+beetle-runtime.workspace = true
+beetle-server.workspace = true
+beetle-store.workspace = true
+beetle-train.workspace = true
+clap.workspace = true
+ctrlc.workspace = true
+serde_json.workspace = true

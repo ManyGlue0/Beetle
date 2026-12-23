@@ -14,7 +14,7 @@ __device__ __forceinline__ float hc_inv(const float* __restrict__ ssp, int s, in
 // Part 1a, grid (HC, D / 256), 256 threads, a value each. With y or ed set first the pending combine of the
 // previous block, h += y * 2 sigmoid(inject[s]) (qw_hc_post), written back; ed set: y is the unsummed MoE output,
 // y = sum_e wts[e] ed[e] + sigmoid(sg) sd (qw_moe_sum). Then h * nw quantized to q8_1 (xq, xd: a warp per group as
-// in mp_quant_q8_1; q8_1 is scale-invariant, so the 1 / rms of the norm is applied by its users), and the block's
+// in bt_quant_q8_1; q8_1 is scale-invariant, so the 1 / rms of the norm is applied by its users), and the block's
 // sum of squares of h to ssp[s][blockIdx.y].
 __device__ __forceinline__ void hc_norm1(float* __restrict__ h, const float* __restrict__ y, const float* __restrict__ inject,
                                                  const float* __restrict__ ed, const float* __restrict__ wts, const float* __restrict__ sd,
@@ -46,7 +46,7 @@ __device__ __forceinline__ void hc_norm1(float* __restrict__ h, const float* __r
 // qw_hc_norm over T tokens (a short pass): grid (HC, D / 256, T), every buffer [T][...]: h, xq [T][HC D], y [T][D],
 // inject [T][HC], ed [T][n_used][D], sd [T][D], wts [T][n_used], router logits [T][ld] (the shared expert's gate
 // at n_expert), ssp [T][HC][D / 256].
-MP_KERNEL void __launch_bounds__(256) qw_hc_norm(float* __restrict__ h, const float* __restrict__ y, const float* __restrict__ inject,
+BT_KERNEL void __launch_bounds__(256) qw_hc_norm(float* __restrict__ h, const float* __restrict__ y, const float* __restrict__ inject,
                                                    const float* __restrict__ ed, const float* __restrict__ wts, const float* __restrict__ sd,
                                                    const float* __restrict__ logits, int ld, int n_expert, int n_used, const float* __restrict__ nw,
                                                    int8_t* __restrict__ xq, float* __restrict__ xd, float* __restrict__ ssp, int D) {
@@ -165,7 +165,7 @@ __device__ __forceinline__ void hc_mix2(const float* __restrict__ lo, const uint
 // threads; R = 256. ssp: qw_hc_norm's NB partial sums of squares per stream. Token t's part of each buffer: xq / xd
 // [T][HC D], lo [T][R], inject [T][HC], ssp [T][HC][NB], h / gate [T][HC D], x [T][D].
 #define QW_HC_KERNELS(FM)                                                                                                  \
-    MP_KERNEL void __launch_bounds__(256)                                                                                  \
+    BT_KERNEL void __launch_bounds__(256)                                                                                  \
         qw_hc_down_##FM(const int8_t* __restrict__ xq, const float* __restrict__ xd, const uint8_t* __restrict__ W, int NR, \
                         int D, int R, int HC, float* __restrict__ lo, float* __restrict__ inject, int tpr,                 \
                         const float* __restrict__ ssp, int NB, float eps) {                                                \
@@ -179,7 +179,7 @@ __device__ __forceinline__ void hc_mix2(const float* __restrict__ lo, const uint
         if (tpr == 64) hc_down<FM, 64>(xq, xd, W, NR, D, R, HC, lo, inject, ssp, NB, eps);                                 \
         else hc_down<FM, 32>(xq, xd, W, NR, D, R, HC, lo, inject, ssp, NB, eps);                                           \
     }                                                                                                                      \
-    MP_KERNEL void __launch_bounds__(256)                                                                                  \
+    BT_KERNEL void __launch_bounds__(256)                                                                                  \
         qw_hc_up_##FM(const float* __restrict__ lo, const uint8_t* __restrict__ W, const float* __restrict__ h,            \
                       const float* __restrict__ nw, const float* __restrict__ ssp, int NB, float eps,                      \
                       float* __restrict__ gate, float* __restrict__ x, int HC, int D, int R) {                             \

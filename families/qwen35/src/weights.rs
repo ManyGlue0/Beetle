@@ -1,11 +1,11 @@
 //! The model's tensors on the GPU.
 
 use anyhow::Result;
-use monopoly_cuda::DevBuf;
-use monopoly_cuda::attention::{Attention, Gate};
-use monopoly_cuda::gated::{DELTA_HEAD, DeltaNet};
-use monopoly_cuda::ops::Matrix;
-use monopoly_engine::{FeedForward, Gating, Loader, Trunk};
+use beetle_cuda::DevBuf;
+use beetle_cuda::attention::{Attention, Gate};
+use beetle_cuda::gated::{DELTA_HEAD, DeltaNet};
+use beetle_cuda::ops::Matrix;
+use beetle_engine::{FeedForward, Gating, Loader, Trunk};
 
 use crate::config::Config;
 
