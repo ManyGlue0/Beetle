@@ -1,5 +1,6 @@
 //! The model's tensors on the GPU.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 
 use anyhow::{Result, ensure};
@@ -124,8 +125,7 @@ impl Weights {
         let loader = Loader { gpu, model, cfg, read: RefCell::default() };
         let embeddings = loader.pinned(EMBEDDINGS)?;
         let mix_out = loader.mix("output_hc", false)?;
-        let output = loader.matrix("output.weight")?;
-        ensure!(!codecs::is_float(output.fmt), "output.weight is not quantized");
+        let output = loader.quantized("output.weight")?;
         let (mut layers, mut homes) = (Vec::with_capacity(cfg.n_layer), Vec::with_capacity(cfg.n_layer));
         for l in 0..cfg.n_layer {
             let mut home = match places[l] {
@@ -167,6 +167,14 @@ impl Loader<'_> {
         Matrix::upload(self.gpu, t.ty.id(), t.row_len(), self.model.read(t, data)?)
     }
 
+    /// A matrix whose kernels only exist for quantized formats; in Q8_0 if the file has it in a float format.
+    fn quantized(&self, name: &str) -> Result<Matrix> {
+        let t = self.model.require(name)?;
+        let data = &mut self.read.borrow_mut()[0];
+        let (fmt, rows) = codecs::quantized(t.ty.id(), t.row_len(), self.model.read(t, data)?);
+        Matrix::upload(self.gpu, fmt, t.row_len(), &rows)
+    }
+
     fn pinned(&self, name: &str) -> Result<Matrix> {
         let t = self.model.require(name)?;
         let matrix = Matrix::pin(self.gpu, t.ty.id(), t.row_len(), self.model.data(t))?;
@@ -183,22 +191,28 @@ impl Loader<'_> {
     }
 
     /// Tensors with rows of the same length and format as one matrix: for each of `experts` experts, its rows of every
-    /// tensor in turn. It goes to VRAM or to `home`.
+    /// tensor in turn. It goes to VRAM or to `home`. Those of experts are quantized, whatever the file has.
     fn stacked(&self, tensors: &[&TensorInfo], experts: usize, home: Option<&mut Home>) -> Result<Matrix> {
         let (fmt, k) = (tensors[0].ty.id(), tensors[0].row_len());
         if let Some(Home::Disk { next }) = home {
             let n = tensors.iter().map(|t| t.n_rows()).sum();
             return Ok(offload::place(next, ops::Weights { ptr: 0, fmt, n, k }));
         }
-        let rows = |t: &TensorInfo, e: usize| {
-            let size = t.n_bytes as usize / experts;
-            e * size..(e + 1) * size
-        };
         let mut read = self.read.borrow_mut();
         ensure!(tensors.len() <= read.len(), "{} tensors in one matrix", tensors.len());
-        let read = tensors.iter().zip(read.iter_mut()).map(|(t, memory)| Ok((*t, self.model.read(t, memory)?)));
+        let read = tensors.iter().zip(read.iter_mut()).map(|(t, memory)| {
+            let rows = self.model.read(t, memory)?;
+            let router = t.name.contains("gate_inp");
+            Ok(if router { (fmt, Cow::from(rows)) } else { codecs::quantized(fmt, k, rows) })
+        });
         let read = read.collect::<Result<Vec<_>>>()?;
-        let pieces: Vec<&[u8]> = (0..experts).flat_map(|e| read.iter().map(move |(t, data)| &data[rows(t, e)])).collect();
+        let fmt = read[0].0;
+        let of_expert = |rows: &'_ [u8], e: usize| {
+            let size = rows.len() / experts;
+            e * size..(e + 1) * size
+        };
+        let pieces = (0..experts).flat_map(|e| read.iter().map(move |(_, rows)| &rows[of_expert(rows, e)]));
+        let pieces: Vec<&[u8]> = pieces.collect();
         match home {
             Some(Home::Ram(packed)) => packed.stack(fmt, k, &pieces),
             _ => Matrix::stack(self.gpu, fmt, k, &pieces),
@@ -246,12 +260,11 @@ impl Loader<'_> {
                 dt_bias: vector("ssm_dt.bias", c.ssm_v_heads)?,
                 a: vector("ssm_a", c.ssm_v_heads)?,
                 norm: vector("ssm_norm.weight", c.ssm_head_dim)?,
-                out: matrix("ssm_out.weight")?,
+                out: self.quantized(&name("ssm_out.weight"))?,
             };
             check(&m.qkv, c.ssm_conv_dim() + c.ssm_value_dim(), c.n_embd, || name("attn_qkv_gate"))?;
             check(&m.beta_alpha, 2 * c.ssm_v_heads, c.n_embd, || name("ssm_beta_alpha"))?;
             check(&m.out, c.n_embd, c.ssm_value_dim(), || name("ssm_out"))?;
-            ensure!(!codecs::is_float(m.out.fmt), "{} is not quantized", name("ssm_out"));
             Mixer::DeltaNet(m)
         } else {
             let g = attention::Attention {
@@ -287,9 +300,8 @@ impl Loader<'_> {
     fn head(&self) -> Result<Head> {
         let (c, l) = (self.cfg, self.cfg.n_layer);
         let name = |s: &str| format!("blk.{l}.nextn.{s}");
-        let project = self.matrix(&name("eh_proj.weight"))?;
+        let project = self.quantized(&name("eh_proj.weight"))?;
         check(&project, c.n_embd, 2 * c.n_embd, || name("eh_proj"))?;
-        ensure!(!codecs::is_float(project.fmt), "{} is not quantized", name("eh_proj"));
         Ok(Head {
             norm_embedding: self.vector(&name("enorm.weight"), c.n_embd)?,
             norm_streams: self.vector(&name("hnorm.weight"), c.hc_dim())?,

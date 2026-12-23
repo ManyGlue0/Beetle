@@ -306,6 +306,14 @@ fn images() {
 }
 
 #[test]
+fn halves() {
+    let _alone = alone();
+    for mixed in [false, true] {
+        monopoly_testing::halves::<monopoly_muse::model::Model>(&model(mixed));
+    }
+}
+
+#[test]
 fn adapted() {
     let _alone = alone();
     for mixed in [false, true] {

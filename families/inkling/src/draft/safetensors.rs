@@ -32,7 +32,8 @@ impl Tensor {
         let &[from, to] = &numbers("data_offsets")?[..] else { return None };
         let shape = numbers("shape")?.into_iter().map(|n| usize::try_from(n).ok()).collect::<Option<Vec<_>>>()?;
         let fits = from <= to && start.checked_add(to)? <= end;
-        fits.then_some(Self { kind: entry["dtype"].as_str()?.into(), shape, at: start + from, bytes: to - from })
+        let kind = entry["dtype"].as_str()?.into();
+        fits.then(|| Self { kind, shape, at: start + from, bytes: to - from })
     }
 }
 

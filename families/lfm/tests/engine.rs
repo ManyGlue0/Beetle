@@ -337,6 +337,14 @@ fn answers_with_scores_of_their_own() {
 }
 
 #[test]
+fn halves() {
+    let _alone = alone();
+    for version in [Lfm2, Lfm3, Moe] {
+        monopoly_testing::halves::<monopoly_lfm::model::Model>(&model(version));
+    }
+}
+
+#[test]
 fn adapted() {
     let _alone = alone();
     for version in [Lfm2, Lfm3] {

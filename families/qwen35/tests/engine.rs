@@ -419,6 +419,14 @@ fn limits() {
 }
 
 #[test]
+fn halves() {
+    let _alone = alone();
+    for mixed in [false, true] {
+        monopoly_testing::halves::<monopoly_qwen35::pass::Model>(&model(mixed));
+    }
+}
+
+#[test]
 fn adapted() {
     let _alone = alone();
     for mixed in [false, true] {

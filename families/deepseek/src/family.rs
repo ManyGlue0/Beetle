@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use anyhow::{Result, ensure};
-use monopoly_core::{Gguf, Header, Tokenizer, gib};
+use monopoly_core::codecs::{F16, F32, IQ2_XXS, Q2_K, Q8_0};
+use monopoly_core::{GgmlType, Gguf, Header, TensorInfo, Tokenizer, gib};
 use monopoly_cuda::Gpu;
 use monopoly_runtime::{ChatFormat, Family, Free, Plan};
 
@@ -25,6 +26,14 @@ impl Family for DeepSeek {
 
     fn architectures(&self) -> &[&str] {
         &[ARCHITECTURE]
+    }
+
+    /// The formats of the published 2-bit files, and no others.
+    fn reads(&self, matrix: &TensorInfo) -> bool {
+        match matrix.name.contains("_exps.") {
+            true => [IQ2_XXS, Q2_K].contains(&matrix.ty.id()),
+            false => matrix.ty == GgmlType::I32 || [F32, F16, Q8_0].contains(&matrix.ty.id()),
+        }
     }
 
     fn options(&self) -> &[&str] {

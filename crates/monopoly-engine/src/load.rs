@@ -1,5 +1,6 @@
 //! Tensors to the GPU.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
@@ -192,23 +193,35 @@ impl<'a> Loader<'a> {
     }
 
     pub(crate) fn matrix_at(&self, home: Option<&mut Packed>, name: &str, n: usize, k: usize) -> Result<Matrix> {
+        self.matrix_in(home, name, n, k, false)
+    }
+
+    /// `quantized`: not in a float format, whatever the file has.
+    fn matrix_in(
+        &self,
+        home: Option<&mut Packed>,
+        name: &str,
+        n: usize,
+        k: usize,
+        quantized: bool,
+    ) -> Result<Matrix> {
         let t = self.model.require(name)?;
         let data = &mut self.read.borrow_mut()[0];
-        let mut matrix = self.put(home, t.ty.id(), t.row_len(), &[self.model.read(t, data)?])?;
+        let rows = self.model.read(t, data)?;
+        let (fmt, rows) = if quantized { quantized_rows(t, rows)? } else { (t.ty.id(), rows.into()) };
+        let mut matrix = self.put(home, fmt, t.row_len(), &[&rows])?;
         check(&matrix, n, k, name)?;
         self.change(&mut matrix, name, 0)?;
         Ok(matrix)
     }
 
-    /// A matrix whose kernels only exist for quantized formats here.
+    /// A matrix whose kernels only exist for quantized formats here; in Q8_0 if the file has it in a float format.
     pub fn quantized(&self, name: &str, n: usize, k: usize) -> Result<Matrix> {
         self.quantized_at(None, name, n, k)
     }
 
     pub(crate) fn quantized_at(&self, home: Option<&mut Packed>, name: &str, n: usize, k: usize) -> Result<Matrix> {
-        let t = self.model.require(name)?;
-        ensure!(!codecs::is_float(t.ty.id()), "{name} is not quantized ({}): use a quantized model", t.ty);
-        self.matrix_at(home, name, n, k)
+        self.matrix_in(home, name, n, k, true)
     }
 
     pub fn pinned(&self, name: &str) -> Result<Matrix> {
@@ -266,15 +279,15 @@ impl<'a> Loader<'a> {
             return Ok(None);
         }
         for (t, name) in tensors.into_iter().zip(names) {
-            ensure!(!codecs::is_float(t.ty.id()), "{name} is not quantized ({}): use a quantized model", t.ty);
             let fits = t.row_len() == a.row_len() && t.n_rows() % count == 0;
             ensure!(fits, "{name} has {:?} values for {count} experts", t.dims);
         }
         let [first, second, ..] = &mut *self.read.borrow_mut();
-        let (first, second) = (self.model.read(a, first)?, self.model.read(b, second)?);
+        let (fmt, first) = quantized_rows(a, self.model.read(a, first)?)?;
+        let (_, second) = quantized_rows(b, self.model.read(b, second)?)?;
         let experts = first.chunks_exact(first.len() / count).zip(second.chunks_exact(second.len() / count));
         let pieces: Vec<&[u8]> = experts.flat_map(|(a, b)| [a, b]).collect();
-        Ok(Some(self.put(home, a.ty.id(), a.row_len(), &pieces)?))
+        Ok(Some(self.put(home, fmt, a.row_len(), &pieces)?))
     }
 
     /// `n` values as f32: norm weights, biases and conv kernels.
@@ -406,6 +419,13 @@ impl<'a> Loader<'a> {
         }
         Ok(ff)
     }
+}
+
+/// The rows of a tensor in a quantized format, and which one.
+fn quantized_rows<'a>(t: &TensorInfo, rows: &'a [u8]) -> Result<(u32, Cow<'a, [u8]>)> {
+    let (fmt, rows) = codecs::quantized(t.ty.id(), t.row_len(), rows);
+    ensure!(!codecs::is_float(fmt), "{} is not quantized ({}), and its rows have {} values", t.name, t.ty, t.row_len());
+    Ok((fmt, rows))
 }
 
 /// Whether a matrix has the size it should have.

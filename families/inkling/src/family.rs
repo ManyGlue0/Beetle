@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Result;
-use monopoly_core::{Gguf, Header, Tokenizer};
+use monopoly_core::codecs::{BF16, F32};
+use monopoly_core::{Gguf, Header, TensorInfo, Tokenizer};
 use monopoly_cuda::{Gpu, Limits};
 use monopoly_runtime::{Adapter, ChatFormat, Family, Free, ImageEncoder, Plan};
 use monopoly_vision::{Encoder, Home, Senses, Vision};
@@ -13,6 +14,7 @@ use crate::chat::{Chat, image_token};
 use crate::config::{ARCHITECTURES, WIDTH};
 use crate::draft::Size;
 use crate::drafting::DRAFTS;
+use crate::format::Format;
 use crate::train::Trainer;
 use crate::{Config, Engine, Options};
 
@@ -25,6 +27,15 @@ impl Family for Inkling {
 
     fn architectures(&self) -> &[&str] {
         &ARCHITECTURES
+    }
+
+    fn reads(&self, matrix: &TensorInfo) -> bool {
+        // those that `Loader::bf16` reads
+        let small = ["attn_sink_proj", "attn_k_conv_proj", "attn_v_conv_proj"];
+        match matrix.ty.id() {
+            BF16 => small.iter().any(|name| matrix.name.contains(name)),
+            id => id == F32 || Format::of(id).is_some(),
+        }
     }
 
     fn options(&self) -> &[&str] {

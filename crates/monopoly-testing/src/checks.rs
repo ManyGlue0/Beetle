@@ -5,8 +5,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use half::{bf16, f16};
 use monopoly_core::sampling::Rng;
-use monopoly_core::{Gguf, Header, Sampling, codecs};
+use monopoly_core::{Gguf, Header, Sampling, Writer, codecs};
 use monopoly_engine::{Engine, Network, Options};
 use monopoly_runtime::{Aloud, Answer, Input, Model, Placed, Row, Sound, Tone};
 
@@ -303,6 +304,44 @@ pub fn on_the_disk<N: Network>(load: impl Fn(Options) -> Engine<N>, vocabulary: 
             some.step(0, token).unwrap();
             assert!(some.logits().unwrap() == whole.logits().unwrap(), "a step after {n} tokens");
         }
+    }
+}
+
+/// A model whose file has all matrices in half precision, F16 or BF16 by layer, says the same as with them in Q8_0: in
+/// VRAM, and with layers in RAM for the CPU.
+pub fn halves<N: Network>(model: &Path) {
+    let file = Gguf::open(model).unwrap();
+    let mut copy = Writer::default();
+    file.kv.iter().for_each(|(key, value)| copy.kv(key, value.clone()));
+    for t in &file.tensors {
+        let layer = t.name.strip_prefix("blk.").and_then(|rest| rest.split('.').next()?.parse::<usize>().ok());
+        let (mut fmt, mut data) = (t.ty.id(), file.data(t).to_vec());
+        if fmt == codecs::Q8_0 {
+            let values = data.chunks_exact(t.row_bytes()).flat_map(|row| codecs::dequant_row(fmt, row, t.row_len()));
+            (fmt, data) = match layer.is_some_and(|l| l % 2 == 1) {
+                true => (codecs::BF16, values.flat_map(|v| bf16::from_f32(v).to_le_bytes()).collect()),
+                false => (codecs::F16, values.flat_map(|v| f16::from_f32(v).to_le_bytes()).collect()),
+            };
+        }
+        copy.tensor(&t.name, &t.dims.iter().map(|&n| n as usize).collect::<Vec<_>>(), fmt, data);
+    }
+    let path = model.with_extension("halves.gguf");
+    copy.write(&path).unwrap();
+    let load = |file: &Path, cpu_layers| {
+        let (context, cpu_layers, drafts) = (Some(512), Some(cpu_layers), Some(0));
+        let options = Options { context, cpu_layers, drafts, ..Options::default() };
+        Engine::<N>::load(Gguf::open(file).unwrap(), &options, &mut |_, _| {}).unwrap()
+    };
+    let tokens = input(&text(150, 23, 256));
+    let want = ask(&mut load(model, 0), 0, &tokens).2;
+    for cpu_layers in [0, 2] {
+        let mut e = load(&path, cpu_layers);
+        let off = apart(&want, &ask(&mut e, 0, &tokens).2);
+        // the weights are rounded once more, and activations are not where the kernels take floats
+        assert!(off < 3.0 * ROUNDING, "{cpu_layers} layers in RAM: {off}");
+        let before = e.logits().unwrap();
+        e.step(0, 5).unwrap();
+        assert!(apart(&before, &e.logits().unwrap()) > ROUNDING);
     }
 }
 

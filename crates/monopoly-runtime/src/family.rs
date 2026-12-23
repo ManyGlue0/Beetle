@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
-use monopoly_core::{Gguf, Header, Tokenizer};
+use monopoly_core::{Gguf, Header, TensorInfo, Tokenizer, codecs};
 use monopoly_cuda::Gpu;
 
 use crate::{Adapter, ChatFormat, Free, Model, Plan, Prepared, Readers, Trainer};
@@ -18,6 +18,11 @@ pub trait Family: Sync {
 
     /// The options below that it knows, of those that not every family does.
     fn options(&self) -> &[&str];
+
+    /// Whether it has kernels for this matrix of a model in the format it is in.
+    fn reads(&self, matrix: &TensorInfo) -> bool {
+        codecs::supported(matrix.ty.id())
+    }
 
     /// What the names of a model's tensors with experts have after the number of the layer, if the family reads single
     /// experts from the disk: usually the gate, up and down matrices.

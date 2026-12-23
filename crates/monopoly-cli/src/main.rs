@@ -513,15 +513,18 @@ fn main() -> Result<()> {
             let (mut system, mut tone) = (system, None);
             // it speaks right away
             let usual = if voice.is_some() { format.closest_effort(Effort::Off) } else { format.default_effort() };
-            let effort = think.unwrap_or(usual);
+            let wanted = think.unwrap_or(usual);
+            let effort = format.closest_effort(wanted);
+            if effort != wanted {
+                let known: Vec<String> = format.efforts().iter().map(Effort::to_string).collect();
+                eprintln!("This model does not know `--think {wanted}`, only {}: it gets {effort}.", known.join(", "));
+            }
             if let Some(voice) = voice {
                 let speaker = speech::speaker(&*format)?;
                 let text = speaker.system(voice.as_deref(), sound.lang.as_deref(), system.as_deref().unwrap_or(""))?;
                 system = Some(text).filter(|text| !text.is_empty());
                 tone = Some(sound.tone(speaker.tones()[1], sampling.seed.unwrap_or_else(random_seed)));
             }
-            let known: Vec<String> = format.efforts().iter().map(Effort::to_string).collect();
-            ensure!(format.efforts().contains(&effort), "this model knows no effort but {}", known.join(", "));
             chat::Chat {
                 system: system.map(|text| Message::new(Role::System, text)),
                 effort,

@@ -108,7 +108,7 @@ Then:
   `Pass::feed_forward` and `Pass::experts` see to it. The family only lists `cpu-layers` among its options.
 - **Experts on the SSD:** `Family::streamed` names them; see step 4.
 - **Tests:** `monopoly-testing` writes small models with `Build` and has what all families check, such as `adapters`,
-  `on_the_disk`, `on_the_cpu`, `hearing` and `speaking`.
+  `on_the_disk`, `on_the_cpu`, `halves`, `hearing` and `speaking`.
 
 `families/muse/src/model.rs` shows all of it. Steps 1, 2 and 6 to 9 are the same as for any family.
 
@@ -274,7 +274,9 @@ To make it known:
    the names of the files start with, the quantization to take by default, and the image encoder's file.
 5. The family in the README's table.
 
-`monopoly pull <name> --dry-run` shows what it would download.
+`monopoly pull <name> --dry-run` shows what it would download. On a large card that is a larger file than the usual one, so try
+that one too: the largest have some matrices in F16 or BF16. `Loader::quantized` turns those into Q8_0 where the kernels
+need it. If the family cannot read some format, `Family::reads` has to say so, and `pull` passes over such files.
 
 ## 9. Tests
 

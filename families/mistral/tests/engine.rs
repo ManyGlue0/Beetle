@@ -375,6 +375,12 @@ fn drafts_among_streams() {
 }
 
 #[test]
+fn halves() {
+    let _alone = alone();
+    monopoly_testing::halves::<monopoly_mistral::model::Model>(&model());
+}
+
+#[test]
 fn adapted() {
     let _alone = alone();
     adapters::<monopoly_mistral::model::Model>(&model(), write);

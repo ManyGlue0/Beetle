@@ -86,7 +86,7 @@ Needs Rust, the CUDA toolkit (tested with 12.9) and, on Windows, the Visual Stud
 
 ```
 cargo build --release     # target/release/monopoly, with kernels for the GPU of this machine
-cargo test                # needs the GPU
+cargo test --release      # needs the GPU
 ```
 
 `MONOPOLY_CUDA_ARCHS=75,80,86,89,90,100,120` builds the kernels for other GPUs too, as the programs of a release have them.

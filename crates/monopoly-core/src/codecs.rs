@@ -406,6 +406,29 @@ pub fn quant_q8_0(x: &[f32]) -> Vec<u8> {
     values.chunks_exact(32).zip(&scales).flat_map(block).collect()
 }
 
+/// Rows of `k` values for kernels that only know quantized formats: those in a float format as Q8_0, to which the
+/// activations that they are multiplied with are rounded as well.
+pub fn quantized(fmt: u32, k: usize, data: &[u8]) -> (u32, Cow<'_, [u8]>) {
+    if !is_float(fmt) || k % 32 != 0 {
+        return (fmt, data.into());
+    }
+    let (from, to) = (row_bytes(fmt, k), row_bytes(Q8_0, k));
+    let rows = data.len() / from;
+    let mut out = vec![0; rows * to];
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let share = rows.div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        for (data, out) in data.chunks(share * from).zip(out.chunks_mut(share * to)) {
+            scope.spawn(move || {
+                for (row, out) in data.chunks_exact(from).zip(out.chunks_exact_mut(to)) {
+                    out.copy_from_slice(&quant_q8_0(&dequant_row(fmt, row, k)));
+                }
+            });
+        }
+    });
+    (Q8_0, out.into())
+}
+
 /// The format the GPU keeps rows of `k` values in, and the bytes: Q8_0 in whole blocks of 256 becomes Q8_0R, the rest
 /// stays as stored.
 pub fn repack(fmt: u32, k: usize, data: &[u8]) -> (u32, Cow<'_, [u8]>) {

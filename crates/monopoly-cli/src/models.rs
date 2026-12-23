@@ -6,10 +6,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use monopoly_core::{Header, TensorInfo, codecs, gib};
+use monopoly_core::{Header, gib};
 use monopoly_cuda::{Gpu, Limits};
 use monopoly_hub::{Entry, Hub, Name, Quant, RemoteFile, Repo};
-use monopoly_runtime::{Free, Options, Place, Plan};
+use monopoly_runtime::{Family, Free, Options, Place, Plan};
 
 /// Whether a family runs this architecture.
 fn known(arch: &str) -> bool {
@@ -81,8 +81,7 @@ pub fn pull(text: &str, folders: &[PathBuf], images: bool, then: Then) -> Result
         Some(_) => {
             let quant = &quants[name.choose(&quants.iter().map(|q| q.name.as_str()).collect::<Vec<_>>())?];
             let model = hub.header(Repo::model(&entry.repo), quant)?;
-            monopoly_families::of(&model)?;
-            known_formats(&model)?;
+            known_formats(monopoly_families::of(&model)?, &model)?;
             quant
         }
         None => suitable(&hub, &entry, &quants, drafter.map_or(0, |f| f.size as usize))?,
@@ -138,8 +137,9 @@ fn suitable<'a>(hub: &Hub, entry: &Entry, quants: &'a [Quant], drafter: usize) -
     let fits = |quant: &Quant| -> Result<Option<((bool, bool), usize)>> {
         let model: Header = 
             hub.header(Repo::model(&entry.repo), quant).with_context(|| format!("looking at {}", quant.name))?;
-        let family = monopoly_families::of(&model)?;
-        if known_formats(&model).is_err() {
+        // repositories have parts and helpers of models too, with names like theirs
+        let Ok(family) = monopoly_families::of(&model) else { return Ok(None) };
+        if known_formats(family, &model).is_err() {
             return Ok(None);
         }
         let plan = family.plan(&model, &Options { streams: 1, ..Options::default() }, free);
@@ -178,15 +178,19 @@ fn suitable<'a>(hub: &Hub, entry: &Entry, quants: &'a [Quant], drafter: usize) -
                     return Ok(quant);
                 }
             }
-            bail!("no version of {} runs with the memory that is free here; there are {}", entry.name, names())
+            let model = hub.header(Repo::model(&entry.repo), quants[default])?;
+            let why = monopoly_families::of(&model)
+                .and_then(|family| known_formats(family, &model).map(|()| family))
+                .and_then(|family| family.plan(&model, &Options { streams: 1, ..Options::default() }, free));
+            let why = why.err().map_or(String::new(), |e| format!(" {}: {e:#}.", quants[default].name));
+            bail!("no version of {} runs with the memory that is free here.{why} There are {}", entry.name, names())
         }
     }
 }
 
 /// Whether there are kernels for all matrices of a model.
-fn known_formats(model: &Header) -> Result<()> {
-    let known = |t: &&TensorInfo| codecs::supported(t.ty.id());
-    match model.tensors.iter().filter(|t| t.dims.len() > 1).find(|t| !known(t)) {
+fn known_formats(family: &dyn Family, model: &Header) -> Result<()> {
+    match model.tensors.iter().filter(|t| t.dims.len() > 1).find(|t| !family.reads(t)) {
         Some(t) => bail!("`{}` is in the format {}, which Monopoly does not read", t.name, t.ty),
         None => Ok(()),
     }

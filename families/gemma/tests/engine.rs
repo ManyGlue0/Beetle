@@ -337,6 +337,14 @@ fn images() {
 }
 
 #[test]
+fn halves() {
+    let _alone = alone();
+    for version in [Small, Dense, Moe] {
+        monopoly_testing::halves::<monopoly_gemma::model::Model>(&model(version));
+    }
+}
+
+#[test]
 fn adapted() {
     let _alone = alone();
     for version in [Small, Dense] {
