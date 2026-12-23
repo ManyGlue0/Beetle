@@ -42,6 +42,9 @@ pub const GEMMA: Tiny = Tiny { name: "gemma4v", d: 288, heads: 4, hidden: 200, l
 /// Without blocks.
 pub const GEMMA_12B: Tiny = Tiny { name: "gemma4uv", layers: 0, heads: 1, hidden: 0, ..GEMMA };
 
+/// With heads of 128 values, and an embedding after each row of tokens.
+pub const PIXTRAL: Tiny = Tiny { name: "pixtral", d: 256, heads: 2, hidden: 320, layers: 2, grid: 0, patch: 14 };
+
 /// Write an encoder for a text model with embeddings of `width` values.
 pub fn write(path: &Path, tiny: &Tiny, width: usize) -> Result<()> {
     let mut file = Writer::default();
@@ -76,6 +79,11 @@ pub fn write(path: &Path, tiny: &Tiny, width: usize) -> Result<()> {
 
     if gemma {
         write_gemma(&mut file, tiny, width);
+        return file.write(path);
+    }
+    if name == PIXTRAL.name {
+        file.kv("clip.vision.preproc_image_size", Value::U32(280));
+        write_pixtral(&mut file, tiny, width);
         return file.write(path);
     }
     let mut rng = Rng::new(1);
@@ -187,6 +195,36 @@ pub fn write(path: &Path, tiny: &Tiny, width: usize) -> Result<()> {
         vector(&mut file, "mm.input_norm.bias".to_owned(), 4 * d, 0.0);
     }
     file.write(path)
+}
+
+fn write_pixtral(file: &mut Writer, tiny: &Tiny, width: usize) {
+    let &Tiny { d, hidden, layers, patch, .. } = tiny;
+    let mut rng = Rng::new(1);
+    let mut matrices = vec![
+        ("v.patch_embd".to_owned(), F32, 3 * patch * patch, d),
+        ("mm.patch_merger".to_owned(), BF16, 4 * d, d),
+        ("mm.1".to_owned(), BF16, d, width),
+        ("mm.2".to_owned(), BF16, width, width),
+    ];
+    let mut vectors = vec![
+        ("v.pre_ln.weight".to_owned(), d),
+        ("mm.input_norm.weight".to_owned(), d),
+        ("v.token_embd.img_break".to_owned(), width),
+    ];
+    for l in 0..layers {
+        let name = |s: &str| format!("v.blk.{l}.{s}");
+        matrices.extend(["attn_q", "attn_k", "attn_v", "attn_out"].map(|s| (name(s), BF16, d, d)));
+        matrices.extend(["ffn_gate", "ffn_up"].map(|s| (name(s), BF16, d, hidden)));
+        matrices.push((name("ffn_down"), BF16, hidden, d));
+        vectors.extend(["ln1.weight", "ln2.weight"].map(|s| (name(s), d)));
+    }
+    for (seed, (name, fmt, k, n)) in matrices.into_iter().enumerate() {
+        file.tensor(format!("{name}.weight"), &[k, n], fmt, random_rows(fmt, k, n, seed as u64));
+    }
+    for (name, n) in vectors {
+        let data = (0..n).flat_map(|_| (0.7 + 0.6 * rng.uniform() as f32).to_le_bytes()).collect();
+        file.tensor(name, &[n], F32, data);
+    }
 }
 
 fn write_gemma(file: &mut Writer, tiny: &Tiny, width: usize) {

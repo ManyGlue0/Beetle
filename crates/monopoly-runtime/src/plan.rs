@@ -43,6 +43,9 @@ pub struct Footprint<'a> {
     pub ram: usize,
     /// Tokens of a prompt to process at once: the best number, and smaller ones for when room is short.
     pub chunks: Vec<usize>,
+    /// Larger ones that pay when experts are read from the disk, which takes as long for many tokens as for some. They
+    /// are taken if they leave most of the room to the experts, the best first.
+    pub long_chunks: &'static [usize],
     /// The longest context the model knows.
     pub longest: usize,
     /// Whether its experts can be in RAM for the CPU, and on the disk.
@@ -176,7 +179,11 @@ impl Footprint<'_> {
             _ if known(Place::Disk) && wishes.cpu_layers.is_none() => {
                 let on_disk = |&chunk: &usize| (context, chunk, last_head, vec![Place::Disk; layers]);
                 let options: Vec<Choice> = chunks.iter().map(on_disk).collect();
-                let Some(plan) = options.iter().find(|plan| vram(plan) < free.vram) else {
+                let left = |plan: &Choice| free.vram.saturating_sub(vram(plan));
+                let long = if wishes.chunk.is_some() { &[] } else { self.long_chunks };
+                let long: Vec<Choice> = long.iter().map(on_disk).collect();
+                let long = long.iter().find(|plan| 6 * left(plan) > 5 * left(&options[0]));
+                let Some(plan) = long.or_else(|| options.iter().find(|plan| left(plan) > 0)) else {
                     bail!(
                         "all but the experts takes {:.1} GiB of VRAM, and {:.1} GiB are free (a shorter context takes \
                          less)",
@@ -239,6 +246,7 @@ mod tests {
             experts: vec![20; 4],
             rest: Box::new(rest),
             chunks: vec![1024, 512],
+            long_chunks: &[],
             longest: 1 << 18,
             places,
             ram: 0,
@@ -331,6 +339,16 @@ mod tests {
         let wishes = Wishes { ram: Some(39), ..Wishes::default() };
         let plan = footprint(EVERYWHERE).plan(&wishes, Free { vram, ram: Some(enough) }).unwrap();
         assert_eq!((plan.count(Place::Disk), plan.cache), (4, [40, 39]));
+    }
+
+    #[test]
+    fn the_disk_likes_long_chunks() {
+        let model = Footprint { long_chunks: &[4096, 2048], ..footprint(&EVERYWHERE[2..]) };
+        let chunk = |vram| model.plan(&Wishes::default(), Free { vram, ram: Some(5 << 30) }).unwrap().chunk;
+        // 66 with chunks of 1024, 4 more for 2048 tokens, 12 more for 4096
+        assert_eq!([chunk(66 + 73), chunk(66 + 72), chunk(66 + 25), chunk(66 + 23)], [4096, 2048, 2048, 1024]);
+        let wishes = Wishes { chunk: Some(512), ..Wishes::default() };
+        assert_eq!(model.plan(&wishes, Free { vram: 1000, ram: Some(5 << 30) }).unwrap().chunk, 512);
     }
 
     #[test]

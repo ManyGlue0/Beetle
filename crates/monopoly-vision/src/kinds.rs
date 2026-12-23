@@ -29,6 +29,8 @@ pub(crate) struct Kind {
     pub whole: Option<usize>,
     /// The norms only divide by the root mean square, but for the last one.
     pub rms: bool,
+    /// The last one does too.
+    pub rms_last: bool,
     /// The last norms are only that too, and before them the patches of a token become their mean.
     pub pooled: bool,
     /// Scores are not divided by the root of a head's size, and values are by their root mean square.
@@ -37,6 +39,8 @@ pub(crate) struct Kind {
     pub activation: Then,
     /// Between the matrices of `merge`.
     pub merging: Then,
+    /// But not after the first one.
+    pub plain_first: bool,
     /// The matrices that make a token's embedding from its patches.
     pub merge: &'static [&'static str],
     /// The first of them takes the first value of each patch, then the second one of each, and so on.
@@ -64,6 +68,8 @@ pub(crate) struct Turn {
     pub from: usize,
     pub pairs: Pairs,
     pub base: f32,
+    /// The second half of the pairs has the frequencies between those of the first, and not the same.
+    pub between: bool,
 }
 
 /// Where the two values of a pair are.
@@ -87,13 +93,15 @@ const QWEN3: Kind = Kind {
     signed: false,
     grid: Grid::Corners,
     lying: false,
-    turn: Some(Turn { column_first: false, from: 0, pairs: Pairs::Halves, base: 1e4 }),
+    turn: Some(Turn { column_first: false, from: 0, pairs: Pairs::Halves, base: 1e4, between: false }),
     whole: None,
     rms: false,
+    rms_last: false,
     pooled: false,
     unit_values: false,
     activation: Then::GeluTanh,
     merging: Then::Gelu,
+    plain_first: false,
     merge: &["mm.0", "mm.2"],
     interleaved: false,
 };
@@ -109,13 +117,15 @@ const MUSE: Kind = Kind {
     signed: false,
     grid: Grid::Edges,
     lying: false,
-    turn: Some(Turn { column_first: true, from: 1, pairs: Pairs::Neighbours, base: 1e4 }),
+    turn: Some(Turn { column_first: true, from: 1, pairs: Pairs::Neighbours, base: 1e4, between: false }),
     whole: Some(4),
     rms: false,
+    rms_last: false,
     pooled: false,
     unit_values: false,
     activation: Then::Gelu,
     merging: Then::Gelu,
+    plain_first: false,
     merge: &["mm.0", "mm.1", "mm.2"],
     interleaved: true,
 };
@@ -146,7 +156,7 @@ const LFM2: Kind = Kind {
 /// Convolutions and attention take turns.
 const LFM3: Kind = Kind {
     tokens: (64, 2116),
-    turn: Some(Turn { column_first: false, from: 0, pairs: Pairs::Halves, base: 1e6 }),
+    turn: Some(Turn { column_first: false, from: 0, pairs: Pairs::Halves, base: 1e6, between: false }),
     rms: true,
     activation: Then::Silu,
     ..QWEN3
@@ -159,7 +169,7 @@ const GEMMA: Kind = Kind {
     side: 3,
     signed: true,
     grid: Grid::Tables,
-    turn: Some(Turn { column_first: true, from: 0, pairs: Pairs::Quarters, base: 100.0 }),
+    turn: Some(Turn { column_first: true, from: 0, pairs: Pairs::Quarters, base: 100.0, between: false }),
     rms: true,
     pooled: true,
     unit_values: true,
@@ -169,6 +179,22 @@ const GEMMA: Kind = Kind {
 
 /// No blocks at all, only norms around the matrix and the places.
 const GEMMA_12B: Kind = Kind { fused: true, signed: false, ..GEMMA };
+
+/// Pixtral's, as Mistral has it since: a token for four patches, and no grid of places.
+const PIXTRAL: Kind = Kind {
+    size: Size::Edge,
+    resize: Resize::Cubic,
+    tokens: (1, 3025),
+    turn: Some(Turn { column_first: false, from: 0, pairs: Pairs::Neighbours, base: 1e4, between: true }),
+    rms: true,
+    rms_last: true,
+    activation: Then::Silu,
+    merging: Then::GeluTanh,
+    plain_first: true,
+    merge: &["mm.patch_merger", "mm.1", "mm.2"],
+    interleaved: true,
+    ..QWEN3
+};
 
 /// The encoder that a file calls by this name.
 pub(crate) fn named(name: &str) -> Result<&'static Kind> {
@@ -181,6 +207,7 @@ pub(crate) fn named(name: &str) -> Result<&'static Kind> {
         "lfm3vl" => &LFM3,
         "gemma4v" => &GEMMA,
         "gemma4uv" => &GEMMA_12B,
+        "pixtral" => &PIXTRAL,
         _ => bail!("no image encoder of type `{name}` is known"),
     })
 }

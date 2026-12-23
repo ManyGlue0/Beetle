@@ -28,6 +28,8 @@ const DECAY: f64 = 0.998;
 const MIN_SLOTS: usize = 24;
 /// RAM slots allocated at a time.
 const CHUNK: usize = 32;
+/// Pinned memory left for others where the system limits it.
+const CUSHION: usize = 1 << 30;
 /// Reads under way at a time: those a layer waits for, and those ahead of need. More does not make an SSD faster.
 const URGENT: usize = 12;
 const EARLY: usize = 12;
@@ -177,28 +179,45 @@ fn share(bytes: &[usize], experts: &[usize], budget: usize, tier: &str) -> Resul
     Ok(experts.iter().map(|&e| MIN_SLOTS.min(e) + (e.saturating_sub(MIN_SLOTS) as f64 * spare) as usize).collect())
 }
 
-impl Class {
-    fn new(gpu: &Gpu, bytes: usize, in_vram: usize, in_ram: usize) -> Result<Self> {
-        // kernels may read a little past the end of a matrix
-        let device = gpu.alloc(in_vram * bytes + PAGE).context("allocating VRAM for experts")?;
-        let (mut chunks, mut ram) = (Vec::new(), Vec::new());
-        while ram.len() < in_ram {
-            let n = CHUNK.min(in_ram - ram.len());
-            let chunk = match gpu.alloc_pinned(n * bytes) {
-                Ok(chunk) => chunk,
-                // the system pins no more; that much works too
-                Err(_) if ram.len() >= MIN_SLOTS => break,
-                Err(e) => return Err(e.context("allocating RAM for experts")),
-            };
-            ensure!((chunk.ptr as usize).is_multiple_of(PAGE), "pinned memory does not start at a page");
-            chunks.push(chunk);
-            for _ in 0..n {
-                ram.push(RamSlot { key: (0, 0), state: State::Free, early: false, copied: gpu.event()? });
+/// Have so many slots in RAM for each size, or as many as there is memory for that the system lets a program pin.
+fn grow_all(gpu: &Gpu, classes: &mut [Class], slots: &[usize]) -> Result<()> {
+    // for what needs some later
+    let cushion = gpu.alloc_pinned(CUSHION);
+    let mut first = true;
+    while classes.iter().zip(slots).any(|(class, &most)| class.ram.len() < most) {
+        for (class, &most) in classes.iter_mut().zip(slots).filter(|(class, most)| class.ram.len() < **most) {
+            match class.grow(gpu, most) {
+                Err(e) if first => return Err(e),
+                Err(_) => return Ok(()),
+                Ok(()) => {}
             }
         }
+        first = false;
+    }
+    drop(cushion);
+    Ok(())
+}
+
+impl Class {
+    /// Without slots in RAM.
+    fn new(gpu: &Gpu, bytes: usize, in_vram: usize) -> Result<Self> {
+        // kernels may read a little past the end of a matrix
+        let device = gpu.alloc(in_vram * bytes + PAGE).context("allocating VRAM for experts")?;
         let slot = |_| Ok(VramSlot { key: None, filled: gpu.event()?, used: gpu.event()? });
         let vram = (0..in_vram).map(slot).collect::<Result<_>>()?;
-        Ok(Self { bytes, ram, vram, chunks, device })
+        Ok(Self { bytes, ram: Vec::new(), vram, chunks: Vec::new(), device })
+    }
+
+    /// One more chunk of slots in RAM, of which there will be no more than `most`.
+    fn grow(&mut self, gpu: &Gpu, most: usize) -> Result<()> {
+        let n = CHUNK.min(most - self.ram.len());
+        let chunk = gpu.alloc_pinned(n * self.bytes).context("allocating RAM for experts")?;
+        ensure!((chunk.ptr as usize).is_multiple_of(PAGE), "pinned memory does not start at a page");
+        self.chunks.push(chunk);
+        for _ in 0..n {
+            self.ram.push(RamSlot { key: (0, 0), state: State::Free, early: false, copied: gpu.event()? });
+        }
+        Ok(())
     }
 
     fn ram_at(&self, slot: usize) -> *mut u8 {
@@ -230,8 +249,9 @@ impl Store {
         let rounding = sizes.len() * (gpu.vram().charge(1)? + PAGE);
         let vram = share(&sizes, &counts, config.vram.saturating_sub(rounding), "VRAM")?;
         let ram = share(&sizes, &counts, config.ram, "RAM")?;
-        let slots = sizes.iter().zip(vram.iter().zip(&ram));
-        let classes = slots.map(|(&b, (&v, &r))| Class::new(gpu, b, v, r)).collect::<Result<Vec<_>>>()?;
+        let classes = sizes.iter().zip(&vram).map(|(&bytes, &slots)| Class::new(gpu, bytes, slots));
+        let mut classes = classes.collect::<Result<Vec<_>>>()?;
+        grow_all(gpu, &mut classes, &ram)?;
 
         let last = layers.iter().map(|l| l.index).max().unwrap_or(0);
         let mut places = vec![None; last + 1];

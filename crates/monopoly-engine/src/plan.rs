@@ -22,6 +22,8 @@ const MIB: usize = 1 << 20;
 /// Tokens of a prompt that are processed at once, and when room is short; half as many again if need be.
 const CHUNK: usize = 1024;
 const SMALL_CHUNK: usize = 512;
+/// The same with experts on the disk, if there is room (measured with Mistral 5 Nano: twice as fast for long prompts).
+const LONG_CHUNKS: &[usize] = &[4096, 2048];
 /// VRAM to leave free: Windows moves memory out to RAM before the last of it is used. The rest is for recorded passes
 /// and the allocator's slack.
 const RESERVE: usize = if cfg!(windows) { 1000 * MIB } else { 300 * MIB };
@@ -144,6 +146,7 @@ fn footprint<'a, C: Config>(
         rest: Box::new(rest),
         ram: ram_bytes(model),
         chunks: vec![CHUNK, SMALL_CHUNK, SMALL_CHUNK / 2],
+        long_chunks: LONG_CHUNKS,
         longest: shape.context,
         places: match options.stream {
             _ if dense => &PLACES[..2],
@@ -198,7 +201,8 @@ fn plan_with<N: Network>(model: &Header, cfg: &N::Config, options: &Options, fre
     let (beside, without) = (with(weights + scratch(0)), with(scratch(visiting)));
     let as_good = |a: &Plan, b: &Plan| {
         let kind = |p: &Plan| (p.head, p.chunk, p.count(Place::Cpu));
-        kind(a) == kind(b) && a.context >= b.context.min(ROOMY)
+        // experts from the disk have more use for the VRAM
+        kind(a) == kind(b) && a.context >= b.context.min(ROOMY) && a.count(Place::Disk) == 0
     };
     let fits_in_ram = |layers| free.ram.is_none_or(|ram| weights + ram_bytes(model) + layers + SPARE_RAM <= ram);
     match (beside, without) {

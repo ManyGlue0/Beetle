@@ -288,7 +288,7 @@ MP_KERNEL void __launch_bounds__(256) vit_mm(const __half* __restrict__ X, int l
 }
 
 // qkv [N][3 D]: the 2D rope on q and k. Of the hd / 2 pairs of a head the first half turns with one coordinate of the
-// patch and the rest with the other (`swap`: the column first), counted from `from`; freq[p] = base^(-4p / hd). The
+// patch and the rest with the other (`swap`: the column first), counted from `from`; freq [hd / 2] has theirs. The
 // values of a pair are hd / 2 apart (`pairs` 0), neighbours (1), or hd / 4 apart, with each half of a head for one of the
 // coordinates (2). Grid N, 256 threads.
 MP_KERNEL void vit_rope(__half* __restrict__ qkv, int D, int hd, const int2* __restrict__ at, const float* __restrict__ freq, int swap, int from,
@@ -301,7 +301,7 @@ MP_KERNEL void vit_rope(__half* __restrict__ qkv, int D, int hd, const int2* __r
         const int o = which * D + h * hd + (pairs == 1 ? 2 * i : pairs == 2 && i >= q4 ? i + q4 : i);
         const int o2 = o + (pairs == 1 ? 1 : pairs == 2 ? q4 : half);
         const float a = __half2float(row[o]), c = __half2float(row[o2]);
-        const float theta = i < q4 ? first * freq[i] : second * freq[i - q4];
+        const float theta = (i < q4 ? first : second) * freq[i];
         // reduced to [-pi, pi]: the fast-math sine is only accurate on small arguments
         const float red = theta - 6.283185307179586f * rintf(theta * 0.15915494309189535f);
         float sn, cs;
@@ -494,4 +494,7 @@ MP_KERNEL void __launch_bounds__(128) vit_attn_72(const __half* __restrict__ qkv
 }
 MP_KERNEL void __launch_bounds__(128) vit_attn_96(const __half* __restrict__ qkv, __half* __restrict__ out, int N, int D) {
     vit_attn<96>(qkv, out, N, D);
+}
+MP_KERNEL void __launch_bounds__(128) vit_attn_128(const __half* __restrict__ qkv, __half* __restrict__ out, int N, int D) {
+    vit_attn<128>(qkv, out, N, D);
 }

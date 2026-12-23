@@ -8,7 +8,7 @@
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
-use monopoly_core::{Gguf, Header, TensorInfo, Value};
+use monopoly_core::{Gguf, Header, TensorInfo, Value, codecs};
 use monopoly_cuda::{DevBuf, Gpu, args};
 use monopoly_runtime::{ImageEncoder, ImageReader, ImageRows, Placed, Prepared};
 
@@ -22,6 +22,7 @@ mod weights;
 
 use kinds::{Grid, Kind};
 pub use reader::Reader;
+use reader::Size;
 pub use rope::place_images;
 pub use tiles::Tiles;
 use tiles::Tiling;
@@ -36,6 +37,7 @@ pub fn kernels() -> &'static [&'static [&'static [u8]]] {
     KERNELS
 }
 
+const BREAK: &str = "v.token_embd.img_break";
 /// Patches that go through an MLP at once.
 const ROWS: usize = 4096;
 const F32: usize = size_of::<f32>();
@@ -107,6 +109,8 @@ struct Sizes {
     /// Patches along each side of a token.
     merge: usize,
     tokens: (usize, usize),
+    /// Pixels along the longest side of an image, for `Size::Edge`.
+    edge: usize,
     tiling: Option<Tiling>,
     epsilon: f32,
 }
@@ -126,14 +130,18 @@ impl Sizes {
         let (patch_side, merge) = if kind.fused { (patch_side * merge, 1) } else { (patch_side, merge) };
         ensure!(heads > 0 && d % heads == 0 && d % 32 == 0 && d <= 8192, "{heads} heads for {d} values");
         let (head, layers) = (d / heads, u("block_count")?);
-        let kernel = layers == 0 || [64, 72, 96].contains(&head);
-        ensure!(kernel, "heads of {head} values, and there are kernels for 64, 72 and 96");
+        let kernel = layers == 0 || [64, 72, 96, 128].contains(&head);
+        ensure!(kernel, "heads of {head} values, and there are kernels for 64, 72, 96 and 128");
         let hidden = u("feed_forward_length")?;
         let mut names = ["layer_norm_epsilon", "layer_norm_eps"].iter();
         let epsilon = names.find_map(|name| model.f64(&format!("clip.vision.attention.{name}")).ok());
         let side = patch_side * merge;
         let pixels = |key: &str| u(key).ok().map(|n| n / (side * side));
-        let most = pixels("image_max_pixels").map_or(kind.tokens.1, |n| n.clamp(1, kind.tokens.1));
+        let edge = u("preproc_image_size").unwrap_or(kind.tokens.1.isqrt() * side);
+        let most = match kind.size {
+            Size::Edge => edge.div_ceil(side).pow(2),
+            _ => pixels("image_max_pixels").map_or(kind.tokens.1, |n| n.clamp(1, kind.tokens.1)),
+        };
         let least = pixels("image_min_pixels").unwrap_or(kind.tokens.0).clamp(1, most);
         Ok(Self {
             kind,
@@ -145,6 +153,7 @@ impl Sizes {
             patch_side,
             merge,
             tokens: (least, most),
+            edge,
             tiling: kind.tiled.then(|| Tiling::read(model, side)).transpose()?,
             epsilon: epsilon.unwrap_or(1e-6) as f32,
         })
@@ -216,6 +225,8 @@ pub struct Vision {
     /// Places along a side of the grid of learned embeddings, or in each of two rows of them.
     grid: usize,
     sizes: Sizes,
+    /// The embedding after each row of tokens but the last, if there is one.
+    row_end: Option<Vec<f32>>,
     pub reader: Reader,
 }
 
@@ -229,7 +240,7 @@ impl Vision {
 
     fn from_file(gpu: &Gpu, model: &Gguf, placeholder: u32, width: usize, home: Home) -> Result<Self> {
         let sizes = Sizes::read(model)?;
-        let Sizes { kind, d, heads, patch_side, merge: side, tokens, tiling, .. } = sizes;
+        let Sizes { kind, d, heads, patch_side, merge: side, tokens, edge, tiling, .. } = sizes;
         let three = |key: &str| -> Result<[f32; 3]> {
             let values = model.arr(&format!("clip.vision.{key}"))?.iter();
             let values: Vec<f32> = values.filter_map(Value::as_f64).map(|v| v as f32).collect();
@@ -251,7 +262,12 @@ impl Vision {
             std,
             tiling,
             first: model.u64("clip.vision.image_input_max_pixels").map_or(usize::MAX, |n| n.max(1) as usize),
+            edge,
+            breaks: model.tensor(BREAK).is_some(),
         };
+        let values = |t: &TensorInfo| codecs::dequant_row(t.ty.id(), model.data(t), t.n_elements() as usize);
+        let row_end = model.tensor(BREAK).map(values);
+        ensure!(row_end.as_ref().is_none_or(|v| v.len() == width), "{BREAK} is not for a model of {width}");
 
         let tables = matches!(kind.grid, Grid::Tables);
         let places = model.tensor("v.position_embd.weight").map_or(1, |t| t.n_rows());
@@ -347,10 +363,15 @@ impl Vision {
             };
             Ok(Exit { norm, joined, shift, merge })
         })?;
-        let base = kind.turn.as_ref().map_or(1.0, |turn| turn.base).powf(-2.0 / (head / 2) as f32);
-        let frequencies: Vec<f32> = (0..head as i32 / 4).map(|i| base.powi(i)).collect();
+        // of the pairs that turn with the first coordinate, and then of the others
+        let (base, between) = kind.turn.as_ref().map_or((1.0, false), |turn| (turn.base, turn.between));
+        let of = |half: usize| {
+            let start = if half == 1 && between { 0.5 } else { 0.0 };
+            (0..head / 4).map(move |i| base.powf(-4.0 * (i as f32 + start) / head as f32))
+        };
+        let frequencies: Vec<f32> = of(0).chain(of(1)).collect();
         let (entry, exit) = (Part::new(gpu, home, entry)?, Part::new(gpu, home, exit)?);
-        Ok(Self { entry, blocks, exit, frequencies: gpu.upload(&frequencies)?, grid, sizes, reader })
+        Ok(Self { entry, blocks, exit, frequencies: gpu.upload(&frequencies)?, grid, sizes, row_end, reader })
     }
 
     /// The embeddings of the images of a prompt that are not wholly within its first `known` tokens.
@@ -366,7 +387,7 @@ impl Vision {
         let whole = columns == merge * image.columns && rows == merge * image.rows;
         let right = whole && image.tokens() > 0 && image.pixels.len() == 3 * image.width * image.height;
         ensure!(right, "not a prepared image");
-        ensure!(image.tokens() <= self.sizes.most(), "an image of {} tokens", image.tokens());
+        ensure!(image.columns * image.rows <= self.sizes.most(), "an image of {} tokens", image.tokens());
         if matches!(kind.grid, Grid::Tables) {
             ensure!(columns.max(rows) <= self.grid, "{columns} x {rows} patches for {} places", self.grid);
         }
@@ -550,7 +571,7 @@ impl Vision {
             }
         }
         let (base, exit) = (self.exit.bring(gpu, &room)?, &self.exit.tensors);
-        let tokens = image.tokens();
+        let tokens = image.columns * image.rows;
         match &exit.norm {
             _ if kind.pooled => {
                 ensure!(before == 0 && exit.norm.is_none(), "a last norm or row where none is expected");
@@ -564,7 +585,8 @@ impl Vision {
             // the usual norm, whatever those of the blocks are
             Some(last) => {
                 let (halves, floats) = if exit.joined.is_some() { (0, x.ptr) } else { (y.ptr, 0) };
-                norm_of(base, last, x.ptr, halves, floats, (n, d), if kind.rms { 1e-6 } else { epsilon }, false)?
+                let epsilon = if kind.rms && !kind.rms_last { 1e-6 } else { epsilon };
+                norm_of(base, last, x.ptr, halves, floats, (n, d), epsilon, kind.rms_last)?
             }
             None => gpu.launch("vit_halves", (n * d).div_ceil(256), 256, args![x.ptr, y.ptr, (n * d) as i64])?,
         }
@@ -579,14 +601,20 @@ impl Vision {
             let last = i + 1 == exit.merge.len();
             let y = gpu.alloc(tokens * matrix.n.next_multiple_of(32) * if last { F32 } else { F16 })?;
             let row = if last { matrix.n } else { matrix.n.next_multiple_of(32) };
-            let then = if last { Then::Floats } else { kind.merging };
+            let then = match i {
+                _ if last => Then::Floats,
+                0 if kind.plain_first => Then::Halves,
+                _ => kind.merging,
+            };
             product(base, matrix, None, from, y.ptr, row, tokens, then)?;
             from = y.ptr;
             kept.push(y);
         }
         let k = exit.merge.last().map_or(0, |m| m.n);
         let values = gpu.read(from, tokens * k)?;
-        Ok(order.sorted(values, k))
+        let values = order.sorted(values, k);
+        let Some(row_end) = &self.row_end else { return Ok(values) };
+        Ok(values.chunks(image.columns * k).collect::<Vec<_>>().join(&row_end[..]))
     }
 }
 

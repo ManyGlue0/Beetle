@@ -20,6 +20,10 @@ pub struct Reader {
     pub(crate) tiling: Option<Tiling>,
     /// An image with more pixels is brought down to so many first.
     pub(crate) first: usize,
+    /// The longest side of an image for `Size::Edge`.
+    pub(crate) edge: usize,
+    /// The encoder gives a token of its own after each row but the last.
+    pub(crate) breaks: bool,
 }
 
 /// How the size is chosen to which an image is resized.
@@ -32,6 +36,8 @@ pub(crate) enum Size {
     Shape,
     /// Its own, filled up to whole tokens, unless it has too many of them.
     Own,
+    /// Its own, or brought down to a longest side, and then both up to whole tokens.
+    Edge,
 }
 
 /// How an image is brought to another size.
@@ -41,6 +47,9 @@ pub(crate) enum Resize {
     Smooth(Filter),
     /// Between the four pixels around each place, without smoothing images that get smaller.
     Between,
+    /// From the sixteen pixels around each place, without smoothing either, and without rounding or limits. As OpenCV
+    /// does it.
+    Cubic,
 }
 
 impl ImageReader for Reader {
@@ -59,8 +68,12 @@ impl ImageReader for Reader {
             Size::Sides { even } => self.by_sides(image.width, image.height, even),
             Size::Shape => self.by_shape(image.width, image.height),
             Size::Own => self.its_own(image.width, image.height),
+            Size::Edge => self.by_edge(image.width, image.height),
         };
-        let prepared = self.normalized(&self.resize(image, width, height));
+        let prepared = match self.resize {
+            Resize::Cubic => self.from_floats(width, height, &cubic(image, width, height)),
+            _ => self.normalized(&self.resize(image, width, height)),
+        };
         Prepared { hash: image.hash(&[width, height]), ..prepared }
     }
 }
@@ -70,12 +83,21 @@ impl Reader {
         match self.resize {
             Resize::Smooth(filter) => image.resized(width, height, filter),
             Resize::Between => between(image, width, height),
+            Resize::Cubic => {
+                let rgb = cubic(image, width, height).into_iter().map(|v| v.round().clamp(0.0, 255.0) as u8).collect();
+                Image { width, height, rgb }
+            }
         }
     }
 
     /// An image in the size it is read in, but for what is missing to whole tokens.
     pub(crate) fn normalized(&self, image: &Image) -> Prepared {
-        let &Image { width, height, ref rgb } = image;
+        let rgb: Vec<f32> = image.rgb.iter().map(|&v| f32::from(v)).collect();
+        Prepared { hash: image.hash(&[]), ..self.from_floats(image.width, image.height, &rgb) }
+    }
+
+    /// The same for values that are not rounded, without a hash.
+    fn from_floats(&self, width: usize, height: usize, rgb: &[f32]) -> Prepared {
         let [full_width, full_height] = [width, height].map(|n| n.next_multiple_of(self.side));
         let normal = |c: usize, v: f32| (v / 255.0 - self.mean[c]) / self.std[c];
         let mut pixels = Vec::with_capacity(3 * full_width * full_height);
@@ -83,7 +105,7 @@ impl Reader {
             // what is added has the value -1, as in llama.cpp
             let empty = normal(c, -1.0);
             for row in rgb.chunks_exact(3 * width) {
-                pixels.extend(row.iter().skip(c).step_by(3).map(|&v| normal(c, f32::from(v))));
+                pixels.extend(row.iter().skip(c).step_by(3).map(|&v| normal(c, v)));
                 pixels.resize(pixels.len().next_multiple_of(full_width), empty);
             }
             pixels.resize((c + 1) * full_width * full_height, empty);
@@ -94,7 +116,8 @@ impl Reader {
             pixels,
             columns: full_width / self.side,
             rows: full_height / self.side,
-            hash: image.hash(&[]),
+            breaks: self.breaks,
+            hash: 0,
         }
     }
 
@@ -157,6 +180,15 @@ impl Reader {
         (columns * self.side, rows * self.side)
     }
 
+    fn by_edge(&self, width: usize, height: usize) -> (usize, usize) {
+        let ratio = width.max(height) as f64 / self.edge as f64;
+        let size = |n: usize| {
+            let n = if ratio > 1.0 { ((n as f64 / ratio).round_ties_even() as usize).max(1) } else { n };
+            n.next_multiple_of(self.side)
+        };
+        (size(width), size(height))
+    }
+
     fn its_own(&self, width: usize, height: usize) -> (usize, usize) {
         let (side, most) = (self.side, self.tokens.1);
         let tokens = |w: usize, h: usize| w.div_ceil(side) * h.div_ceil(side);
@@ -171,6 +203,41 @@ impl Reader {
         }
         (w, h)
     }
+}
+
+fn cubic(image: &Image, width: usize, height: usize) -> Vec<f32> {
+    if (image.width, image.height) == (width, height) {
+        return image.rgb.iter().map(|&v| f32::from(v)).collect();
+    }
+    // for every pixel of a side, the four it is made of and their weights
+    let places = |from: usize, to: usize| -> Vec<([usize; 4], [f32; 4])> {
+        const A: f32 = -0.75;
+        let scale = from as f64 / to as f64;
+        let place = |i: usize| {
+            let at = ((i as f64 + 0.5) * scale - 0.5) as f32;
+            let (x, y) = (at - at.floor(), 1.0 - (at - at.floor()));
+            let near = |x: f32| ((A + 2.0) * x - (A + 3.0)) * x * x + 1.0;
+            let (first, second, third) = (A * x * y * y, near(x), near(y));
+            let pixel = |j: i64| (at.floor() as i64 + j - 1).clamp(0, from as i64 - 1) as usize;
+            ([0, 1, 2, 3].map(pixel), [first, second, third, 1.0 - first - second - third])
+        };
+        (0..to).map(place).collect()
+    };
+    let (columns, rows) = (places(image.width, width), places(image.height, height));
+    // the rows of the image in their new width
+    let wide = |row: &[u8]| -> Vec<f32> {
+        let value = |(from, weights): &([usize; 4], [f32; 4]), c: usize| -> f32 {
+            from.iter().zip(weights).map(|(x, w)| w * f32::from(row[3 * x + c])).sum()
+        };
+        columns.iter().flat_map(|place| [0, 1, 2].map(|c| value(place, c))).collect()
+    };
+    let wide: Vec<Vec<f32>> = image.rgb.chunks_exact(3 * image.width).map(wide).collect();
+    let row = |(from, weights): &([usize; 4], [f32; 4])| {
+        let [a, b, c, d] = from.map(|y| &wide[y][..]);
+        let &[p, q, r, s] = weights;
+        (0..3 * width).map(move |i| p * a[i] + q * b[i] + r * c[i] + s * d[i]).collect::<Vec<_>>()
+    };
+    rows.iter().flat_map(row).collect()
 }
 
 fn between(image: &Image, width: usize, height: usize) -> Image {
@@ -216,6 +283,8 @@ mod tests {
         std: [0.5; 3],
         tiling: None,
         first: usize::MAX,
+        edge: 0,
+        breaks: false,
     };
 
     #[test]
@@ -286,5 +355,21 @@ mod tests {
         let ramp = Image { width: 8, height: 2, rgb: (0..16).flat_map(|i| [i % 8 * 10, 7, 255]).collect() };
         let half = between(&ramp, 4, 1);
         assert_eq!(half.rgb, [5, 7, 255, 25, 7, 255, 45, 7, 255, 65, 7, 255]);
+    }
+    #[test]
+    fn longest_sides() {
+        let reader = Reader { side: 28, size: Size::Edge, resize: Resize::Cubic, edge: 1540, breaks: true, ..READER };
+        assert_eq!(reader.by_edge(100, 28), (112, 28));
+        assert_eq!(reader.by_edge(1540, 1541), (1540, 1540));
+        assert_eq!(reader.by_edge(3080, 101), (1540, 56));
+        assert_eq!(reader.by_edge(3080, 1), (1540, 28));
+        let ramp = Image { width: 8, height: 1, rgb: (0..8).flat_map(|i| [i * 10, 7, 255]).collect() };
+        let p = reader.prepare(&ramp);
+        assert_eq!((p.columns, p.rows, p.tokens()), (1, 1, 1));
+        // 20, 30, 40 and 50 times what the cubic with -0.75 gives them 0.643 past the second
+        let at = |x: usize| (p.pixels[x] * 0.5 + 0.5) * 255.0;
+        assert!((at(14) - 36.1005).abs() < 1e-3, "{}", at(14));
+        assert!(at(0) < 0.0, "{}", at(0));
+        assert_eq!(Prepared { columns: 3, rows: 4, ..p }.tokens(), 15);
     }
 }

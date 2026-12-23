@@ -6,13 +6,17 @@ use std::sync::OnceLock;
 
 use monopoly_core::{Gguf, Sampling, Value};
 use monopoly_mistral::{Engine, Options};
-use monopoly_runtime::{Model, Row};
-use monopoly_testing::{Build, GREEDY, ROUNDING, adapters, alone, apart, begin, go_on, going_back, leads_to, text};
+use monopoly_runtime::{Image, Model, Row};
+use monopoly_testing::{
+    Build, GREEDY, ROUNDING, adapters, alone, apart, around, ask, begin, go_on, going_back, leads_to, picture, text,
+};
+use monopoly_vision::tiny;
 
 const ARCH: &str = "nemochonk";
 const D: usize = 384;
 const FF: usize = 640;
 const VOCAB: usize = 288;
+const IMAGE: usize = 280;
 /// Experts, those a token goes to, their size, and what they read. About half of the scores are near 0, so that it
 /// matters little which of two experts a token goes to after a near-tie.
 const EXPERTS: [usize; 4] = [24, 16, 256, 128];
@@ -92,7 +96,7 @@ fn write(merged: HashMap<String, Vec<f32>>) -> PathBuf {
     each("attention.head_count_kv", &|&(attention, _)| attention as usize);
     each("feed_forward_length", &|&(_, what)| if what == Inner::Dense { FF } else { 0 });
     each("expert_feed_forward_length", &|&(_, what)| if what == Inner::Experts { inner } else { 0 });
-    b.vocabulary("tekken-num3", VOCAB, &[(256, "ab")]);
+    b.vocabulary("tekken-num3", VOCAB, &[(256, "ab"), (IMAGE, "[IMG]")]);
     b.file.kv("tokenizer.ggml.merges", Value::Arr(vec![Value::Str("a b".into())]));
 
     b.matrix("token_embd.weight", D, VOCAB, false);
@@ -223,6 +227,32 @@ fn on_the_cpu() {
     let _alone = alone();
     let experts = LAYERS[..LAYERS.len() - 1].iter().filter(|(_, what)| *what == Inner::Experts).count();
     monopoly_testing::on_the_cpu(load, experts, VOCAB);
+}
+
+/// Images in several streams, and in chunks that split them between the rows and in them.
+#[test]
+fn images() {
+    let _alone = alone();
+    let encoder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("small-mistral-vision.gguf");
+    tiny::write(&encoder, &tiny::PIXTRAL, D).unwrap();
+    let load = |chunk, streams| {
+        load(Options { images: Some(encoder.clone()), chunk: Some(chunk), streams, ..Options::default() })
+    };
+    let mut e = load(64, 2);
+    let words: Vec<u32> = text(36, 13, VOCAB).into_iter().filter(|&t| t != IMAGE as u32).collect();
+    let noise = picture(28 * 5, 28 * 7, 1);
+    let white = Image { rgb: vec![255; noise.rgb.len()], ..noise.clone() };
+    let [one, other] = [noise, white].map(|image| around(e.images().unwrap(), &words[..30], &image, &words[30..]));
+    // with an embedding after each of six rows
+    assert_eq!(one.len(), words.len() + 5 * 7 + 6);
+    let (_, _, want) = ask(&mut e, 0, &one);
+    let differs = apart(&want, &ask(&mut e, 1, &other).2);
+    assert!(differs > 2.0 * ROUNDING, "another image makes a difference of {differs}");
+    for chunk in [36, 50, 128] {
+        let off = apart(&want, &ask(&mut load(chunk, 1), 0, &one).2);
+        assert!(off < ROUNDING, "in chunks of {chunk}: {off}");
+    }
+    assert_eq!(e.reusable(1, &other), other.len());
 }
 
 /// The DeltaNets only remember what is after the last token, or after the prompt.

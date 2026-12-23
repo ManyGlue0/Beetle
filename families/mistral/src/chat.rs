@@ -11,7 +11,7 @@
 //!
 //! without the line breaks. The tools and the settings come before the first question. The model opens its reasoning
 //! itself or leaves it out; it cannot be told not to reason. Nothing closes a call but the next one or the end. An
-//! image is `[IMG]`.
+//! image is `[IMG]`, after which the engine puts `[IMG_END]`.
 
 use std::sync::Arc;
 
@@ -25,6 +25,8 @@ use serde_json::{Value, json};
 
 /// What stands for a part of an image.
 pub const IMAGE_TOKEN: &str = "[IMG]";
+/// An image, whose rows but the last end with an embedding from the encoder's file.
+const IMAGE: &str = "[IMG][IMG_END]";
 const START: &str = "<s>";
 const END: &str = "</s>";
 const THINK: &str = "[THINK]";
@@ -160,7 +162,7 @@ impl Run {
             first &= words.is_empty();
             done = image.at;
             if !self.moved {
-                p.format(IMAGE_TOKEN);
+                p.format(IMAGE);
                 p.images.push(image.data.clone());
                 (self.text, first) = (false, false);
             }
@@ -188,7 +190,7 @@ fn write(p: &mut Prompt, messages: &[Message], mut before: Option<(&[Value], Eff
                 p.format("[INST]");
                 let mut state = Run { moved: image_goes_first(run), ..Run::default() };
                 if state.moved {
-                    p.format(IMAGE_TOKEN);
+                    p.format(IMAGE);
                     p.images.extend(run.iter().flat_map(|m| &m.images).map(|image| image.data.clone()));
                 }
                 run.iter().for_each(|m| state.content(p, m));

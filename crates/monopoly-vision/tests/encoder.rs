@@ -7,7 +7,7 @@ use monopoly_core::codecs::dequant_row;
 use monopoly_core::sampling::Rng;
 use monopoly_cuda::{Gpu, Limits};
 use monopoly_runtime::{Image, ImageReader, Prepared};
-use monopoly_vision::tiny::{self, GEMMA, GEMMA_12B, INKLING, LFM2, LFM3, MUSE, MUSE_1, QWEN3, Tiny};
+use monopoly_vision::tiny::{self, GEMMA, GEMMA_12B, INKLING, LFM2, LFM3, MUSE, MUSE_1, PIXTRAL, QWEN3, Tiny};
 use monopoly_vision::{Home, Vision};
 
 /// Values of an embedding of the text model.
@@ -252,6 +252,81 @@ fn encode(m: &Cpu, tiny: &Tiny, image: &Prepared) -> Vec<f32> {
     m.linear("mm.2", &x, 2 * d)
 }
 
+/// The encoder of Mistral.
+fn encode_pixtral(m: &Cpu, tiny: &Tiny, image: &Prepared) -> Vec<f32> {
+    let &Tiny { d, heads, hidden, layers, patch, .. } = tiny;
+    let (head, columns, rows) = (d / heads, image.width / patch, image.height / patch);
+    let area = patch * patch;
+    let mut patches = Vec::new();
+    // row by row, and not token by token
+    for (row, column) in (0..rows * columns).map(|i| (i / columns, i % columns)) {
+        for i in 0..3 * area {
+            let (y, x) = (row * patch + i / patch % patch, column * patch + i % patch);
+            patches.push(image.pixels[(i / area * image.height + y) * image.width + x]);
+        }
+    }
+    let mut x = m.norm("v.pre_ln", &m.linear("v.patch_embd", &patches, 3 * area));
+    for l in 0..layers {
+        let name = |s: &str| format!("v.blk.{l}.{s}");
+        let normed = m.norm(&name("ln1"), &x);
+        let [mut q, mut k, v] = ["attn_q", "attn_k", "attn_v"].map(|s| m.linear(&name(s), &normed, d));
+        for values in [&mut q, &mut k] {
+            for (t, row) in values.chunks_mut(d).enumerate() {
+                for (i, pair) in row.chunks_mut(2).enumerate() {
+                    // the pairs of a head: half of them for the row, with every second frequency, then for the column
+                    // with the ones between
+                    let (i, quarter) = (i % (head / 2), head / 4);
+                    let (place, step) = match i < quarter {
+                        true => (t / columns, 2 * i),
+                        false => (t % columns, 2 * (i - quarter) + 1),
+                    };
+                    let angle = place as f32 * 1e4f32.powf(-2.0 * step as f32 / head as f32);
+                    let (a, b) = (pair[0], pair[1]);
+                    pair[0] = a * angle.cos() - b * angle.sin();
+                    pair[1] = a * angle.sin() + b * angle.cos();
+                }
+            }
+        }
+        let mut out = vec![0f32; x.len()];
+        for (t, out) in out.chunks_mut(d).enumerate() {
+            for h in (0..d).step_by(head) {
+                let part = |values: &[f32], t: usize| values[t * d + h..][..head].to_vec();
+                let query = part(&q, t);
+                let dot = |s: usize| query.iter().zip(part(&k, s)).map(|(q, k)| q * k).sum::<f32>();
+                let scores: Vec<f32> = (0..rows * columns).map(|s| dot(s) / (head as f32).sqrt()).collect();
+                let most = scores.iter().copied().fold(f32::MIN, f32::max);
+                let sum: f32 = scores.iter().map(|s| (s - most).exp()).sum();
+                for (s, score) in scores.iter().enumerate() {
+                    let weight = (score - most).exp() / sum;
+                    out[h..][..head].iter_mut().zip(part(&v, s)).for_each(|(o, v)| *o += weight * v);
+                }
+            }
+        }
+        x.iter_mut().zip(m.linear(&name("attn_out"), &out, d)).for_each(|(x, v)| *x += v);
+        let normed = m.norm(&name("ln2"), &x);
+        let [gate, up] = ["ffn_gate", "ffn_up"].map(|s| m.linear(&name(s), &normed, d));
+        let inner: Vec<f32> = up.iter().zip(gate).map(|(up, g)| up * g / (1.0 + (-g).exp())).collect();
+        x.iter_mut().zip(m.linear(&name("ffn_down"), &inner, hidden)).for_each(|(x, v)| *x += v);
+    }
+    let x = m.norm("mm.input_norm", &x);
+    let mut out = Vec::new();
+    for row in (0..rows).step_by(2) {
+        if row > 0 {
+            out.extend(m.values("v.token_embd.img_break"));
+        }
+        for column in (0..columns).step_by(2) {
+            let corner = row * columns + column;
+            let token = [corner, corner + 1, corner + columns, corner + columns + 1];
+            let joined: Vec<f32> = (0..4 * d).map(|i| x[token[i % 4] * d + i / 4]).collect();
+            let mut inner = m.linear("mm.1", &m.linear("mm.patch_merger", &joined, 4 * d), d);
+            let tanh = |v: f32| ((2.0 / std::f32::consts::PI).sqrt() * (v + 0.044715 * v.powi(3))).tanh();
+            inner.iter_mut().for_each(|v| *v *= 0.5 * (1.0 + tanh(*v)));
+            out.extend(m.linear("mm.2", &inner, WIDTH));
+        }
+    }
+    out
+}
+
 /// The encoders of Gemma 4.
 fn encode_gemma(m: &Cpu, tiny: &Tiny, image: &Prepared) -> Vec<f32> {
     let &Tiny { d, heads, hidden, layers, grid, .. } = tiny;
@@ -369,7 +444,11 @@ fn check(name: &str, tiny: &Tiny, home: Home, limit: f32) {
         let rgb = (0..3 * width * height).map(|_| (rng.uniform() * 256.0) as u8).collect();
         let image = vision.reader.prepare(&Image { width, height, rgb });
         let gemma = [GEMMA.name, GEMMA_12B.name].contains(&tiny.name);
-        let want = if gemma { encode_gemma(&cpu, tiny, &image) } else { encode(&cpu, tiny, &image) };
+        let want = match gemma {
+            true => encode_gemma(&cpu, tiny, &image),
+            false if tiny.name == PIXTRAL.name => encode_pixtral(&cpu, tiny, &image),
+            false => encode(&cpu, tiny, &image),
+        };
         let got = vision.encode(&gpu, &image).unwrap();
         assert_eq!((got.len(), want.len()), (image.tokens() * WIDTH, image.tokens() * WIDTH));
         let size = want.iter().map(|v| v * v).sum::<f32>().sqrt();
@@ -422,6 +501,11 @@ fn gemma_12b() {
 }
 
 #[test]
+fn pixtral() {
+    check("small-pixtral-vision.gguf", &PIXTRAL, Home::Vram, 1e-2);
+}
+
+#[test]
 fn from_ram() {
     check("small-ram-vision.gguf", &MUSE, Home::Ram, 5e-2);
 }
@@ -466,7 +550,7 @@ fn rainbow() {
         [[1.0, t, p], [q, 1.0, p], [p, 1.0, t], [p, q, 1.0], [t, p, 1.0], [1.0, p, q]][hue as usize % 6]
     };
     let pixels = (0..3).flat_map(|c| (0..N * N).map(move |i| color(i)[c])).collect();
-    let image = Prepared { width: N, height: N, pixels, columns: N / 40, rows: N / 40, hash: 0 };
+    let image = Prepared { width: N, height: N, pixels, columns: N / 40, rows: N / 40, breaks: false, hash: 0 };
     let rows = vision.encode(&gpu, &image).unwrap();
     for i in [0, 1, 2, 97, 98, 99] {
         let r = &rows[i * WIDTH..][..WIDTH];

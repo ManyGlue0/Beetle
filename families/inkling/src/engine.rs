@@ -168,6 +168,7 @@ fn footprint<'a>(model: &'a Header, cfg: &'a Config, options: &Options) -> Resul
         }),
         ram: 0,
         chunks: vec![CHUNK],
+        long_chunks: &[],
         longest: cfg.context_length,
         places: &[Place::Gpu, Place::Cpu],
         order: Some(order),

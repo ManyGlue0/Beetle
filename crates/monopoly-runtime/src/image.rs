@@ -121,6 +121,10 @@ fn resampling(from: usize, to: usize, filter: Filter) -> Vec<(usize, Vec<f32>)> 
     (0..to).map(of_pixel).collect()
 }
 
+fn tokens(columns: usize, rows: usize, breaks: bool) -> usize {
+    columns * rows + if breaks { rows.saturating_sub(1) } else { 0 }
+}
+
 /// An image as a model's encoder takes it.
 #[derive(Clone, PartialEq)]
 pub struct Prepared {
@@ -131,13 +135,15 @@ pub struct Prepared {
     /// The tokens it becomes, which are read row by row.
     pub columns: usize,
     pub rows: usize,
+    /// One more token follows each row but the last.
+    pub breaks: bool,
     /// The same for images that give the same tokens.
     pub hash: u64,
 }
 
 impl Prepared {
     pub fn tokens(&self) -> usize {
-        self.columns * self.rows
+        tokens(self.columns, self.rows, self.breaks)
     }
 }
 
@@ -178,12 +184,13 @@ pub struct Span {
     pub first: usize,
     pub columns: usize,
     pub rows: usize,
+    pub breaks: bool,
     pub hash: u64,
 }
 
 impl Span {
     pub fn end(&self) -> usize {
-        self.first + self.columns * self.rows
+        self.first + tokens(self.columns, self.rows, self.breaks)
     }
 }
 
@@ -283,6 +290,7 @@ impl Input {
             first,
             columns: image.columns,
             rows: image.rows,
+            breaks: image.breaks,
             hash: image.hash,
         })
     }
@@ -363,7 +371,8 @@ mod tests {
     #[test]
     fn places() {
         let part = |columns, rows| {
-            Arc::new(Prepared { width: 0, height: 0, pixels: Vec::new(), columns, rows, hash: columns as u64 })
+            let hash = columns as u64;
+            Arc::new(Prepared { width: 0, height: 0, pixels: Vec::new(), columns, rows, breaks: false, hash })
         };
         let image = |columns, rows| vec![(Vec::new(), part(columns, rows))];
         let mut input = Input::place(&[1, 9, 2, 9], 9, vec![image(2, 2), image(3, 1)]).unwrap();

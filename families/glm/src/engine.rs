@@ -127,6 +127,7 @@ pub(crate) fn plan(model: &Header, cfg: &Config, options: &Options, free: Free) 
         rest: Box::new(rest),
         ram: options.copies * State::copy_bytes(cfg, drafts > 0),
         chunks: vec![chunk],
+        long_chunks: &[],
         longest,
         places: &[Place::Disk],
         order: None,
