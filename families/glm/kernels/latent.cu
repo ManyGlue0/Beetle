@@ -3,10 +3,15 @@
 
 // ---- MLA attention (absorbed, flash-style, f16 latent cache) -----------------------------------------
 // For query t and head h: score_s = scale * q[t][h] . C[sel[t][s]], softmax over s < cnt[t],
-// o[t][h] = sum_s p_s * C[sel[t][s]]. All 16 heads of a block share each key tile, keys are streamed
+// o[t][h] = sum_s p_s * C[sel[t][s]]. All MLA_HG heads of a block share each key tile, keys are streamed
 // in tiles of 32 with an online softmax. With splits > 1 the key range is split across blocks and
 // partial results go to `part` (combined by mla_combine), which keeps decode (T=1) parallel.
-constexpr int MLA_HG = 16, MLA_KT = 32;
+#if __CUDA_ARCH__ >= 800
+constexpr int MLA_HG = 16;
+#else
+constexpr int MLA_HG = 8;  // a block has 64 KB of shared memory at most, and 16 heads take 66
+#endif
+constexpr int MLA_KT = 32;
 
 // Latent cache formats: f16 [ctx][R], or Q8 = int8 [ctx][R] + f16 scale per 32 values [ctx][R/32].
 template <int R, bool Q8>
@@ -157,7 +162,7 @@ __device__ __forceinline__ void mla_combine(const float *part, float *o, int H, 
     }
 }
 
-// part must hold T * (H/16) * splits * (16*R + 32) floats when splits > 1.
+// part must hold T * H * splits * (R + 2) floats when splits > 1.
 
 // Q8 latent rows: per block of 32 values, d = amax / 127, q = round(x / d)
 MP_KERNEL void glm_quant_q8_rows(const float *x, int8_t *q, half *d, int64_t n_blocks) {

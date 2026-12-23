@@ -201,7 +201,7 @@ impl Gpu {
         let ctx = CudaContext::new(ordinal).context("opening the GPU (is an NVIDIA driver installed?)")?;
         // SAFETY: cudarc's own buffers, which the tracking is for, are not used
         unsafe { ctx.disable_event_tracking() };
-        let info = DeviceInfo {
+        let mut info = DeviceInfo {
             name: ctx.name()?,
             compute_capability: pretended().unwrap_or(ctx.compute_capability()?),
             total_vram: ctx.total_mem()?,
@@ -209,6 +209,9 @@ impl Gpu {
             l2_bytes: ctx.attribute(Attr::CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE)? as usize,
             shared: ctx.attribute(Attr::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)? as usize,
         };
+        if pretended().is_some_and(|(major, _)| major < 8) {
+            info.shared = info.shared.min(64 << 10);
+        }
         let (major, minor) = info.compute_capability;
         ensure!(
             (major, minor) >= (7, 5),
@@ -451,6 +454,13 @@ impl Gpu {
             "{name} takes parameters of {:?} bytes, not {:?}",
             kernel.params,
             args.iter().map(|a| size_of_val(*a)).collect::<Vec<_>>()
+        );
+        ensure!(
+            shared <= self.info.shared,
+            "{name} needs {} KiB of shared memory per block, and the {} has {}",
+            shared.div_ceil(1024),
+            self.info.name,
+            self.info.shared >> 10
         );
         // asked for once, since that waits for copies that are still running
         if shared > 48 << 10 && kernel.shared.load(Ordering::Relaxed) < shared {

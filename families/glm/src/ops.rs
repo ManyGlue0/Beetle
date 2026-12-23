@@ -409,7 +409,8 @@ pub fn latent(
 ) -> Result<()> {
     ensure!(heads.is_multiple_of(HEADS_PER_BLOCK), "{heads} heads (a multiple of {HEADS_PER_BLOCK})");
     let splits = latent_splits(t);
-    let (r, h) = (LATENT, HEADS_PER_BLOCK);
+    // as in the kernel: the blocks of an RTX 20 have too little shared memory for more
+    let (r, h) = (LATENT, if gpu.info.compute_capability.0 >= 8 { HEADS_PER_BLOCK } else { HEADS_PER_BLOCK / 2 });
     // queries and sums, a tile of keys, their products, and three values per head and one per key
     let shared = h * r * 4 + KEYS * r * 2 + h * KEYS * 4 + 3 * h * 4 + KEYS * 4;
     let args = args![

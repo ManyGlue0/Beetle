@@ -206,17 +206,15 @@ What is different on purpose:
 
 ## Qwen3.5 to 3.8, against llama.cpp
 
-This family comes from no other engine. It is compared with the `llama-server` that LM Studio 2.89.0 brings, with CUDA:
-a Qwen3.8-27B at UD-Q4_K_XL (16.2 GiB), greedy, December 2026. When it writes, the card is at its limit of 390 W.
+This family comes from no other engine. It is compared with llama.cpp b13638: a Qwen3.8-27B at UD-Q4_K_XL (16.2 GiB), greedy,
+December 2026. When it writes, the card is at its limit of 390 W. llama.cpp reads the prompt with `-ub 1024 -fa 1`, and its
+drafts are 4 per pass, which is its fastest.
 
 | | llama.cpp | Monopoly |
 |---|---|---|
-| Prompt of 4096 tokens | 1160 tok/s | 1104 tok/s |
-| Writing after it, without drafts | 38.8 tok/s | 40.6 tok/s |
-| Code, with 3 drafts per pass | 86.5 tok/s | 103.6 tok/s |
-| Code, with as many drafts as pay | | 116.6 tok/s |
-| A story, with drafts | 68.0 tok/s | 66 to 72 tok/s |
-| A picture and a question, 253 tokens | 609 tok/s | 757 tok/s |
+| Prompt of 4096 tokens | 1575 tok/s | 1405 tok/s |
+| Writing, mean of eight chat prompts, without drafts | 41.2 tok/s | 42.6 tok/s |
+| The same with drafts | 77.3 tok/s | 85.0 tok/s |
 
 Several requests at once, all tokens together:
 
@@ -228,8 +226,7 @@ Several requests at once, all tokens together:
 - **Logits:** of 256 tokens read one by one, the same one is the most likely after 253, and after 251 when they are read in
   chunks. Where they differ the two best are within 0.1 of each other. The KL divergence is 0.0012 on average and 0.015
   at most. With Qwen3.5-0.8B it is 500 to 503 of 512, and 0.0013 to 0.0014.
-- **Tokens:** 200 tokens are the same with drafts and without. The texts with drafts above are not quite the same in both
-  engines, because llama.cpp got them without the chat format.
+- **Tokens:** 200 tokens are the same with drafts and without.
 - **Images:** the same answers to questions about a test picture, in slightly different words after some 50 to 600
   characters. Only the 27B's encoder was tried.
 - **Prompts:** 18 conversations for Qwen3.5 and 36 for Qwen3.8, with tools and reasoning, are written as the templates in
@@ -265,14 +262,9 @@ repository in both programs, a DFlash2 at Q4_K_M for 1.5 and a DFlash for 1.0.
 
 | Muse Glimmer 1.5 | llama.cpp | Monopoly |
 |---|---|---|
-| Prompt of 2048 tokens | 1280 tok/s | 1324 tok/s |
-| Writing after it, without drafts | | 43.9 tok/s |
-| Code in Python, with drafts | 146 tok/s (7 per pass), 171 (15) | 160 tok/s |
-| Code in Rust | 154 tok/s (7), 166 (15) | 174 tok/s |
-| An explanation | 80 tok/s (7), 75 (15) | 83 tok/s |
-| A story | 59 tok/s (7), 55 (15) | 68 tok/s |
-| Mathematics | 155 tok/s (7), 187 (15) | 150 tok/s |
-| Mean of eight such prompts | 120 tok/s (7), 123 (15) | 120 tok/s |
+| Prompt of 4096 tokens | 1601 tok/s | 1574 tok/s |
+| Writing, mean of eight chat prompts, without drafts | 45.0 tok/s | 47.1 tok/s |
+| The same with drafts | 110.5 tok/s (7 per pass), 108.6 (15) | 101.3 tok/s |
 
 | Muse Glimmer 1.0 | llama.cpp | Monopoly |
 |---|---|---|
@@ -297,14 +289,17 @@ encoder stays in RAM.
 
 ## LFM 2 to 3, against llama.cpp
 
-Compared in the same way, greedy, December 2026. All of the model is in VRAM.
+Compared in the same way, greedy, December 2026. All of the model is in VRAM. Prompts have 4096 tokens, and llama.cpp reads them
+with `-ub 1024 -fa 1`. Writing is the mean of eight chat prompts with 300 tokens each.
 
 | | Prompt, llama.cpp | Monopoly | Writing, llama.cpp | Monopoly |
 |---|---|---|---|---|
-| LFM2-1.2B, Q4_K_M | 19,600 to 21,000 tok/s | 24,600 to 25,000 tok/s | 552 to 588 tok/s | 665 to 703 tok/s |
-| LFM3-1.7B, Q8_0 | 12,300 to 12,900 tok/s | 18,600 to 18,900 tok/s | 245 tok/s | 314 to 321 tok/s |
-| LFM2.5-8B-A1B, UD-Q4_K_XL | 12,260 tok/s | 17,113 tok/s | 360 tok/s | 411 tok/s |
-| LFM2.5-24B-A2B, UD-Q4_K_XL | 6,374 tok/s | 9,235 tok/s | 217 tok/s | 268 tok/s |
+| LFM2-1.2B, Q4_K_M | 30,600 tok/s | 29,500 tok/s | 626 tok/s | 784 tok/s |
+| LFM3-1.7B, Q8_0 | 20,700 tok/s | 18,300 tok/s | 235 tok/s | 326 tok/s |
+| LFM2.5-8B-A1B, UD-Q4_K_XL | 15,900 tok/s | 16,700 tok/s | 349 tok/s | 436 tok/s |
+| LFM2.5-24B-A2B, UD-Q4_K_XL | 9,540 tok/s | 9,410 tok/s | 213 tok/s | 274 tok/s |
+
+With `--chunk 2048` LFM3 reads 20,200 tok/s.
 
 With the experts of 20 of the 24B's 40 layers in RAM, llama.cpp reads 4096 tokens at 861 tok/s and writes 50 to 51 tok/s, and
 Monopoly 3270 to 3310 and 57 to 60 tok/s.
@@ -371,13 +366,11 @@ E4B, and 3 with the others.
 
 | | Prompt, llama.cpp | Monopoly | Writing, llama.cpp | Monopoly | With drafts, llama.cpp | Monopoly |
 |---|---|---|---|---|---|---|
-| E2B | 23,750 tok/s | 25,480 tok/s | 213 tok/s | 256 tok/s | 240 tok/s | 301 tok/s |
-| E4B | 10,000 tok/s | 9,470 tok/s | 124 tok/s | 162 tok/s | 209 tok/s | 251 tok/s |
-| 12B | 2,590 tok/s | 2,320 tok/s | 78 tok/s | 87 tok/s | 137 tok/s | 165 tok/s |
-| 26B-A4B | 4,590 tok/s | 5,380 tok/s | 121 tok/s | 153 tok/s | 169 tok/s | 230 tok/s |
-| 31B | 945 tok/s | 840 tok/s | 34.5 tok/s | 36.6 tok/s | 73.7 tok/s | 84.2 tok/s |
-
-Dense prompts are where llama.cpp is ahead, by 11 to 13% with the 12B and the 31B.
+| E2B | 23,750 tok/s | 28,500 tok/s | 213 tok/s | 256 tok/s | 240 tok/s | 301 tok/s |
+| E4B | 10,000 tok/s | 11,000 tok/s | 124 tok/s | 162 tok/s | 209 tok/s | 251 tok/s |
+| 12B | 2,590 tok/s | 2,980 tok/s | 78 tok/s | 87 tok/s | 137 tok/s | 165 tok/s |
+| 26B-A4B | 4,590 tok/s | 5,590 tok/s | 121 tok/s | 156 tok/s | 169 tok/s | 233 tok/s |
+| 31B | 945 tok/s | 1,060 tok/s | 34.5 tok/s | 37.3 tok/s | 73.7 tok/s | 88.4 tok/s |
 
 With the experts of 24 of the 26B's 30 layers in RAM, llama.cpp writes 31.5 tok/s, or 39.5 with drafts, and Monopoly 39.8,
 without drafts, which do not pay there (three of the prompts, 100 tokens each). The 31B with 48 of its 60 layers in RAM writes 3.6 tok/s, which is what the RAM

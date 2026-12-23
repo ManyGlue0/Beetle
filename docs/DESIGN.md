@@ -3,8 +3,8 @@
 One inference engine for many model families. It replaces FlashQwen, InklingEngine, GLM-SSD and DeepSeek-SSD, and
 makes adding a family a matter of writing one crate instead of one engine.
 
-Status: milestones 1 to 8 are done. The four ported families are as fast as in their engines, and those written for
-Monopoly are measured against llama.cpp ([PORTS.md](PORTS.md)). The first release comes after milestone 17.
+Status: all milestones are done but the release itself. The four ported families are as fast as in their engines, and those
+written for Monopoly are measured against llama.cpp ([PORTS.md](PORTS.md), [PERFORMANCE.md](PERFORMANCE.md)).
 Sections marked **open** are not decided yet.
 
 ## Decisions
@@ -254,7 +254,7 @@ Before the first release, each family with text, images, drafts and LoRA adapter
 15. **Video input**, as a series of pictures, in the same places. FFmpeg decodes the files. Done.
 16. **Spoken answers**, for the models that can speak: LFM3-Audio, LFM3-Omni and LFM2.5-Audio. Done.
 17. **The release.** Programs for Windows and Linux that run on RTX 20 to 50 cards, a one-line installer, and
-    `docs/PERFORMANCE.md` with speeds against other engines.
+    [PERFORMANCE.md](PERFORMANCE.md) with speeds against other engines ([RELEASING.md](RELEASING.md)).
 
 Training adapters for the new families comes later.
 
@@ -264,5 +264,6 @@ Training adapters for the new families comes later.
   treated as final before it runs.
 - **Sharing kernels costs speed.** A shared kernel replaces a family's own only when the benchmark shows no loss.
 - **Streaming with images** does not exist in any engine yet. It works in `Gpu` and `Cpu` modes first.
-- **Turing cards (RTX 20xx).** Qwen4 and Inkling run on them, while GLM's attention kernel needs Ampere's larger shared
-  memory. Minimum GPU is therefore per family until that kernel has a second version.
+- **Turing cards (RTX 20xx).** Their blocks have less shared memory, and they lack some tensor core products, so several
+  kernels have a second version for them. All tests pass with those on a newer card that is told to act like one
+  ([RELEASING.md](RELEASING.md)); no RTX 20 was at hand. Only training needs an RTX 30.
