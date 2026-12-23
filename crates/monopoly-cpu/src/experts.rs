@@ -63,9 +63,14 @@ pub struct Experts {
     pub add_up: bool,
 }
 
-/// Groups of hidden values, and rows of all experts of a token, that a thread takes at once.
+/// Groups of hidden values that a thread takes at once.
 const GROUPS: usize = 4;
-const ROWS: usize = 16;
+
+/// Of `n` rows, those of all experts of a token that a thread takes at once. In long pieces the RAM is faster, but
+/// there have to be some for every thread.
+fn piece(n: usize, threads: usize) -> usize {
+    (n / (3 * threads)).next_multiple_of(16).clamp(16, 64)
+}
 
 /// The parts of the block start at multiples of this.
 const ALIGN: usize = 32;
@@ -157,7 +162,7 @@ impl Experts {
 
         // then the outputs, each piece a range of the rows of every expert
         let x = activations(&layer.down.rows, &h, &h_scales, hidden);
-        self.pool.share(d, ROWS, &|rows| {
+        self.pool.share(d, piece(d, self.pool.threads()), &|rows| {
             let mut sums = vec![0f32; rows.len()];
             for (slot, x) in x.iter().enumerate() {
                 let e = ids[slot];
