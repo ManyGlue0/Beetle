@@ -167,7 +167,7 @@ fn footprint<'a>(model: &'a Header, cfg: &'a Config, options: &Options) -> Resul
             others + reserve() + drafter + streams * State::bytes_per_stream(cfg, kv, context)
         }),
         ram: 0,
-        chunks: [CHUNK; 2],
+        chunks: vec![CHUNK],
         longest: cfg.context_length,
         places: &[Place::Gpu, Place::Cpu],
         order: Some(order),

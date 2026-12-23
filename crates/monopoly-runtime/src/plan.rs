@@ -5,6 +5,8 @@ use monopoly_core::gib;
 
 /// Context to make room for if the model cannot have all it wants.
 const CONTEXT: usize = 32768;
+/// Context that is enough if with it the whole model fits in VRAM, or the head that drafts does.
+const SHORT_CONTEXT: usize = 16384;
 /// Contexts are whole multiples of this when they are as long as fits.
 const CONTEXT_STEP: usize = 4096;
 /// RAM to leave to the system and to other programs.
@@ -39,8 +41,8 @@ pub struct Footprint<'a> {
     pub rest: Box<dyn Fn(usize, usize, bool) -> usize + 'a>,
     /// RAM for something else than experts.
     pub ram: usize,
-    /// Tokens of a prompt to process at once: the best number, and a smaller one for when room is short.
-    pub chunks: [usize; 2],
+    /// Tokens of a prompt to process at once: the best number, and smaller ones for when room is short.
+    pub chunks: Vec<usize>,
     /// The longest context the model knows.
     pub longest: usize,
     /// Whether its experts can be in RAM for the CPU, and on the disk.
@@ -86,6 +88,9 @@ pub struct Plan {
     pub encoder_in_ram: usize,
 }
 
+/// The context, the chunk, whether to draft, and where the experts of each layer go.
+type Choice = (usize, usize, bool, Vec<Place>);
+
 impl Footprint<'_> {
     /// `n` layers for the CPU.
     fn on_cpu(&self, n: usize) -> Vec<Place> {
@@ -121,58 +126,61 @@ impl Footprint<'_> {
     }
 
     /// Decide what gives way for a model that does not fit. The CPU costs the most speed after the disk, so before it
-    /// come smaller chunks of the prompt and the head that drafts.
+    /// come smaller chunks of the prompt, half the context and the head that drafts.
     pub fn plan(&self, wishes: &Wishes, free: Free) -> Result<Plan> {
         let layers = self.experts.len();
         let known = |place| self.places.contains(&place);
         let context = wishes.context.unwrap_or(CONTEXT.min(self.longest));
-        let [chunk, small] = self.chunks.map(|chunk| wishes.chunk.unwrap_or(chunk));
+        let chunks = wishes.chunk.map_or(self.chunks.clone(), |chunk| vec![chunk]);
         let (head, last_head) = (wishes.head.unwrap_or(true), wishes.head.unwrap_or(false));
         if let Some(n) = wishes.cpu_layers {
             ensure!(n <= layers, "{n} layers on the CPU: the model has {layers}");
         }
         let on_cpu = |n: &usize| wishes.cpu_layers.is_none_or(|wanted| *n == wanted);
 
-        let mut plans = Vec::new();
+        let mut plans: Vec<Choice> = Vec::new();
         if known(Place::Gpu) && on_cpu(&0) {
-            let all = [(chunk, head), (small, head), (chunk, last_head), (small, last_head)];
-            plans.extend(all.map(|(chunk, head)| (chunk, head, vec![Place::Gpu; layers])));
+            let shorter = wishes.context.unwrap_or(SHORT_CONTEXT.min(self.longest));
+            for (head, context) in [(head, context), (head, shorter), (last_head, context), (last_head, shorter)] {
+                plans.extend(chunks.iter().map(|&chunk| (context, chunk, head, vec![Place::Gpu; layers])));
+            }
         }
         if known(Place::Cpu) {
-            let with = |head| (1..=layers).filter(on_cpu).map(move |n| (chunk, head, self.on_cpu(n)));
+            let chunk = chunks[0];
+            let with = |head| (1..=layers).filter(on_cpu).map(move |n| (context, chunk, head, self.on_cpu(n)));
             plans.extend(with(head).filter(|_| self.keep_head));
             plans.extend(with(last_head));
         }
-        let vram = |(chunk, head, places): &(usize, bool, Vec<Place>)| {
-            (self.rest)(context, *chunk, *head) + self.in_vram(places)
+        let vram = |(context, chunk, head, places): &Choice| {
+            (self.rest)(*context, *chunk, *head) + self.in_vram(places)
         };
         let enough = |ram: usize| {
             let allowed = wishes.ram.filter(|_| known(Place::Disk)).is_none_or(|most| ram <= most);
             ram == 0 || allowed && free.ram.is_none_or(|free| self.ram + ram + SPARE_RAM <= free)
         };
-        let in_ram = |(_, _, places): &(usize, bool, Vec<Place>)| self.in_ram(places);
+        let in_ram = |(.., places): &Choice| self.in_ram(places);
         // without the head less has to stay in RAM
         let mut in_vram = plans.iter().filter(|plan| vram(plan) <= free.vram);
         let fits = in_vram.clone().find(|plan| enough(in_ram(plan))).or_else(|| in_vram.next());
         let ram = fits.map_or(0, in_ram);
         let enough_ram = enough(ram);
 
-        let (chunk, head, places) = match fits {
+        let (context, chunk, head, places) = match fits {
             Some(plan) if enough_ram => plan.clone(),
             _ if known(Place::Disk) && wishes.cpu_layers.is_none() => {
-                let places = vec![Place::Disk; layers];
-                let options = [(chunk, last_head, places.clone()), (small, last_head, places)];
+                let on_disk = |&chunk: &usize| (context, chunk, last_head, vec![Place::Disk; layers]);
+                let options: Vec<Choice> = chunks.iter().map(on_disk).collect();
                 let Some(plan) = options.iter().find(|plan| vram(plan) < free.vram) else {
                     bail!(
                         "all but the experts takes {:.1} GiB of VRAM, and {:.1} GiB are free (a shorter context takes \
                          less)",
-                        gib(vram(&options[1])),
+                        gib(options.last().map_or(0, vram)),
                         gib(free.vram)
                     );
                 };
                 plan.clone()
             }
-            Some((_, _, places)) => bail!(
+            Some((.., places)) => bail!(
                 "{} layers have to stay in RAM and take {:.1} GiB, and only {:.1} GiB are free, some of which the \
                  system needs. A shorter context or smaller KV formats leave more of the model in VRAM.",
                 places.iter().filter(|place| **place == Place::Cpu).count(),
@@ -180,8 +188,8 @@ impl Footprint<'_> {
                 gib(free.ram.unwrap_or(0))
             ),
             None => bail!(
-                "the model does not fit in VRAM: with a context of {context} tokens it takes {:.1} GiB, and {:.1} GiB \
-                 are free",
+                "the model does not fit in VRAM: it takes {:.1} GiB or more, and {:.1} GiB are free (a shorter context \
+                 takes less)",
                 gib(plans.iter().map(vram).min().unwrap_or(0)),
                 gib(free.vram)
             ),
@@ -224,7 +232,7 @@ mod tests {
         Footprint {
             experts: vec![20; 4],
             rest: Box::new(rest),
-            chunks: [1024, 512],
+            chunks: vec![1024, 512],
             longest: 1 << 18,
             places,
             ram: 0,
@@ -261,10 +269,14 @@ mod tests {
         let all = 10 + 32 + 4 + 5 + 80;
         assert_eq!(get(any, all), Some((1024, true, 0)));
         assert_eq!(get(any, all - 1), Some((512, true, 0)));
-        assert_eq!(get(any, all - 3), Some((1024, false, 0)));
-        assert_eq!(get(any, all - 6), Some((512, false, 0)));
+        // half the context takes 16 less
+        let context = |vram| model.plan(&any, Free { vram, ram: None }).map(|p| p.context).ok();
+        assert_eq!((get(any, all - 3), context(all - 3)), (Some((1024, true, 0)), Some(28672)));
+        assert_eq!((get(any, all - 18), context(all - 18)), (Some((512, true, 0)), Some(16384)));
+        assert_eq!(get(any, all - 19), Some((1024, false, 0)));
+        assert_eq!(get(any, all - 23), Some((512, false, 0)));
         // the first layer in RAM only fills the buffer for it
-        assert_eq!(get(any, all - 8), Some((1024, false, 2)));
+        assert_eq!((get(any, all - 24), context(all - 24)), (Some((1024, false, 2)), Some(32768)));
         assert_eq!(get(any, all - 5 - 60), Some((1024, false, 4)));
         assert_eq!(get(any, all - 5 - 61), None);
         // a head that pays with layers in RAM stays with them
@@ -273,15 +285,16 @@ mod tests {
         let kept = |vram, ram| {
             dense.plan(&any, Free { vram, ram }).map(|p| (p.chunk, p.head, p.count(Place::Cpu))).ok()
         };
-        assert_eq!(kept(all - 6, None), Some((512, false, 0)));
-        assert_eq!(kept(all - 8, None), Some((1024, true, 2)));
+        assert_eq!(kept(all - 23, None), Some((512, false, 0)));
+        assert_eq!(kept(all - 24, None), Some((1024, true, 3)));
         assert_eq!(kept(all - 25, Some((2 << 30) + 40)), Some((1024, false, 2)));
         // what was asked for stays
-        assert_eq!(get(Wishes { head: Some(true), ..any }, all - 3), Some((1024, true, 2)));
-        assert_eq!(get(Wishes { chunk: Some(1024), ..any }, all - 1), Some((1024, false, 0)));
+        assert_eq!(get(Wishes { head: Some(true), ..any }, all - 19), Some((1024, true, 2)));
+        assert_eq!(get(Wishes { chunk: Some(1024), ..any }, all - 17), Some((1024, false, 0)));
+        assert_eq!(get(Wishes { context: Some(32768), ..any }, all - 3), Some((1024, false, 0)));
         assert_eq!(get(Wishes { context: Some(1024), ..any }, all - 31), Some((1024, true, 0)));
         assert_eq!(get(Wishes { cpu_layers: Some(3), ..any }, all), Some((1024, false, 3)));
-        assert_eq!(get(Wishes { cpu_layers: Some(0), ..any }, all - 8), None);
+        assert_eq!(get(Wishes { cpu_layers: Some(0), ..any }, all - 24), None);
         assert_eq!(get(Wishes { cpu_layers: Some(5), ..any }, all), None);
     }
 

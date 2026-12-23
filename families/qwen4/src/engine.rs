@@ -211,7 +211,7 @@ fn footprint<'a>(model: &'a Header, cfg: &'a Config, options: &Options) -> Resul
         experts,
         rest: Box::new(rest),
         ram: model.tensor(EMBEDDINGS).map_or(0, |t| t.n_bytes as usize),
-        chunks: [CHUNK, SMALL_CHUNK],
+        chunks: vec![CHUNK, SMALL_CHUNK],
         longest: cfg.context_length,
         places: if options.stream.is_some() { &[Place::Disk] } else { &[Place::Gpu, Place::Cpu, Place::Disk] },
         order: None,

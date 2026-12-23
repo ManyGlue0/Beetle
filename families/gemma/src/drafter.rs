@@ -89,6 +89,7 @@ pub fn shape(path: &Path, model: &Config) -> Result<DrafterShape> {
         vram: room(file.tensors.iter()),
         memory: vec![Memory::Changing(model.n_embd * F32)],
         scratch: sizes.scratch(model),
+        single: true,
         most: MOST,
         usual: USUAL,
         pass: PASS,

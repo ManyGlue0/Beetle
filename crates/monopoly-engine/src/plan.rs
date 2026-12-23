@@ -18,7 +18,7 @@ const F32: usize = size_of::<f32>();
 /// Context that is worth more than an image encoder that is always in VRAM. From RAM it takes a moment longer.
 const ROOMY: usize = 131_072;
 const MIB: usize = 1 << 20;
-/// Tokens of a prompt that are processed at once, and as few when room is short.
+/// Tokens of a prompt that are processed at once, and when room is short; half as many again if need be.
 const CHUNK: usize = 1024;
 const SMALL_CHUNK: usize = 512;
 /// VRAM to leave free: Windows moves memory out to RAM before the last of it is used. The rest is for recorded passes
@@ -32,7 +32,7 @@ pub struct Options {
     pub kv: KvFormats,
     /// Sequences that can be written at the same time, up to 8.
     pub streams: usize,
-    /// Tokens of a prompt that are processed at once. If not given: 1024, or 512 if only then everything fits.
+    /// Tokens of a prompt that are processed at once. If not given: 1024, or 512 or 256 if only then everything fits.
     pub chunk: Option<usize>,
     /// Most tokens to draft per pass; 0 leaves the drafter out. If not given: as many as pay, when it fits.
     pub drafts: Option<usize>,
@@ -121,7 +121,7 @@ fn footprint<'a, C: Config>(
         experts,
         rest: Box::new(rest),
         ram: ram_bytes(model),
-        chunks: [CHUNK, SMALL_CHUNK],
+        chunks: vec![CHUNK, SMALL_CHUNK, SMALL_CHUNK / 2],
         longest: shape.context,
         places: &[Place::Gpu, Place::Cpu],
         order: None,

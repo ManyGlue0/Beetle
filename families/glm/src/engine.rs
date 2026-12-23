@@ -126,7 +126,7 @@ pub(crate) fn plan(model: &Header, cfg: &Config, options: &Options, free: Free) 
         experts: layers.map(|l| l.shape.slot() * l.experts).collect(),
         rest: Box::new(rest),
         ram: options.copies * State::copy_bytes(cfg, drafts > 0),
-        chunks: [chunk; 2],
+        chunks: vec![chunk],
         longest,
         places: &[Place::Disk],
         order: None,

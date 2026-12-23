@@ -355,7 +355,12 @@ impl<N: Network> monopoly_runtime::Engine for Engine<N> {
     fn summary(&self) -> String {
         let adapter = self.adapted_by().map_or(String::new(), |name| format!(", adapted by {name}"));
         let images = if self.images().is_some() { ", takes images" } else { "" };
-        format!("{} KV cache{adapter}{images}", self.state.kv)
+        let on_cpu = match self.cpu_layers() {
+            0 => String::new(),
+            1 => ", 1 layer on the CPU".to_owned(),
+            n => format!(", {n} layers on the CPU"),
+        };
+        format!("{} KV cache{on_cpu}{adapter}{images}", self.state.kv)
     }
 
     fn reset(&mut self, stream: usize) -> Result<()> {

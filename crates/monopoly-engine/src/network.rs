@@ -109,6 +109,8 @@ pub struct DrafterShape {
     /// What it needs between its kernels in the scratch of the model's passes, like `Config::scratch`: these lists go
     /// after the model's.
     pub scratch: Vec<Vec<usize>>,
+    /// It needs them only in the scratch for one token.
+    pub single: bool,
     /// Most drafts per pass it can make, and how many it should if nothing else is said.
     pub most: usize,
     pub usual: usize,

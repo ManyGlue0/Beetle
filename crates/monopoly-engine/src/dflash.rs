@@ -156,6 +156,7 @@ pub fn shape(path: &Path, model: &Shape, kv: KvFormats, pass: f32) -> Result<Dra
         ropes: vec![c.rope],
         taps: c.taps,
         scratch: vec![vec![kv_values; 2]],
+        single: false,
         most: c.block - 1,
         usual: c.block - 1,
         // half a block costs as much as less

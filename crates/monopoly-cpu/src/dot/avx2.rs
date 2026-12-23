@@ -6,7 +6,8 @@ use std::arch::x86_64::*;
 
 use monopoly_core::codec_tables::*;
 use monopoly_core::codecs::{
-    self, F16, F32, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, MXFP4, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0R,
+    self, F16, F32, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, MXFP4, Q3_K, Q4_0, Q4_K, Q5_0, Q5_1,
+    Q5_K, Q6_K, Q8_0, Q8_0R,
 };
 
 use super::{Activations, Layout, NVFP4_VALUES};
@@ -213,15 +214,6 @@ unsafe fn group(fmt: u32, row: &[u8], g: usize) -> Group {
             let min = -scale * if high & 0x8000 != 0 { -0.125 } else { 0.125 };
             Group { q: signed(grid, |_| 0), scales: [scale; 2], mins: [min; 2] }
         }
-        IQ4_NL => {
-            let b = r.add(g * 18);
-            one(looked_up(&KVALUES_IQ4NL, b.add(2)), f16(b))
-        }
-        MXFP4 => {
-            let b = r.add(g * 17);
-            let e = u32::from(*b);
-            one(looked_up(&KVALUES_FP4, b.add(1)), f32::from_bits(if e < 2 { 0x0020_0000 << e } else { (e - 1) << 23 }))
-        }
         Q8_0R => {
             let b = r.add(block * 272);
             one(load(b.add(16 + 32 * j)), f16(b.add(2 * j)))
@@ -287,6 +279,57 @@ static MASKS: [u64; 256] = {
     }
     masks
 };
+
+// Formats whose blocks are groups with one scale.
+
+struct Block {
+    q: __m256i,
+    scale: f32,
+    min: f32,
+}
+
+/// Products of a row with several activations, which are added to `out`. `block` decodes a block of `size` bytes, and
+/// its values are not negative if `POSITIVE`.
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dots_of_groups<const POSITIVE: bool>(
+    (row, k, size): (*const u8, usize, usize),
+    xs: &[Activations],
+    out: &mut [f32],
+    block: impl Fn(*const u8) -> Block,
+) {
+    let ones = _mm256_set1_epi16(1);
+    let (mut sums, mut offsets) = ([_mm256_setzero_ps(); TOGETHER], [0f32; TOGETHER]);
+    for g in 0..k / 32 {
+        let b = row.add(g * size);
+        _mm_prefetch::<_MM_HINT_T0>(b.wrapping_add(AHEAD).cast());
+        let Block { q, scale, min } = block(b);
+        for ((x, sum), offset) in xs.iter().zip(&mut sums).zip(&mut offsets) {
+            let v = values(x, g);
+            let two = if POSITIVE { _mm256_maddubs_epi16(q, v) } else { products(q, v) };
+            let product = _mm256_cvtepi32_ps(_mm256_madd_epi16(two, ones));
+            let (a, b) = (*x.scales.get_unchecked(2 * g), *x.scales.get_unchecked(2 * g + 1));
+            let scales = _mm256_set_m128(_mm_set1_ps(scale * b), _mm_set1_ps(scale * a));
+            *sum = _mm256_fmadd_ps(product, scales, *sum);
+            if POSITIVE {
+                let [first, second] = [0, 1].map(|i| *x.sums.get_unchecked(2 * g + i) as f32);
+                *offset += min * (a * first + b * second);
+            }
+        }
+    }
+    out.iter_mut().zip(sums).zip(offsets).for_each(|((out, sum), offset)| *out = total(sum) + offset);
+}
+
+/// 16 for every value whose bit in the four bytes at `p` is set.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn fifth_bits(p: *const u8) -> __m256i {
+    let bytes = _mm256_set1_epi32(u32_at(p) as i32);
+    let each = _mm256_setr_epi64x(0, 0x0101_0101_0101_0101, 0x0202_0202_0202_0202, 0x0303_0303_0303_0303);
+    let bit = _mm256_set1_epi64x(0x8040_2010_0804_0201_u64 as i64);
+    let set = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(bytes, each), bit), bit);
+    _mm256_and_si256(set, _mm256_set1_epi8(16))
+}
 
 // The most common formats, a block of 256 values at a time.
 
@@ -381,17 +424,57 @@ unsafe fn scales_mins(b: *const u8, half: usize) -> (__m256, __m256) {
     (of(scales, b), of(mins, b.add(2)))
 }
 
-/// The products of a row with up to `TOGETHER` activations, for formats and rows made of blocks of 256 values; false
-/// for others.
+/// The products of a row with up to `TOGETHER` activations, for the formats that have a function for that; false for
+/// others.
 ///
 /// # Safety
 /// The CPU must have AVX2, FMA and F16C, and `row` and all of `xs` must have `k` values.
 #[target_feature(enable = "avx2,fma,f16c")]
 pub unsafe fn dots(fmt: u32, row: &[u8], k: usize, xs: &[Activations], out: &mut [f32]) -> bool {
-    if k % 256 != 0 {
-        return false;
-    }
     let (m4, row) = (_mm256_set1_epi8(15), row.as_ptr());
+    let signed = |q, scale| Block { q, scale, min: 0.0 };
+    match fmt {
+        Q8_0 => {
+            dots_of_groups::<false>((row, k, 34), xs, out, |b| signed(load(b.add(2)), f16(b)));
+            return true;
+        }
+        Q4_0 => {
+            let eight = _mm256_set1_epi8(8);
+            let block = |b: *const u8| signed(_mm256_sub_epi8(nibbles(b.add(2)), eight), f16(b));
+            dots_of_groups::<false>((row, k, 18), xs, out, block);
+            return true;
+        }
+        Q5_0 => {
+            let sixteen = _mm256_set1_epi8(16);
+            dots_of_groups::<false>((row, k, 22), xs, out, |b| {
+                let q = _mm256_or_si256(nibbles(b.add(6)), fifth_bits(b.add(2)));
+                signed(_mm256_sub_epi8(q, sixteen), f16(b))
+            });
+            return true;
+        }
+        Q5_1 => {
+            dots_of_groups::<true>((row, k, 24), xs, out, |b| {
+                let q = _mm256_or_si256(nibbles(b.add(8)), fifth_bits(b.add(4)));
+                Block { q, scale: f16(b), min: f16(b.add(2)) }
+            });
+            return true;
+        }
+        IQ4_NL => {
+            let block = |b: *const u8| signed(looked_up(&KVALUES_IQ4NL, b.add(2)), f16(b));
+            dots_of_groups::<false>((row, k, 18), xs, out, block);
+            return true;
+        }
+        MXFP4 => {
+            dots_of_groups::<false>((row, k, 17), xs, out, |b| {
+                let e = u32::from(*b);
+                let scale = f32::from_bits(if e < 2 { 0x0020_0000 << e } else { (e - 1) << 23 });
+                signed(looked_up(&KVALUES_FP4, b.add(1)), scale)
+            });
+            return true;
+        }
+        _ if k % 256 != 0 => return false,
+        _ => {}
+    }
     let low = |both: __m256i, second: bool| {
         _mm256_and_si256(if second { _mm256_srli_epi16(both, 4) } else { both }, m4)
     };

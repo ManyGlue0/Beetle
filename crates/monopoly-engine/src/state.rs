@@ -242,16 +242,18 @@ pub(crate) struct Room {
 }
 
 impl Room {
-    /// For the passes of a model and what its drafter does with them. `chunks` as for `Config::scratch`.
+    /// For the passes of a model over up to `cap` tokens and what its drafter does with them. `chunks` as for
+    /// `Config::scratch`.
     fn of(
         cfg: &impl Config,
         shape: &Shape,
         drafter: Option<&DrafterShape>,
         chunks: &dyn Fn(usize) -> usize,
+        cap: usize,
     ) -> Self {
         let mut lists = cfg.scratch(chunks);
         let own_lists = lists.len();
-        lists.extend(drafter.iter().flat_map(|d| d.scratch.clone()));
+        lists.extend(drafter.iter().filter(|d| cap == 1 || !d.single).flat_map(|d| d.scratch.clone()));
         Self {
             width: shape.width,
             widest: shape.widest,
@@ -285,7 +287,7 @@ impl Scratch {
         drafter: Option<&DrafterShape>,
         cap: usize,
     ) -> Result<Self> {
-        Self::with(gpu, Room::of(cfg, shape, drafter, &|kv| attention::chunks(gpu, kv, cap)), cap)
+        Self::with(gpu, Room::of(cfg, shape, drafter, &|kv| attention::chunks(gpu, kv, cap), cap), cap)
     }
 
     pub(crate) fn with(gpu: &Gpu, room: Room, cap: usize) -> Result<Self> {
@@ -330,6 +332,7 @@ impl Scratch {
 
     /// About how much VRAM that takes.
     pub(crate) fn bytes(cfg: &impl Config, shape: &Shape, drafter: Option<&DrafterShape>, cap: usize) -> usize {
-        Room::of(cfg, shape, drafter, &|_| if cap == 1 { attention::MOST_CHUNKS } else { 8 }).bytes(cap)
+        let chunks = if cap == 1 { attention::MOST_CHUNKS } else { 8 };
+        Room::of(cfg, shape, drafter, &|_| chunks, cap).bytes(cap)
     }
 }
