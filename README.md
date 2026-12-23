@@ -4,6 +4,8 @@
 OpenAI-compatible API, with pictures, sounds, videos, speech, tools and structured output. Models that are larger than your
 VRAM run too: part of them on the CPU, or their experts straight from the SSD.
 
+![A chat with Gemma 4 26B in the terminal, at the speed of an RTX 3090](https://raw.githubusercontent.com/ManyGlue0/Monopoly/main/docs/images/chat.gif)
+
 RTX 3090 (24 GB), Windows 11, tokens per second written, without and with drafts:
 
 | | Size | llama.cpp | Monopoly |
@@ -78,10 +80,6 @@ which makes writing faster and changes nothing about it.
 - [Training a LoRA adapter](docs/TRAINING.md)
 - For developers: [design](docs/DESIGN.md), [adding a family](docs/ADDING-A-FAMILY.md), [making a release](docs/RELEASING.md)
 
-Monopoly brings [FlashQwen](https://github.com/ManyGlue0/FlashQwen), [InklingEngine](https://github.com/ManyGlue0/InklingEngine),
-[GLM-SSD](https://github.com/ManyGlue0/GLM-SSD) and [DeepSeek-SSD](https://github.com/ManyGlue0/DeepSeek-SSD) together. The
-other families were written for it.
-
 ## Building it yourself
 
 Needs Rust, the CUDA toolkit (tested with 12.9) and, on Windows, the Visual Studio C++ build tools.
@@ -92,6 +90,19 @@ cargo test                # needs the GPU
 ```
 
 `MONOPOLY_CUDA_ARCHS=75,80,86,89,90,100,120` builds the kernels for other GPUs too, as the programs of a release have them.
+
+## Credits
+
+- Monopoly brings [FlashQwen](https://github.com/ManyGlue0/FlashQwen), [InklingEngine](https://github.com/ManyGlue0/InklingEngine),
+  [GLM-SSD](https://github.com/ManyGlue0/GLM-SSD) and [DeepSeek-SSD](https://github.com/ManyGlue0/DeepSeek-SSD) together.
+- [llama.cpp and ggml](https://github.com/ggml-org/llama.cpp) (MIT): the GGUF format, its quantizations with their
+  tables, and the reference that all families are checked against.
+- [DwarfStar, `ds4`](https://github.com/antirez/ds4) (MIT), by Salvatore Sanfilippo and contributors: the mathematics of
+  DeepSeek V4 Flash, and some of its kernels.
+- [liquid-audio](https://github.com/Liquid4All/liquid-audio), which shows how LFM2.5-Audio speaks.
+- [llguidance](https://github.com/guidance-ai/llguidance) (MIT) for structured output, and
+  [Symphonia](https://github.com/pdeljanov/Symphonia) (MPL-2.0) for decoding sounds.
+- The makers of the models, and [Unsloth](https://huggingface.co/unsloth) for most of the GGUF files.
 
 ## License
 
