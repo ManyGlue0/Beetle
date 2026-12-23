@@ -376,10 +376,10 @@ impl GroupRoom {
     }
 }
 
-/// Tokens per tile of a dense product. 128 use each weight twice as often as 64 but halve the number of blocks.
-fn tile_width(gpu: &Gpu, n: usize, t: usize) -> usize {
+/// Tokens per tile of a dense product. Each weight that is decoded is used for all of a tile's.
+fn tile_width(t: usize) -> usize {
     match t {
-        96.. if n.div_ceil(128) * t.div_ceil(128) >= 4 * gpu.info.sm_count => 128,
+        65.. => 128,
         33.. => 64,
         17.. => 32,
         9.. => 16,
@@ -387,9 +387,25 @@ fn tile_width(gpu: &Gpu, n: usize, t: usize) -> usize {
     }
 }
 
+/// How many of a product's tiles are computed whole, and in how many slices of K the others: those that are left over
+/// when all multiprocessors have had the same number of them. `room` is how many slices the scratch can take.
+fn slices(sms: usize, tiles: usize, k: usize, room: usize) -> (usize, usize) {
+    let left = tiles % sms;
+    // how long they take, in tiles, and a little for adding up
+    let time = |slices: usize| (left * slices).div_ceil(sms) as f64 / slices as f64 + 0.01 * (slices - 1) as f64;
+    let most = 16.min(k / 256).min(room / left.max(1)).max(1);
+    let best = (1..=most).min_by(|&a, &b| time(a).total_cmp(&time(b))).unwrap();
+    if left == 0 || best == 1 { (tiles, 1) } else { (tiles - left, best) }
+}
+
 /// Rows a block of the kernel for tiles of so many tokens takes (`MP_MM_Q_TILE`).
 fn rows_per_tile(width: usize) -> usize {
     if width <= 32 { 64 } else { 128 }
+}
+
+/// And its threads (`mmq::threads`).
+fn threads_per_tile(width: usize) -> usize {
+    if width == 128 { 512 } else { 256 }
 }
 
 fn has_matmul(w: &Weights) -> bool {
@@ -433,7 +449,7 @@ pub fn matmul(gpu: &Gpu, w: &Weights, q: Q8, y: Rows, t: usize, scratch: Option<
     if !tiled && t <= SHORT {
         return short(gpu, w, w.n, q, y, t, None);
     }
-    let width = tile_width(gpu, w.n, t);
+    let width = tile_width(t);
     matmul_with(gpu, w, q, y, t, scratch, width)
 }
 
@@ -447,14 +463,25 @@ pub fn matmul_with(
     scratch: Option<&DevBuf>,
     width: usize,
 ) -> Result<()> {
-    let grid = (w.n.div_ceil(rows_per_tile(width)), t.div_ceil(width));
-    let split = Split::new(gpu, grid.0 * grid.1, w.k, 128, t * y.stride, scratch);
+    let (rows, tiles) = (rows_per_tile(width), w.n.div_ceil(rows_per_tile(width)) * t.div_ceil(width));
+    let room = scratch.map_or(0, |s| s.bytes / (rows * width * 4));
+    let (whole, slices) = slices(gpu.info.sm_count, tiles, w.k, room);
+    let slice = w.k.div_ceil(slices).next_multiple_of(128);
+    let slices = w.k.div_ceil(slice);
+    let parts = scratch.map_or(0, |s| s.ptr);
     let args = args![
-        w.ptr, w.n as i32, w.k as i32, q.values, q.scales, split.out(y).ptr, y.stride as i32, t as i32,
-        0u64, 1i32, 0u64, 0u64, split.k as i32, (t * y.stride) as i64,
+        w.ptr, w.n as i32, w.k as i32, q.values, q.scales, y.ptr, y.stride as i32, t as i32,
+        0u64, 1i32, 0u64, 0u64, whole as i32, slices as i32, slice as i32, parts,
     ];
-    gpu.launch(&format!("mp_mm_q_{}_{width}", w.fmt), (grid.0, grid.1, split.parts), 256, args)?;
-    split.sum(gpu, y, w.n, t)
+    let left = tiles - whole;
+    gpu.launch(&format!("mp_mm_q_{}_{width}", w.fmt), whole + left * slices, threads_per_tile(width), args)?;
+    if left == 0 {
+        return Ok(());
+    }
+    gpu.launch("mp_sum_tiles", left * rows * width / 256, 256, args![
+        parts, slices as i32, whole as i32, tiles as i32, rows as i32, width as i32, y.ptr, y.stride as i32,
+        w.n as i32, t as i32,
+    ])
 }
 
 /// Every entry's product with its expert's `n` rows of the stacked `w`: entry e reads the activations of row
@@ -467,9 +494,10 @@ pub fn matmul_experts(gpu: &Gpu, w: &Weights, n: usize, q: Q8, y: Rows, g: &Grou
     }
     let args = args![
         w.ptr, n as i32, w.k as i32, q.values, q.scales, y.ptr, y.stride as i32, 0i32,
-        g.entries, share as i32, g.tiles, g.count, w.k as i32, 0i64,
+        g.entries, share as i32, g.tiles, g.count, i32::MAX, 1i32, w.k as i32, 0u64,
     ];
-    gpu.launch(&format!("mp_mm_q_{}_{}", w.fmt, g.width), (n.div_ceil(rows_per_tile(g.width)), g.most), 256, args)
+    let grid = (n.div_ceil(rows_per_tile(g.width)), g.most);
+    gpu.launch(&format!("mp_mm_q_{}_{}", w.fmt, g.width), grid, threads_per_tile(g.width), args)
 }
 
 fn short(

@@ -186,6 +186,14 @@ impl Drop for Gpu {
     }
 }
 
+/// The compute capability that `MONOPOLY_COMPUTE_CAPABILITY=7.5` says instead of the GPU's own: to try what an older
+/// one does on a newer one, with kernels that are built for the older one (docs/RELEASING.md).
+fn pretended() -> Option<(i32, i32)> {
+    let text = std::env::var("MONOPOLY_COMPUTE_CAPABILITY").ok()?;
+    let (major, minor) = text.split_once('.')?;
+    Some((major.parse().ok()?, minor.parse().ok()?))
+}
+
 impl Gpu {
     /// Open a device with the shared kernels and those of `fatbins`.
     pub fn new(ordinal: usize, fatbins: &[&[&[u8]]], limits: Limits) -> Result<Self> {
@@ -195,7 +203,7 @@ impl Gpu {
         unsafe { ctx.disable_event_tracking() };
         let info = DeviceInfo {
             name: ctx.name()?,
-            compute_capability: ctx.compute_capability()?,
+            compute_capability: pretended().unwrap_or(ctx.compute_capability()?),
             total_vram: ctx.total_mem()?,
             sm_count: ctx.attribute(Attr::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize,
             l2_bytes: ctx.attribute(Attr::CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE)? as usize,

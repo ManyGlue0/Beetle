@@ -26,7 +26,7 @@ const PENALIZED: usize = 64;
 
 /// One inference engine for several families of large models.
 #[derive(Parser)]
-#[command(version)]
+#[command(name = "monopoly", version)]
 struct Cli {
     /// Folders with models, of which the first takes the downloads; ~/.monopoly/models if none is given. Several are
     /// separated as in PATH
@@ -266,10 +266,11 @@ struct Special {
     #[arg(long, value_name = "FILE", num_args = 0..=1, require_equals = true)]
     images: Option<Option<PathBuf>>,
     /// The model that guesses tokens; the one beside the model if none is named. Inkling: a DSpark file (dspark-*.gguf)
-    /// or the folder of a DFlash2; Muse: a DFlash file (dflash-*.gguf)
+    /// or the folder of a DFlash2; Muse: a DFlash file (dflash-*.gguf); Gemma and Mistral: an mtp-*.gguf
     #[arg(long, value_name = "PATH")]
     drafter: Option<PathBuf>,
-    /// Qwen3.5, Muse, LFM, Inkling: a LoRA adapter in llama.cpp's GGUF format, which changes how the model writes
+    /// Qwen3.5, Muse, LFM, Gemma, Inkling: a LoRA adapter in llama.cpp's GGUF format, which changes how the model
+    /// writes
     #[arg(long, value_name = "FILE")]
     lora: Option<PathBuf>,
     /// Models with experts but Inkling: RAM for them, in GiB; most of what is free if not given. If they fit neither in
@@ -467,7 +468,19 @@ impl Command {
     }
 }
 
+/// Leave without a word when whoever reads the output has seen enough, as in `monopoly plan qwen4-35b | head -1`.
+fn end_with_the_reader() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        if panic.payload_as_str().is_some_and(|text| text.starts_with("failed printing to stdout")) {
+            std::process::exit(0);
+        }
+        report(panic);
+    }));
+}
+
 fn main() -> Result<()> {
+    end_with_the_reader();
     let Cli { models, mut command } = Cli::parse();
     let mut folders: Vec<PathBuf> = models.iter().flat_map(std::env::split_paths).collect();
     folders.retain(|folder| !folder.as_os_str().is_empty());

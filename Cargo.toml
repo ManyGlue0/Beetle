@@ -55,3 +55,9 @@ ctrlc = "3"
 
 [profile.release]
 debug = "line-tables-only"
+
+# the programs of a release, see tools/build.py
+[profile.dist]
+inherits = "release"
+debug = false
+strip = true

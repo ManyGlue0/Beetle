@@ -97,9 +97,11 @@ fn build_as(linked: bool, fast_math: bool) {
     std::fs::write(out_dir.join("kernels.rs"), format!("static KERNELS: &[&[&[u8]]] = &[\n{list}];\n")).unwrap();
 }
 
-/// nvcc's options, all but the files and the architectures.
+/// nvcc's options, all but the files and the architectures. Compressed for size the kernels take a fraction of the
+/// space, which needs a driver of CUDA 12.4 or later. No `-lineinfo`: it would make them several times larger and put
+/// this machine's paths into them.
 fn options(include: &[&Path], fast_math: bool) -> Vec<String> {
-    let mut options: Vec<String> = ["--fatbin", "-O3", "-std=c++17", "-lineinfo"].map(String::from).into();
+    let mut options: Vec<String> = ["--fatbin", "-O3", "-std=c++17", "--compress-mode=size"].map(String::from).into();
     options.extend(fast_math.then(|| "--use_fast_math".into()));
     options.extend(include.iter().map(|dir| format!("-I{}", dir.display())));
     options

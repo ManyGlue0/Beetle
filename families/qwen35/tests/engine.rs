@@ -210,7 +210,7 @@ fn conversations_go_on_without_the_reasoning() {
         let (question, more) = (text(40, 11), text(20, 12));
         let first = [&question[..], &[THINK as u32, 10]].concat();
         let second = [&question[..], &more, &[THINK as u32, 10]].concat();
-        begin(&mut e, 0, &second);
+        let best = begin(&mut e, 0, &second).1;
         let (fresh, after) = (e.logits().unwrap(), go_on(&mut e, 0, 10));
         begin(&mut e, 0, &[1]);
 
@@ -219,9 +219,17 @@ fn conversations_go_on_without_the_reasoning() {
         // the prompt again, and the next one
         assert_eq!(begin(&mut e, 0, &first).0, 40);
         go_on(&mut e, 0, 10);
-        assert_eq!(begin(&mut e, 0, &second).0, 40);
+        let (known, again) = begin(&mut e, 0, &second);
+        assert_eq!(known, 40);
         assert!(apart(&fresh, &e.logits().unwrap()) < ROUNDING);
-        assert_eq!(go_on(&mut e, 0, 10), after);
+        let go_on = go_on(&mut e, 0, 10);
+        if again == best {
+            assert_eq!(go_on, after);
+        } else {
+            // the two best are as good as equal, and with the kernels of an RTX 20 the other one is ahead
+            let [a, b] = [best, again].map(|token| fresh[token as usize]);
+            assert!(a - b < ROUNDING * a, "{best} is {a} and {again} {b}");
+        }
         // the copy is now further on, with all of the question
         assert_eq!(e.reusable(0, &input(&[&second[..60], &[3, 4]].concat())), 60);
     }

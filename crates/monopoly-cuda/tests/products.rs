@@ -5,7 +5,8 @@ use monopoly_core::codecs::{self, BF16, F16, F32, QUANTIZED};
 use monopoly_cuda::ops::{self, GroupBuf, Matrix, Q8, Q8Buf, Routed, Rows, SharedExpert, Weights};
 use monopoly_cuda::{DevBuf, Gpu, Limits};
 
-const K: usize = 512;
+/// Not a multiple of the 512 that a wide tile takes the offsets of at once.
+const K: usize = 768;
 /// Rows of an expert: no whole number of tiles.
 const N: usize = 200;
 const EXPERTS: usize = 4;
@@ -82,7 +83,9 @@ fn dense_batches_match_single_products() {
         let want: Vec<f32> = (0..t).flat_map(|row| b.product(*w, row)).collect();
         let check = |what: &str, t: usize| {
             let e = error(&b.result(t), &want[..t * N]);
-            assert!(e < 1e-5, "format {fmt}, {t} tokens, {what}: {e}");
+            // wide tiles multiply the offsets of these as halves; the rounding of the activations is far more than that
+            let limit = if t > 64 && [7, 12, 13, 19].contains(&fmt) { 1e-4 } else { 1e-5 };
+            assert!(e < limit, "format {fmt}, {t} tokens, {what}: {e}");
             b.clear();
         };
         for t in [1, 3, 8, 9, t] {
@@ -301,7 +304,7 @@ fn speed_of_batches() {
         let (n, k) = (shape[0], shape[1]);
         let q = Q8Buf::new(&gpu, most * k).unwrap();
         q.q8().quantize(&gpu, gpu.upload(&noise(most * k, 1)).unwrap().ptr, most * k).unwrap();
-        let (y, parts) = (gpu.alloc(most * n * 4).unwrap(), gpu.alloc(16 * most.min(64) * 39936 * 4).unwrap());
+        let (y, parts) = (gpu.alloc(most * n * 4).unwrap(), gpu.alloc(1024 * 2048 * 4).unwrap());
         for fmt in list("FORMATS", "12") {
             let w = Matrix::upload(&gpu, fmt as u32, k, &codecs::random_rows(fmt as u32, k, n, 1)).unwrap();
             for &t in &tokens {

@@ -8,6 +8,12 @@ licensed.
 Third-party material
 ====================
 
+The programs of a release include the Rust crates listed in THIRD_PARTY_LICENSES.txt, with their licenses.
+
+Symphonia (https://github.com/pdeljanov/Symphonia), which decodes sounds, is one of them and is licensed under the Mozilla
+   Public License 2.0 (https://mozilla.org/MPL/2.0/). It is used unchanged; its source code is at the address above and
+   at https://crates.io/crates/symphonia.
+
 ggml / llama.cpp (https://github.com/ggml-org/llama.cpp)
    The codebook tables of the IQ quantization formats (crates/monopoly-core/src/codec_tables.rs and
    crates/monopoly-cuda/kernels/codec_tables.cuh) are data from ggml's ggml-common.h. The block layouts and the
