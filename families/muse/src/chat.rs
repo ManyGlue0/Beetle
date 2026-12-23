@@ -20,9 +20,11 @@ use std::time::SystemTime;
 
 use anyhow::{Context, Result, bail};
 use monopoly_core::{Header, Tokenizer};
-use monopoly_core::chat::{Effort, Event, Message, Prompt, Role, ToolCall, Utf8Stream, in_call_order, python_json};
+use monopoly_core::chat::{
+    Effort, Event, Marks, Message, Prompt, Role, ToolCall, Utf8Stream, in_call_order, python_json,
+};
 use monopoly_runtime::{AnswerParser, Block, ChatFormat, ImageReader, Markers, ParameterTypes};
-use monopoly_vision::Reader;
+use monopoly_vision::{Reader, Viewer, Words};
 use monopoly_runtime::{parameter_types, parse_value};
 use serde_json::{Map, Value};
 
@@ -31,7 +33,16 @@ use crate::first;
 /// Stands for an image's tokens, whose embeddings come from the image encoder.
 pub const IMAGE_TOKEN: &str = "<|patch|>";
 /// An image in a prompt. The template has only the token, and the code around the original model adds the rest.
-pub(crate) const IMAGE: &str = "<|image_start|><|patch|><|image_end|>";
+pub(crate) const MARKS: Marks = Marks {
+    image: "<|image_start|><|patch|><|image_end|>",
+    sound: "",
+    video: "<|vid_start|><|patch|><|vid_end|>",
+};
+/// The time of the first one before each pair of frames.
+const FRAMES: Words = Words {
+    before: |i, [first, _]| format!("{}Time: {first:.1}s", if i > 0 { "<|vid_frame_separator|>" } else { "" }),
+    after: "",
+};
 const END: &str = "<|eom|>";
 pub(crate) const END_TURN: &str = "<|eot|>";
 
@@ -48,7 +59,7 @@ pub struct Chat {
     tokenizer: Arc<Tokenizer>,
     markers: Markers,
     ids: Ids,
-    images: Option<Reader>,
+    images: Option<Viewer>,
 }
 
 #[derive(Clone, Copy)]
@@ -86,6 +97,7 @@ impl Chat {
             before_call: Vec::new(),
             ends: vec![ids.end_turn, ids.end_text],
         };
+        let images = images.map(|reader| Viewer::new(reader, tokenizer.clone(), FRAMES));
         Ok(Self { version, tokenizer, markers, ids, images })
     }
 }
@@ -311,7 +323,7 @@ fn write_recipients(p: &mut Prompt, tools: &[Value]) {
 
 fn write_system(p: &mut Prompt, m: &Message) {
     p.format("<|start|>system<|message|>");
-    p.content(m, IMAGE);
+    p.content_with(m, MARKS);
     p.format(END_TURN);
 }
 
@@ -324,7 +336,7 @@ pub(crate) fn write_messages(p: &mut Prompt, v: Version, messages: &[Message], s
             Role::System => system(p, m),
             Role::User => {
                 p.format("<|start|>user<|message|>");
-                p.content(m, IMAGE);
+                p.content_with(m, MARKS);
                 p.format(END_TURN);
             }
             Role::Tool => {
@@ -337,7 +349,7 @@ pub(crate) fn write_messages(p: &mut Prompt, v: Version, messages: &[Message], s
                 p.format("<|message|><tool_output name=\"");
                 p.words(&attribute(v, name));
                 p.format("\">\n");
-                p.content(m, IMAGE);
+                p.content_with(m, MARKS);
                 p.format("\n</tool_output><|eot|>");
             }
             Role::Assistant => {
@@ -360,7 +372,7 @@ fn write_answer(p: &mut Prompt, v: Version, m: &Message, goes_on: bool) {
     if !m.text.is_empty() || !m.media.is_empty() || last && (v == Version::First || m.reasoning.is_empty()) {
         let to = if last || v == Version::First { "user" } else { "commentary" };
         p.format(&format!("<|start|>assistant to={to}<|message|>"));
-        p.content(m, IMAGE);
+        p.content_with(m, MARKS);
         p.format(if last { END_TURN } else { END });
     }
     for (i, call) in m.calls.iter().enumerate() {
@@ -576,5 +588,11 @@ mod tests {
         for bad in ["", "f(1)", "<atem:invoke name=\"f\">\n", "<atem:invoke name=\"f\">\n<atem:parameter name=\"s\">1"] {
             assert_eq!(parse_call("f", bad, &types), None);
         }
+    }
+
+    #[test]
+    fn times_of_frames() {
+        assert_eq!((FRAMES.before)(0, [0.0, 0.5]), "Time: 0.0s");
+        assert_eq!((FRAMES.before)(1, [12.04, 12.5]), "<|vid_frame_separator|>Time: 12.0s");
     }
 }

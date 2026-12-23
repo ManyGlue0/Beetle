@@ -1,18 +1,20 @@
 //! `chat`: a conversation in the terminal.
 
 use std::io::{IsTerminal, Write};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use anyhow::Result;
-use monopoly_core::chat::{Effort, Event, MediaFile, Message, Role};
+use anyhow::{Result, ensure};
+use monopoly_core::chat::{Effort, Event, Media, MediaFile, Message, Role};
 use monopoly_core::{Sampling, Tokenizer};
-use monopoly_runtime::{ChatFormat, Engine, Image, Input, Sound};
+use monopoly_runtime::{ChatFormat, Engine, Film, Image, ImageReader, Input, Sound};
 
 use crate::generate::generate;
 
 const HELP: &str = "/new starts another conversation, /exit leaves, Ctrl+C stops an answer. End a line with \\ to go \
                     on in the next one.";
 const IMAGE_HELP: &str = "/image FILE shows the model an image with your next message.";
+const VIDEO_HELP: &str = "/video FILE shows the model a video with your next message.";
 const SOUND_HELP: &str = "/audio FILE plays the model a sound with your next message.";
 
 static ANSWERING: AtomicBool = AtomicBool::new(false);
@@ -27,7 +29,7 @@ pub struct Chat<'a> {
     pub sampling: Sampling,
     /// The conversation as the model read and wrote it.
     pub read: Input,
-    /// The images and sounds for the next message.
+    /// The images, sounds and videos for the next message.
     pub media: Vec<MediaFile>,
     /// The last answer was stopped in a part that has to be closed.
     pub open: bool,
@@ -49,8 +51,9 @@ impl Chat<'_> {
                 "" => {}
                 "/exit" | "/quit" => break,
                 "/new" => self.read = Input::default(),
-                command if command.starts_with("/image ") => self.add(command["/image ".len()..].trim(), false),
-                command if command.starts_with("/audio ") => self.add(command["/audio ".len()..].trim(), true),
+                command if command.starts_with("/image ") => self.add(&command["/image ".len()..], Media::Image),
+                command if command.starts_with("/audio ") => self.add(&command["/audio ".len()..], Media::Sound),
+                command if command.starts_with("/video ") => self.add(&command["/video ".len()..], Media::Video),
                 command if command.starts_with('/') && !command.contains(char::is_whitespace) => self.help(),
                 text => self.answer(text)?,
             }
@@ -70,30 +73,42 @@ impl Chat<'_> {
         if self.format.images().is_some() {
             eprintln!("{IMAGE_HELP}");
         }
+        if self.format.images().is_some_and(ImageReader::films) {
+            eprintln!("{VIDEO_HELP}");
+        }
         if self.format.sounds().is_some() {
             eprintln!("{SOUND_HELP}");
         }
     }
 
     /// Take a file that is shown or played to the model with the next message.
-    fn add(&mut self, path: &str, sound: bool) {
+    fn add(&mut self, path: &str, kind: Media) {
+        let path = path.trim().trim_matches('"');
         let readers = self.format.readers();
-        if sound && readers.sounds.is_none() || !sound && readers.images.is_none() {
-            let what = if sound { "play sounds to a model that can hear them" } else { "show the model images" };
+        let missing = match kind {
+            Media::Sound if readers.sounds.is_none() => Some("play sounds to a model that can hear them"),
+            Media::Image | Media::Video if readers.images.is_none() => Some("show the model images or videos"),
+            _ => None,
+        };
+        if let Some(what) = missing {
             eprintln!("Start with --images to {what}.");
             return;
         }
-        let read = || -> Result<Vec<u8>> {
-            let file = std::fs::read(path.trim_matches('"'))?;
+        let read = || -> Result<Arc<[u8]>> {
+            let file: Arc<[u8]> = std::fs::read(path)?.into();
             // so that one that is no such file is noticed now
-            match sound {
-                true => drop(Sound::decode(&file)?),
-                false => drop(Image::decode(&file)?),
+            match kind {
+                Media::Image => drop(Image::decode(&file)?),
+                Media::Sound => drop(Sound::decode(&file)?),
+                Media::Video => {
+                    ensure!(readers.images.is_some_and(ImageReader::films), "this model does not take videos");
+                    drop(Film::open(file.clone())?);
+                }
             }
             Ok(file)
         };
         match read() {
-            Ok(file) => self.media.push(MediaFile { at: 0, sound, data: file.into() }),
+            Ok(data) => self.media.push(MediaFile { at: 0, kind, data }),
             Err(e) => eprintln!("{path}: {e:#}"),
         }
     }

@@ -23,10 +23,10 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use monopoly_core::chat::{Effort, MediaFile, Message, Prompt, Role, in_call_order, python_json};
+use monopoly_core::chat::{Effort, Marks, MediaFile, Message, Prompt, Role, in_call_order, python_json};
 use monopoly_core::{Header, Tokenizer};
 use monopoly_runtime::{AnswerParser, CallForm, ChatFormat, ImageReader, Markers, TagParser, function_tags};
-use monopoly_vision::Reader;
+use monopoly_vision::{Reader, Viewer, Words};
 use serde_json::Value;
 
 const TOOLS: &str = "# Tools
@@ -70,7 +70,14 @@ const LOW: &str = "Reasoning effort is set to low. Keep your thinking brief and 
                    conclusion without unnecessary elaboration.";
 
 pub const IMAGE_TOKEN: &str = "<|image_pad|>";
-const IMAGE: &str = "<|vision_start|><|image_pad|><|vision_end|>";
+/// What a video becomes says itself where each image starts and ends.
+const MARKS: Marks =
+    Marks { image: "<|vision_start|><|image_pad|><|vision_end|>", sound: "", video: IMAGE_TOKEN };
+/// The time in the middle before each pair of frames.
+const FRAMES: Words = Words {
+    before: |_, [first, last]| format!("<{:.1} seconds><|vision_start|>", (first + last) / 2.0),
+    after: "<|vision_end|>",
+};
 
 /// What differs between the versions of the format.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -101,7 +108,7 @@ pub struct Chat {
     style: Style,
     markers: Markers,
     call_end: u32,
-    images: Option<Reader>,
+    images: Option<Viewer>,
 }
 
 impl Chat {
@@ -121,6 +128,7 @@ impl Chat {
             ends: vec![id("<|im_end|>")?, id("<|endoftext|>")?],
         };
         let style = Style::of(model.str("tokenizer.chat_template").unwrap_or_default());
+        let images = images.map(|reader| Viewer::new(reader, tokenizer.clone(), FRAMES));
         Ok(Self { call_end: id("</tool_call>")?, style, markers, images, tokenizer })
     }
 }
@@ -223,13 +231,13 @@ fn start_answer(p: &mut Prompt, effort: Effort) {
     }
 }
 
-/// The text of a message and its images, without the space around it all.
+/// The text of a message and its images and videos, without the space around it all.
 fn content(p: &mut Prompt, m: &Message) {
     let (Some(first), Some(last)) = (m.media.first(), m.media.last()) else { return p.words(m.text.trim()) };
     let start = first.at - m.text[..first.at].trim_start().len();
     let end = last.at + m.text[last.at..].trim_end().len();
     let images = m.media.iter().map(|file| MediaFile { at: file.at - start, ..file.clone() });
-    p.content(&Message { media: images.collect(), ..Message::new(m.role, &m.text[start..end]) }, IMAGE);
+    p.content_with(&Message { media: images.collect(), ..Message::new(m.role, &m.text[start..end]) }, MARKS);
 }
 
 fn write_messages(p: &mut Prompt, style: Style, messages: &[Message]) {
@@ -288,7 +296,7 @@ fn argument(style: Style, value: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
-    use monopoly_core::chat::ToolCall;
+    use monopoly_core::chat::{Media, ToolCall};
     use serde_json::json;
 
     use super::*;
@@ -332,13 +340,13 @@ mod tests {
 
     #[test]
     fn images() {
-        let file = |at| MediaFile { at, sound: false, data: b"abc"[..].into() };
+        let file = |at| MediaFile { at, kind: Media::Image, data: b"abc"[..].into() };
         let text = |text: &str, at: &[usize]| {
             let media = at.iter().map(|&at| file(at)).collect();
             let p = prompt(LATER, &[Message { media, ..user(text) }], &[], Effort::Medium);
             assert_eq!(p.media.len(), at.len());
             let written = p.text.strip_prefix("<|im_start|>user\n").unwrap();
-            written.split("<|im_end|>").next().unwrap().replace(IMAGE, "[]")
+            written.split("<|im_end|>").next().unwrap().replace(MARKS.image, "[]")
         };
         assert_eq!(text(" a \n", &[]), "a");
         assert_eq!(text(" a b ", &[3]), "a []b");

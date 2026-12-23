@@ -1,18 +1,18 @@
-//! Images and sounds in prompts.
+//! Images, sounds and videos in prompts.
 
 use std::f64::consts::PI;
 use std::fmt;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use image::ImageReader as FileReader;
 use monopoly_core::Tokenizer;
-use monopoly_core::chat::{MediaFile, Prompt};
+use monopoly_core::chat::{Media, MediaFile, Prompt};
 
-use crate::{Sound, SoundReader};
+use crate::{Film, Sound, SoundReader};
 
 /// Most pixels of an image that is taken.
-const PIXELS: u64 = 64 << 20;
+const PIXELS: usize = 64 << 20;
 
 /// 8 bits for red, green and blue of every pixel, in rows from top to bottom.
 #[derive(Clone, Debug, PartialEq)]
@@ -28,11 +28,16 @@ impl Image {
         let open = || FileReader::new(std::io::Cursor::new(file)).with_guessed_format();
         // the size first: a small file can claim to be huge
         let (width, height) = open()?.into_dimensions().context("reading an image")?;
-        let pixels = u64::from(width) * u64::from(height);
-        ensure!(pixels > 0, "an empty image");
-        ensure!(pixels <= PIXELS, "an image of {width} x {height} pixels; {} million are the most", PIXELS >> 20);
+        Self::check_size(width as usize, height as usize)?;
         let rgb = open()?.decode().context("decoding an image")?.to_rgb8();
         Ok(Self { width: rgb.width() as usize, height: rgb.height() as usize, rgb: rgb.into_raw() })
+    }
+
+    pub(crate) fn check_size(width: usize, height: usize) -> Result<()> {
+        let pixels = width.saturating_mul(height);
+        ensure!(pixels > 0, "an empty image");
+        ensure!(pixels <= PIXELS, "an image of {width} x {height} pixels; {} million are the most", PIXELS >> 20);
+        Ok(())
     }
 
     /// The image in another size, smoothed when it gets smaller, as Pillow does it.
@@ -127,14 +132,14 @@ fn tokens(columns: usize, rows: usize, breaks: bool) -> usize {
     columns * rows + if breaks { rows.saturating_sub(1) } else { 0 }
 }
 
-/// An image, or a part of a sound, as a model's encoder takes it.
-#[derive(Clone, PartialEq)]
+/// An image, two frames of a video that become one, or a part of a sound, as a model's encoder takes it.
+#[derive(Clone, Default, PartialEq)]
 pub struct Prepared {
     pub width: usize,
     pub height: usize,
-    /// All red values, then the green and the blue ones, normalized.
+    /// All red values, then the green and the blue ones, normalized. Then those of the second frame, if there is one.
     pub pixels: Vec<f32>,
-    /// The tokens it becomes, which are read row by row.
+    /// The tokens it becomes, which are read row by row. For a video each can be made of more pixels than for an image.
     pub columns: usize,
     pub rows: usize,
     /// One more token follows each row but the last.
@@ -143,6 +148,16 @@ pub struct Prepared {
     pub sound: bool,
     /// The same for images that give the same tokens.
     pub hash: u64,
+    /// It is only some of the tokens of another one, which has the pixels.
+    pub cut: Option<Cut>,
+}
+
+/// Some of the tokens of a sound that is encoded as a whole: `columns` of them.
+#[derive(Clone, PartialEq)]
+pub struct Cut {
+    pub whole: Arc<Prepared>,
+    /// How many tokens come before.
+    pub first: usize,
 }
 
 impl Prepared {
@@ -153,7 +168,8 @@ impl Prepared {
 
 impl fmt::Debug for Prepared {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "Prepared({} x {}, {:016x})", self.width, self.height, self.hash)
+        let Self { width, height, columns, rows, hash, .. } = self;
+        write!(f, "Prepared({width} x {height} for {columns} x {rows}, {hash:016x})")
     }
 }
 
@@ -168,12 +184,31 @@ pub trait ImageReader: Send + Sync {
     fn parts(&self, image: &Image) -> Vec<(Vec<u32>, Prepared)> {
         vec![(Vec::new(), self.prepare(image))]
     }
+
+    /// Whether the model takes videos.
+    fn films(&self) -> bool {
+        false
+    }
+
+    /// What stands for a video in a prompt, in place of one placeholder.
+    fn film(&self, _film: &Film) -> Result<Parts> {
+        bail!("this model does not take videos")
+    }
+}
+
+/// What takes the place of an image, a sound or a video in a prompt.
+#[derive(Clone, Debug, Default)]
+pub struct Parts {
+    /// Each comes after some tokens.
+    pub parts: Vec<(Vec<u32>, Prepared)>,
+    /// What comes after the last.
+    pub after: Vec<u32>,
 }
 
 const NO_IMAGES: &str = "for images the model has to be loaded with its image encoder (--images)";
 const NO_SOUNDS: &str = "for sounds a model is needed that can hear, loaded with its encoder (--images)";
 
-/// How a model takes images and sounds, if it does.
+/// How a model takes images and videos, and sounds, if it does.
 #[derive(Clone, Copy, Default)]
 pub struct Readers<'a> {
     pub images: Option<&'a dyn ImageReader>,
@@ -185,9 +220,6 @@ impl<'a, R: ImageReader> From<Option<&'a R>> for Readers<'a> {
         Self { images: images.map(|reader| reader as _), sounds: None }
     }
 }
-
-/// The parts of an image or a sound, each after some tokens.
-type Parts = Vec<(Vec<u32>, Arc<Prepared>)>;
 
 /// An image among the tokens of a prompt.
 #[derive(Clone, Debug, PartialEq)]
@@ -259,32 +291,38 @@ impl From<&[u32]> for Input {
 }
 
 impl Input {
-    /// The tokens of a prompt, with its images and sounds decoded.
+    /// The tokens of a prompt, with its images, sounds and videos decoded.
     pub fn read(prompt: &Prompt, tokenizer: &Tokenizer, readers: Readers) -> Result<Self> {
         Self::with_media(prompt.tokens(tokenizer)?, &prompt.media, readers)
     }
 
-    /// Tokens with an image or a sound for each of their placeholders, in order.
+    /// Tokens with an image, a sound or a video for each of their placeholders, in order.
     pub fn with_media(tokens: Vec<u32>, media: &[MediaFile], readers: Readers) -> Result<Self> {
         if media.is_empty() {
             return Ok(tokens.into());
         }
         let prepare = |file: &MediaFile| -> Result<(u32, Parts)> {
-            if file.sound {
+            let mut parts = Parts::default();
+            if file.kind == Media::Sound {
                 let reader = readers.sounds.context(NO_SOUNDS)?;
-                let parts = reader.parts(&Sound::decode(&file.data)?);
-                return Ok((reader.placeholder(), parts.into_iter().map(|part| (Vec::new(), Arc::new(part))).collect()));
+                let sound = reader.parts(&Sound::decode(&file.data)?);
+                parts.parts = sound.into_iter().map(|part| (Vec::new(), part)).collect();
+                return Ok((reader.placeholder(), parts));
             }
             let reader = readers.images.context(NO_IMAGES)?;
-            let parts = reader.parts(&Image::decode(&file.data)?);
-            Ok((reader.placeholder(), parts.into_iter().map(|(before, image)| (before, Arc::new(image))).collect()))
+            match file.kind {
+                Media::Video => parts = reader.film(&Film::open(file.data.clone())?)?,
+                _ => parts.parts = reader.parts(&Image::decode(&file.data)?),
+            }
+            Ok((reader.placeholder(), parts))
         };
-        Self::place(&tokens, media.iter().map(prepare).collect::<Result<_>>()?)
+        let sound = readers.sounds.map(|reader| reader.placeholder());
+        Self::place(&tokens, media.iter().map(prepare).collect::<Result<_>>()?, sound)
     }
 
-    /// Give every part of an image or a sound as many of its placeholder as it has tokens, where there is one for all
-    /// of it now.
-    fn place(tokens: &[u32], media: Vec<(u32, Parts)>) -> Result<Self> {
+    /// Give every part of an image, a sound or a video as many of its placeholder as it has tokens, where there is one
+    /// for all of it now. `sounds`: the placeholder of the sounds in videos.
+    fn place(tokens: &[u32], media: Vec<(u32, Parts)>, sounds: Option<u32>) -> Result<Self> {
         let mut media = media.into_iter().peekable();
         let mut input = Self::default();
         for &token in tokens {
@@ -292,14 +330,16 @@ impl Input {
                 input.tokens.push(token);
                 continue;
             };
-            for (before, image) in parts {
+            for (before, image) in parts.parts {
                 input.tokens.extend(before);
                 let first = input.tokens.len();
-                input.tokens.resize(first + image.tokens(), placeholder);
-                input.images.push(Placed { first, image });
+                let token = if image.sound { sounds.unwrap_or(placeholder) } else { placeholder };
+                input.tokens.resize(first + image.tokens(), token);
+                input.images.push(Placed { first, image: Arc::new(image) });
             }
+            input.tokens.extend(parts.after);
         }
-        ensure!(media.next().is_none(), "an image or a sound has no place in the prompt");
+        ensure!(media.next().is_none(), "an image, a sound or a video has no place in the prompt");
         Ok(input)
     }
 
@@ -405,19 +445,19 @@ mod tests {
     fn places() {
         let part = |columns, rows| {
             let hash = columns as u64;
-            let (pixels, breaks, sound) = (Vec::new(), false, false);
-            Arc::new(Prepared { width: 0, height: 0, pixels, columns, rows, breaks, sound, hash })
+            Prepared { columns, rows, hash, ..Prepared::default() }
         };
-        let image = |columns, rows| (9, vec![(Vec::new(), part(columns, rows))]);
-        let mut input = Input::place(&[1, 9, 2, 9], vec![image(2, 2), image(3, 1)]).unwrap();
+        let image = |columns, rows| (9, Parts { parts: vec![(Vec::new(), part(columns, rows))], after: Vec::new() });
+        let mut input = Input::place(&[1, 9, 2, 9], vec![image(2, 2), image(3, 1)], None).unwrap();
         assert_eq!(input.tokens, [1, 9, 9, 9, 9, 2, 9, 9, 9]);
-        input.extend(Input::place(&[4, 9], vec![image(1, 1)]).unwrap());
+        input.extend(Input::place(&[4, 9], vec![image(1, 1)], None).unwrap());
         assert_eq!(input.images.iter().map(|p| (p.first, p.image.hash)).collect::<Vec<_>>(), [(1, 2), (6, 3), (10, 1)]);
-        assert!(Input::place(&[1, 9], vec![image(1, 1), image(1, 1)]).is_err());
-        let tiled = vec![(vec![5], part(1, 2)), (vec![6, 7], part(1, 1))];
-        let tiled = Input::place(&[1, 9, 2], vec![(9, tiled)]).unwrap();
-        assert_eq!(tiled.tokens, [1, 5, 9, 9, 6, 7, 9, 2]);
-        assert_eq!(tiled.images.iter().map(|p| p.first).collect::<Vec<_>>(), [2, 6]);
+        assert!(Input::place(&[1, 9], vec![image(1, 1), image(1, 1)], None).is_err());
+        let heard = Prepared { sound: true, ..part(2, 1) };
+        let tiled = vec![(vec![5], part(1, 2)), (vec![6, 7], part(1, 1)), (Vec::new(), heard)];
+        let tiled = Input::place(&[1, 9, 2], vec![(9, Parts { parts: tiled, after: vec![4] })], Some(8)).unwrap();
+        assert_eq!(tiled.tokens, [1, 5, 9, 9, 6, 7, 9, 8, 8, 4, 2]);
+        assert_eq!(tiled.images.iter().map(|p| p.first).collect::<Vec<_>>(), [2, 6, 7]);
 
         let spans: Vec<Span> = input.spans().collect();
         assert!(input.starts_with(&input.tokens[..8], &spans[..2]) && input.starts_with(&input.tokens[..1], &spans));

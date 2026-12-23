@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use monopoly_core::chat::Prompt;
+use monopoly_core::chat::{Marks, Media, Prompt};
 use monopoly_core::python::python_json;
 use monopoly_core::{Header, Tokenizer};
 use monopoly_runtime::{Asked, Decisions, Input, Reading, Slot};
@@ -30,13 +30,13 @@ pub struct Masked {
     calibration: Arc<Calibration>,
     tokenizer: Arc<Tokenizer>,
     media: Hears,
-    marks: [&'static str; 2],
+    marks: Marks,
     mask: u32,
 }
 
 impl Masked {
     /// `marks`: the tokens that stand for an image and for a sound.
-    pub fn new(model: &Header, tokenizer: Arc<Tokenizer>, media: Hears, marks: [&'static str; 2]) -> Result<Self> {
+    pub fn new(model: &Header, tokenizer: Arc<Tokenizer>, media: Hears, marks: Marks) -> Result<Self> {
         let mask = tokenizer.id("<|mask|>").context("the tokenizer has no <|mask|>")?;
         let template = model.str("tokenizer.chat_template.systemone")?;
         ensure!(template.contains("<|reserved_9|><|mask|>"), "a template for questions that Monopoly does not know");
@@ -100,10 +100,12 @@ impl Decisions for Masked {
         let questions = question::questions(request, TAKES)?;
         let wishes = question::wishes(request, false)?;
         let (state, files) = question::state(request, IMAGES)?;
-        let sound = files.iter().any(|file| file.sound);
+        let has = |kind| files.iter().any(|file| file.kind == kind);
+        let sound = has(Media::Sound);
+        ensure!(!has(Media::Video), "this model takes images and sounds, but no videos");
         ensure!(!sound || files.len() == 1, "this model takes images or one sound, not both");
         let mut p = Prompt::default();
-        files.iter().for_each(|file| p.format(self.marks[usize::from(file.sound)]));
+        files.iter().for_each(|file| p.format(self.marks.of(file)));
         p.media = files;
         let media = Input::read(&p, &self.tokenizer, self.media.readers())?;
         let most = match (media.is_empty(), sound) {

@@ -43,6 +43,15 @@ impl Cpu {
     }
 }
 
+/// The places of the patches in rows and columns, where those of a token of two by two follow each other.
+fn by_token(columns: usize, rows: usize) -> Vec<(usize, usize)> {
+    let place = |i: usize| {
+        let (token, y, x) = (i / 4, i / 2 % 2, i % 2);
+        (token / (columns / 2) * 2 + y, token % (columns / 2) * 2 + x)
+    };
+    (0..rows * columns).map(place).collect()
+}
+
 /// Every row of `x` times every row of `w`.
 fn product(w: &[f32], x: &[f32], k: usize) -> Vec<f32> {
     let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(a, b)| a * b).sum::<f32>();
@@ -69,25 +78,26 @@ fn encode(m: &Cpu, tiny: &Tiny, image: &Prepared) -> Vec<f32> {
     let muse = muse || lying;
     let head = d / heads;
     let (columns, rows) = (image.width / patch, image.height / patch);
-    // the patches of a token follow each other
-    let places: Vec<(usize, usize)> = (0..rows * columns)
-        .map(|i| {
-            let (token, y, x) = (i / 4, i / 2 % 2, i % 2);
-            (token / (columns / 2) * 2 + y, token % (columns / 2) * 2 + x)
-        })
-        .collect();
+    let places = by_token(columns, rows);
     let (area, pixels) = (patch * patch, 3 * patch * patch);
-    let mut patches = Vec::new();
-    for &(row, column) in &places {
-        for i in 0..pixels {
-            let (channel, y, x) = (i / area, i / patch % patch, i % patch);
-            let pixel = (row * patch + y) * image.width + column * patch + x;
-            patches.push(image.pixels[channel * image.width * image.height + pixel]);
+    let patches = |frame: &[f32]| {
+        let mut patches = Vec::new();
+        for &(row, column) in &places {
+            for i in 0..pixels {
+                let (channel, y, x) = (i / area, i / patch % patch, i % patch);
+                let pixel = (row * patch + y) * image.width + column * patch + x;
+                patches.push(frame[channel * image.width * image.height + pixel]);
+            }
         }
-    }
-    let mut x = m.linear("v.patch_embd", &patches, pixels);
+        patches
+    };
+    // an image is the same frame twice
+    let mut frames = image.pixels.chunks(3 * image.width * image.height);
+    let first = frames.next().unwrap();
+    let mut x = m.linear("v.patch_embd", &patches(first), pixels);
     if !inkling && !lfm2 {
-        let second = product(&m.values("v.patch_embd.weight.1"), &patches, pixels);
+        let second = patches(frames.next().unwrap_or(first));
+        let second = product(&m.values("v.patch_embd.weight.1"), &second, pixels);
         x.iter_mut().zip(second).for_each(|(x, v)| *x += v);
     }
     let table = if lfm3 { Vec::new() } else { m.values("v.position_embd.weight") };
@@ -238,7 +248,17 @@ fn encode(m: &Cpu, tiny: &Tiny, image: &Prepared) -> Vec<f32> {
         let joined = m.linear("mm.1", &x, 4 * d).into_iter().map(tanh_gelu).collect::<Vec<_>>();
         return m.linear("mm.2", &joined, 4 * d);
     }
-    let x = m.norm(if lfm3 { "mm.input_norm" } else { "v.post_ln" }, &x);
+    let mut x = m.norm(if lfm3 { "mm.input_norm" } else { "v.post_ln" }, &x);
+    if columns == 4 * image.columns {
+        // the mean of two by two patches takes the place of a patch
+        let mean = |(row, column): (usize, usize)| {
+            let is_near = |i: &usize| (places[*i].0 / 2, places[*i].1 / 2) == (row, column);
+            let near: Vec<usize> = (0..places.len()).filter(is_near).collect();
+            let x = &x;
+            (0..d).map(move |i| near.iter().map(|at| x[at * d + i]).sum::<f32>() / 4.0)
+        };
+        x = by_token(columns / 2, rows / 2).into_iter().flat_map(mean).collect();
+    }
     if qwen || lfm3 {
         let mut joined = m.linear("mm.0", &x, 4 * d);
         joined.iter_mut().for_each(|v| *v = erf_gelu(*v));
@@ -433,12 +453,24 @@ fn encode_gemma(m: &Cpu, tiny: &Tiny, image: &Prepared) -> Vec<f32> {
     m.linear("mm.input_projection", &rms(&x, d), d)
 }
 
-fn check(name: &str, tiny: &Tiny, home: Home, limit: f32) {
+fn load(gpu: &Gpu, name: &str, tiny: &Tiny, home: Home) -> (Vision, Cpu) {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
     tiny::write(&path, tiny, WIDTH).unwrap();
+    (Vision::load(gpu, &path, 1, WIDTH, home).unwrap(), Cpu(Gguf::open(&path).unwrap()))
+}
+
+fn compare(name: &str, got: &[f32], want: &[f32], tokens: usize, limit: f32) {
+    assert_eq!((got.len(), want.len()), (tokens * WIDTH, tokens * WIDTH));
+    let size = want.iter().map(|v| v * v).sum::<f32>().sqrt();
+    let apart = got.iter().zip(want).map(|(a, b)| (a - b).powi(2)).sum::<f32>().sqrt() / size;
+    println!("{name}: {apart:.1e} apart");
+    // with 11 bits per value, and more of a difference after every block
+    assert!(apart <= limit, "{name}: {apart} apart");
+}
+
+fn check(name: &str, tiny: &Tiny, home: Home, limit: f32) {
     let gpu = Gpu::new(0, monopoly_vision::kernels(), Limits::default()).unwrap();
-    let vision = Vision::load(&gpu, &path, 1, WIDTH, home).unwrap();
-    let cpu = Cpu(Gguf::open(&path).unwrap());
+    let (vision, cpu) = load(&gpu, name, tiny, home);
     let mut rng = Rng::new(3);
     for (width, height) in [(64, 64), (160, 96), (32, 256), (300, 170)] {
         let rgb = (0..3 * width * height).map(|_| (rng.uniform() * 256.0) as u8).collect();
@@ -450,12 +482,30 @@ fn check(name: &str, tiny: &Tiny, home: Home, limit: f32) {
             false => encode(&cpu, tiny, &image),
         };
         let got = vision.encode(&gpu, &image).unwrap();
-        assert_eq!((got.len(), want.len()), (image.tokens() * WIDTH, image.tokens() * WIDTH));
-        let size = want.iter().map(|v| v * v).sum::<f32>().sqrt();
-        let apart = got.iter().zip(&want).map(|(a, b)| (a - b).powi(2)).sum::<f32>().sqrt() / size;
-        println!("{width} x {height}: {apart:.1e} apart");
-        // with 11 bits per value, and more of a difference after every block
-        assert!(apart <= limit, "{width} x {height}: {apart} apart");
+        compare(&format!("{width} x {height}"), &got, &want, image.tokens(), limit);
+    }
+}
+
+/// Two frames of a video as one image, with tokens of so many patches a side.
+#[test]
+fn frames() {
+    let gpu = Gpu::new(0, monopoly_vision::kernels(), Limits::default()).unwrap();
+    let mut rng = Rng::new(4);
+    for (name, tiny, side, limit) in [("qwen3", &QWEN3, 2, 1e-2), ("lfm3", &LFM3, 2, 1e-2), ("muse", &MUSE, 4, 5e-2)] {
+        let (vision, cpu) = load(&gpu, &format!("small-{name}-video.gguf"), tiny, Home::Vram);
+        for (columns, rows) in [(3, 2), (1, 4)] {
+            let [width, height] = [columns, rows].map(|n| n * side * tiny.patch);
+            let mut pixels = |n: usize| -> Vec<f32> { (0..n).map(|_| 2.0 * rng.uniform() as f32 - 1.0).collect() };
+            let pixels = pixels(6 * width * height);
+            let pair = Prepared { width, height, pixels, columns, rows, ..Prepared::default() };
+            let got = vision.encode(&gpu, &pair).unwrap();
+            compare(name, &got, &encode(&cpu, tiny, &pair), pair.tokens(), limit);
+            // the same frame twice is an image
+            let first = pair.pixels[..3 * width * height].to_vec();
+            let image = vision.encode(&gpu, &Prepared { pixels: first.clone(), ..pair.clone() }).unwrap();
+            let twice = vision.encode(&gpu, &Prepared { pixels: first.repeat(2), ..pair }).unwrap();
+            assert!(image == twice && image != got);
+        }
     }
 }
 
@@ -551,7 +601,7 @@ fn rainbow() {
     };
     let pixels = (0..3).flat_map(|c| (0..N * N).map(move |i| color(i)[c])).collect();
     let (columns, rows) = (N / 40, N / 40);
-    let image = Prepared { width: N, height: N, pixels, columns, rows, breaks: false, sound: false, hash: 0 };
+    let image = Prepared { width: N, height: N, pixels, columns, rows, ..Prepared::default() };
     let rows = vision.encode(&gpu, &image).unwrap();
     for i in [0, 1, 2, 97, 98, 99] {
         let r = &rows[i * WIDTH..][..WIDTH];

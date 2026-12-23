@@ -448,6 +448,33 @@ Before that, the spectrogram takes 30 to 50 ms on the CPU. Prompts have the same
 an MP3 file with 44,100 samples a second. All five write down the speech as llama.cpp does, but for a word here and there in
 the MP3, which each program converts to 16,000 samples a second in its own way.
 
+## Videos, against llama.cpp
+
+Compared in December 2026 on films of 10 to 60 seconds. Both programs let FFmpeg decode them. Monopoly only takes the frames
+that the model looks at out of it, and prepares them on all cores.
+
+| | Frames, at most | Of a film of 10 s, 720 x 358 | Difference |
+|---|---|---|---|
+| LFM3-VL, LFM3-Omni | 2 a second, 768 or 384 | 2420 tokens | 0.4% |
+| Qwen3.5 to 3.8 | 2 a second, 768 | 2420 | 1.2% |
+| Qwen4 | 2 a second, 768 | 2420 | 2.4% |
+| Muse Glimmer 1.5 | 2 a second, 600 | 720 | 7% |
+| Muse Glimmer 1.0 | 2 a second, 96 | 1280 | 9% |
+| Gemma 4 | 32 | about 2200 | |
+
+- **Difference:** of the embeddings from llama.cpp's, relative to their size, for frames that need no resizing but Muse's.
+  LFM3's and Muse 1.5's are compared with llama.cpp on the CPU, from which its own ones on the GPU are 1.6% and 10% away. Where
+  frames are resized the difference grows to 5%, as FFmpeg does that for llama.cpp, and Monopoly does it as Pillow does.
+- **Prompts** have the same tokens as llama.cpp's, times included, for LFM3, Qwen and Muse, and the models tell the same story.
+  LFM3-Omni hears the speech in a film word for word alike. d1-2B and d1-Omni-2B give the same answers, their probabilities
+  within 0.03, in 0.5 s instead of 0.67 s.
+- **Gemma** gets 32 frames of 70 tokens with their times as in Google's own code. llama.cpp shows it four frames a second as
+  images of up to 280 tokens, with a time every five seconds: twice the tokens for a film of 10 seconds, and E2B then got the
+  times wrong that it told right here.
+- **Speed:** a minute in full HD becomes 11,400 tokens for LFM3-VL in 2.1 s, and in 4.0 s in llama.cpp.
+- **Another rate:** the times come from the average number of frames a second and not from the one that the file names, which
+  for videos of a phone can be several times higher.
+
 ## The image encoder
 
 The families' encoders are one now. It computes in half precision on the tensor cores, as Inkling's did before. Times on

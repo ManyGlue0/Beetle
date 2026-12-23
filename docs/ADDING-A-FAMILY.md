@@ -90,6 +90,8 @@ Then:
 - **Images:** the token for a part of an image as `Network::IMAGE`, and `place_images` if positions depend on images.
 - **Sounds:** the token for a part of a sound as `Network::SOUND`, and `ChatFormat::sounds`. The encoders are in
   `crates/monopoly-vision/src/hearing.rs`; what differs between them is a `Kind`.
+- **Videos:** the encoder's `Kind` says which frames are looked at, how large they are and whether two become one, and a
+  `Viewer` in the chat format says what is written between them (`families/gemma`).
 - **Drafts:** `drafter_shape` and `drafter`. A head that guesses one token after the other is a `Chain`; a DFlash or DFlash2 file,
   which guesses a block at once, is a `DFlash`, and `dflash::beside` finds it next to the model. Anything else
   implements `Drafter`.

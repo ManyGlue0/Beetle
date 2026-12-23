@@ -14,7 +14,7 @@ use crate::generate::long_text;
 #[derive(Args)]
 pub struct Questions {
     /// What the questions are about
-    #[arg(required_unless_present_any = ["request", "image", "audio"])]
+    #[arg(required_unless_present_any = ["request", "image", "audio", "video"])]
     state: Option<String>,
     /// A question to answer with yes or no, or with one of several answers: "Who should reply? billing | shipping"
     #[arg(long, value_name = "QUESTION", required_unless_present = "request")]
@@ -25,8 +25,11 @@ pub struct Questions {
     /// A sound that they are about, such as something said
     #[arg(long, value_name = "FILE")]
     pub audio: Vec<PathBuf>,
+    /// A video that they are about
+    #[arg(long, value_name = "FILE")]
+    pub video: Vec<PathBuf>,
     /// Instead a JSON file with `state` and `questions`, as /v1/systemone takes them
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["state", "ask", "image", "audio"])]
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["state", "ask", "image", "audio", "video"])]
     request: Option<PathBuf>,
 }
 
@@ -44,8 +47,15 @@ impl Questions {
             };
             paths.iter().map(url).collect()
         };
-        let (images, sounds) = (urls("image", &self.image)?, urls("audio", &self.audio)?);
-        Ok(json!({"state": self.state, "questions": questions, "images": images, "audio": sounds}))
+        let (images, sounds, videos) =
+            (urls("image", &self.image)?, urls("audio", &self.audio)?, urls("video", &self.video)?);
+        let state = &self.state;
+        Ok(json!({"state": state, "questions": questions, "images": images, "audio": sounds, "videos": videos}))
+    }
+
+    /// Whether they are about more than text.
+    pub fn has_media(&self) -> bool {
+        [&self.image, &self.audio, &self.video].into_iter().any(|files| !files.is_empty())
     }
 }
 

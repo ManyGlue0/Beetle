@@ -1,12 +1,13 @@
 //! The sound encoders against plain CPU code, on small models with random weights.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use monopoly_core::Gguf;
 use monopoly_core::codecs::dequant_row;
 use monopoly_core::sampling::Rng;
 use monopoly_cuda::{Gpu, Limits};
-use monopoly_runtime::{Prepared, Sound};
+use monopoly_runtime::{Cut, Placed, Prepared, Sound};
 use monopoly_vision::{Home, Placeholders, Senses, tiny};
 
 /// Values of an embedding of the text model, and of a row in the blocks.
@@ -356,4 +357,27 @@ fn parts() {
         assert_eq!(parts.iter().map(Prepared::tokens).collect::<Vec<_>>(), want, "{name}");
         assert!(parts.windows(2).all(|two| two[0].hash != two[1].hash));
     }
+}
+
+/// Pieces of a sound, as between the frames of a video, have the tokens of the whole.
+#[test]
+fn pieces() {
+    let gpu = Gpu::new(0, monopoly_vision::kernels(), Limits::default()).unwrap();
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("pieces.gguf");
+    tiny::write_hearing(&path, "lfm3a", WIDTH).unwrap();
+    let tokens = Placeholders { image: None, sound: Some(2) };
+    let senses = Senses::load(&gpu, &path, tokens, WIDTH, Home::Vram).unwrap();
+    let samples = (0..2 * Sound::RATE).map(|i| (i as f32 * 0.03).sin()).collect();
+    let whole = Arc::new(senses.readers().sounds.unwrap().parts(&Sound { samples }).remove(0));
+    let want = senses.encode(&gpu, &whole).unwrap();
+    let piece = |(first, columns)| {
+        let cut = Some(Cut { whole: whole.clone(), first });
+        let image = Prepared { columns, rows: 1, sound: true, cut, ..Prepared::default() };
+        Placed { first: 3 * first, image: Arc::new(image) }
+    };
+    let placed: Vec<Placed> = [(0, 10), (10, 1), (11, whole.columns - 11)].map(piece).to_vec();
+    let rows = senses.encode_new(&gpu, &placed, 0).unwrap();
+    assert!(rows.iter().map(|rows| (rows.first, rows.sound)).eq([(0, true), (30, true), (33, true)]));
+    assert!(rows.iter().flat_map(|rows| &rows.values).eq(&want));
+    assert_eq!(senses.encode(&gpu, &placed[1].image).unwrap(), want[10 * WIDTH..][..WIDTH]);
 }

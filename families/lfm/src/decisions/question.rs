@@ -1,7 +1,7 @@
 //! Requests as the System One API writes them.
 
 use anyhow::{Context, Result, bail, ensure};
-use monopoly_core::chat::{MediaFile, data_url, sound};
+use monopoly_core::chat::{Media, MediaFile, data_url, sound, video};
 use serde_json::{Map, Value};
 
 /// The models that take all types of questions.
@@ -214,8 +214,9 @@ pub fn wishes(request: &Value, typed: bool) -> Result<Wishes> {
     })
 }
 
-/// The state without its images and sounds, and the files of all of them in the order in which the model gets them:
-/// those of the request itself come first. In a state made of chat messages they are parts of a message's content.
+/// The state without its images, sounds and videos, and the files of all of them in the order in which the model gets
+/// them: those of the request itself come first. In a state made of chat messages they are parts of a message's
+/// content.
 pub fn state(request: &Value, most: usize) -> Result<(Value, Vec<MediaFile>)> {
     let state = request.get("state").context("there is no `state`; it can be null")?;
     let mut files = Vec::new();
@@ -224,10 +225,14 @@ pub fn state(request: &Value, most: usize) -> Result<(Value, Vec<MediaFile>)> {
             Value::Null => continue,
             list => list.as_array().with_context(|| format!("`{key}` is not a list"))?,
         };
-        ensure!(list.is_empty() || key != "videos", "Monopoly does not take `videos` yet");
         for file in list {
             let url = file.as_str().with_context(|| format!("something in `{key}` is not a data: URL"))?;
-            files.push(media(url, key == "audio")?);
+            let kind = match key {
+                "audio" => Media::Sound,
+                "videos" => Media::Video,
+                _ => Media::Image,
+            };
+            files.push(media(url, kind)?);
         }
     }
     let mut state = state.clone();
@@ -241,27 +246,33 @@ pub fn state(request: &Value, most: usize) -> Result<(Value, Vec<MediaFile>)> {
             match part["type"].as_str() {
                 Some("image_url") if !part["image_url"].is_null() => {
                     let url = part["image_url"]["url"].as_str().or(part["image_url"].as_str());
-                    files.push(media(url.context("an image_url without a url")?, false)?);
+                    files.push(media(url.context("an image_url without a url")?, Media::Image)?);
                 }
                 Some("input_audio") if !part["input_audio"].is_null() => files.push(heard(&part)?),
-                Some("video_url") => bail!("Monopoly does not take video_url yet"),
+                Some("video_url") if !part["video_url"].is_null() => {
+                    files.push(MediaFile { at: 0, kind: Media::Video, data: video(&part)?.into() });
+                }
                 _ => parts.push(part),
             }
         }
     }
-    ensure!(files.len() <= most, "{} images and sounds, and {most} are the most", files.len());
+    ensure!(files.len() <= most, "{} images, sounds and videos, and {most} are the most", files.len());
     Ok((state, files))
 }
 
-/// The file in a `data:` URL. `sound`: it is one, whatever the URL says.
-fn media(url: &str, sound: bool) -> Result<MediaFile> {
-    ensure!(!url.starts_with("data:video/"), "a video, which Monopoly does not take yet");
-    Ok(MediaFile { at: 0, sound: sound || url.starts_with("data:audio/"), data: data_url(url)?.into() })
+/// The file in a `data:` URL, which can say that it is something else than an image.
+fn media(url: &str, kind: Media) -> Result<MediaFile> {
+    let kind = match kind {
+        Media::Image if url.starts_with("data:audio/") => Media::Sound,
+        Media::Image if url.starts_with("data:video/") => Media::Video,
+        kind => kind,
+    };
+    Ok(MediaFile { at: 0, kind, data: data_url(url)?.into() })
 }
 
 /// The file in a part of the type input_audio.
 fn heard(part: &Value) -> Result<MediaFile> {
-    Ok(MediaFile { at: 0, sound: true, data: sound(part)?.into() })
+    Ok(MediaFile { at: 0, kind: Media::Sound, data: sound(part)?.into() })
 }
 
 /// A value with `change` applied to all text in it.

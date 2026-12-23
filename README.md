@@ -78,6 +78,10 @@ as well as `UD-Q4_K_XL` (53 GB) and is much faster than that: [the numbers](docs
 file has them, and `/audio FILE` plays them a WAV, MP3, FLAC, Ogg Vorbis or AAC file: Gemma 4 E2B, E4B and 12B, LFM3-Omni,
 LFM3-Audio and LFM2.5-Audio. The last two write down what they hear with `--system "Perform ASR."`.
 
+`/video FILE` shows a video to Gemma 4, Muse, LFM3-VL, LFM3-Omni, Qwen3.5 to 3.8 and Qwen4. They get some of its frames with
+their times, two a second for most; only LFM3-Omni hears its sound too. [FFmpeg](https://ffmpeg.org) has to be installed for
+that: `winget install Gyan.FFmpeg` on Windows, `sudo apt install ffmpeg` on Ubuntu.
+
 Inkling, Muse and Gemma write faster with a second, small model that guesses their next tokens. For Inkling that is a
 DSpark file (`dspark-*.gguf`) or the folder of a DFlash2, for Muse a DFlash or DFlash2 file (`dflash-*.gguf`), and for
 Gemma the assistant of its size (`mtp-*.gguf`). One in the model's folder or the one above is used without asking;
@@ -87,7 +91,7 @@ its experts need the room more, and it writes faster without.
 `--lora FILE` loads an adapter, in llama.cpp's format, that changes how Qwen3.5 to 3.8, Muse, LFM, Gemma or Inkling write.
 `monopoly train` makes one for Inkling from your own examples or from a dataset on Hugging Face: see [docs/TRAINING.md](docs/TRAINING.md).
 
-Liquid AI's d1 models do not write. They read a text, pictures or a sound, and tell how likely each answer to a question is:
+Liquid AI's d1 models do not write. They read a text, pictures, a video or a sound, and tell how likely each answer to a question is:
 
 ```
 monopoly decide d1-2b "I was charged twice and nobody answers!" --ask "Is the customer angry?" \
@@ -95,9 +99,9 @@ monopoly decide d1-2b "I was charged twice and nobody answers!" --ask "Is the cu
 ```
 
 `--image FILE` shows a picture, and `--audio FILE` plays a sound to d1-Omni-2B or d1-omni-600M. The second is the smallest and
-fastest, but understands less, speech above all. `--request FILE.json` takes a request as the server does, with more kinds of
-questions: scores, and with d1-2B and d1-Omni-2B also numbers, places in a picture, and several answers at once. The question
-itself can be spoken for d1-Omni-2B.
+fastest, but understands less, speech above all. `--video FILE` shows a video, without its sound, to d1-2B or d1-Omni-2B.
+`--request FILE.json` takes a request as the server does, with more kinds of questions: scores, and with d1-2B and
+d1-Omni-2B also numbers, places in a picture, and several answers at once. The question itself can be spoken for d1-Omni-2B.
 
 ## The server
 
@@ -108,6 +112,7 @@ whole or streamed.
   `thinking_token_budget`. Reasoning that goes in circles is closed, so that the model answers.
 - **Images** as `image_url` parts with a base64 `data:` URL. Other URLs are refused: the server fetches nothing.
 - **Sounds** as `input_audio` parts, with the file in base64, for models that can hear.
+- **Videos** as `video_url` parts, also with a `data:` URL, if FFmpeg is installed. They can have about 190 MB.
 - **Tools**, with `tool_choice` as `auto`, `none`, `required` or a function.
 - **Structured output** with `response_format`: `json_object` or `json_schema`.
 - **Prompt cache:** a request that goes on from an earlier one reads only what is new.

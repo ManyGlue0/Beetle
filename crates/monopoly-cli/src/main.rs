@@ -17,7 +17,7 @@ use clap::{Args, Parser, Subcommand};
 use monopoly_core::chat::{Effort, Message, Role};
 use monopoly_core::{Gguf, Header, Sampling, Tokenizer, Value, gib};
 use monopoly_cuda::{Gpu, Limits, check};
-use monopoly_runtime::{Engine, Image, Input, Options, Place, Prepared, Sound};
+use monopoly_runtime::{Engine, Film, Image, Input, Options, Place, Prepared, Sound};
 use monopoly_server::Server;
 
 /// How many of the last tokens a penalty is for, as in llama.cpp.
@@ -374,7 +374,8 @@ enum Dev {
         #[arg(long, default_value_t = Effort::High)]
         think: Effort,
     },
-    /// Write the embeddings of the tokens of an image or a sound as a NumPy file, img_embd.npy, and time the encoder
+    /// Write the embeddings of the tokens of an image, a sound or a video as a NumPy file, img_embd.npy, and time the
+    /// encoder
     Image {
         model: PathBuf,
         encoder: PathBuf,
@@ -439,7 +440,7 @@ fn main() -> Result<()> {
         }
         Command::Decide { load, questions } => {
             let mut options = load.options()?;
-            if options.images.is_none() && !(questions.image.is_empty() && questions.audio.is_empty()) {
+            if options.images.is_none() && questions.has_media() {
                 options.images = Some(encoder_beside(&load.model)?);
             }
             decide::decide(&mut *generate::load(&load.model, &options)?, &questions)
@@ -665,10 +666,15 @@ fn dev(command: Dev) -> Result<()> {
         Dev::Image { model, encoder, image, out } => {
             let model = Header::read_part(model)?;
             let encoder = monopoly_families::of(&model)?.image_encoder(&model, &encoder)?;
-            let (file, readers, start) = (std::fs::read(image)?, encoder.readers(), Instant::now());
-            let parts = match (Image::decode(&file), readers.images, readers.sounds) {
-                (Ok(image), Some(reader), _) => vec![reader.prepare(&image)],
-                (Err(_), _, Some(reader)) => reader.parts(&Sound::decode(&file)?),
+            let (readers, start) = (encoder.readers(), Instant::now());
+            let file: Arc<[u8]> = std::fs::read(image)?.into();
+            let film = readers.images.filter(|reader| reader.films()).and_then(|_| Film::open(file.clone()).ok());
+            let parts = match (Image::decode(&file), film, readers.images, readers.sounds) {
+                (Ok(image), _, Some(reader), _) => vec![reader.prepare(&image)],
+                (_, Some(film), Some(reader), _) => {
+                    reader.film(&film)?.parts.into_iter().map(|(_, part)| part).collect()
+                }
+                (_, _, _, Some(reader)) => reader.parts(&Sound::decode(&file)?),
                 _ => bail!("the encoder is not for such a file"),
             };
             let tokens: usize = parts.iter().map(Prepared::tokens).sum();

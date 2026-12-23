@@ -10,6 +10,7 @@ mod question;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
+use monopoly_core::chat::{Marks, Media};
 use monopoly_core::{Header, Tokenizer};
 use monopoly_runtime::{Asked, Decisions, ImageReader, Input, Readers, Reading, Slot, SoundReader};
 use serde_json::{Map, Value};
@@ -36,14 +37,19 @@ impl Hears {
     }
 }
 
-/// What a model that is one takes questions with. `marks`: what stands for an image and for a sound in a prompt;
-/// `bare`: only their tokens.
+/// Whether a model answers questions and does not write.
+pub fn is_judge(model: &Header) -> bool {
+    model.arch().is_ok_and(|arch| model.str(&format!("{arch}.decision.type")).is_ok())
+}
+
+/// What a model that is one takes questions with. `marks`: what stands for images and the like in a
+/// prompt; `bare`: only their tokens.
 pub fn judge(
     model: &Header,
     tokenizer: Arc<Tokenizer>,
     media: Hears,
-    marks: [&'static str; 2],
-    bare: [&'static str; 2],
+    marks: Marks,
+    bare: Marks,
 ) -> Result<Option<Box<dyn Decisions>>> {
     let Ok(kind) = model.str(&format!("{}.decision.type", model.arch()?)) else { return Ok(None) };
     let takes = match kind {
@@ -69,7 +75,7 @@ impl Judge {
         model: &Header,
         tokenizer: Arc<Tokenizer>,
         media: Hears,
-        marks: [&'static str; 2],
+        marks: Marks,
         takes: Takes,
     ) -> Result<Self> {
         let template = model.str("tokenizer.chat_template.systemone")?;
@@ -116,7 +122,7 @@ impl Decisions for Judge {
         let questions = question::questions(request, self.takes)?;
         let wishes = question::wishes(request, typed)?;
         let (state, files) = question::state(request, if typed { 16 } else { 8 })?;
-        let (media, images) = (!files.is_empty(), files.iter().filter(|file| !file.sound).count());
+        let (media, images) = (!files.is_empty(), files.iter().filter(|file| file.kind == Media::Image).count());
         let boxed = questions.iter().any(Question::needs_image);
         ensure!(!boxed || images == 1, "a question of the type box or boxes takes exactly one image, not {images}");
         let about = self.writer.about(&state, files);
@@ -203,7 +209,7 @@ mod tests {
     fn judge_of(takes: Takes, media: Hears) -> Judge {
         let end = r"{{ '<|im_end|>\n<|im_start|>assistant\n' }}".to_owned();
         let (model, tokenizer) = model(takes.typed, &(end + if takes.typed { "<think></think>" } else { "" }));
-        Judge::new(&model, tokenizer, media, ["", "<|audio|>"], takes).unwrap()
+        Judge::new(&model, tokenizer, media, Marks { sound: "<|audio|>", ..Marks::default() }, takes).unwrap()
     }
 
     /// Three tokens for each sound.
@@ -215,17 +221,8 @@ mod tests {
         }
 
         fn parts(&self, sound: &Sound) -> Vec<Prepared> {
-            let size = Prepared {
-                width: 0,
-                height: 0,
-                pixels: Vec::new(),
-                columns: 3,
-                rows: 1,
-                breaks: false,
-                sound: true,
-                hash: sound.samples.len() as u64,
-            };
-            vec![size]
+            let hash = sound.samples.len() as u64;
+            vec![Prepared { columns: 3, rows: 1, sound: true, hash, ..Prepared::default() }]
         }
     }
 
@@ -337,7 +334,8 @@ mod tests {
     #[test]
     fn answers_at_masks() {
         let (model, tokenizer) = model(false, "<|reserved_9|><|mask|>");
-        let judge = Masked::new(&model, tokenizer.clone(), hears(), ["", "<|audio|>"]).unwrap();
+        let marks = Marks { sound: "<|audio|>", ..Marks::default() };
+        let judge = Masked::new(&model, tokenizer.clone(), hears(), marks).unwrap();
         let ask = |request: &Value| -> Vec<String> {
             let asked = judge.ask(request, 20000).unwrap();
             asked.readings.iter().map(|r| tokenizer.decode(&r.prompt.tokens)).collect()
@@ -417,7 +415,6 @@ mod tests {
             (false, one(json!({"type": "choice", "instructions": "?", "criteria": {"a": 1}, "multiple": true})), "d1-2B"),
             (false, json!({"set_size": 3}), "`set_size` is for d1-2B and"),
             (true, json!({"set_size": 0}), "`set_size` is not"),
-            (true, json!({"images": ["data:video/mp4;base64,AA=="]}), "not take yet"),
             (true, json!({"images": ["data:audio/wav;base64,AA=="]}), "can hear"),
             (true, one(json!({"type": "noul", "instructions": {"type": "input_audio"}})), "only d1-Omni-2B"),
             (true, json!({"images": ["data:image/png;base64,AA=="]}), "--images"),

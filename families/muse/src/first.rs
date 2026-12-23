@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use monopoly_core::chat::{Effort, Message, Prompt, Role, python_json};
 use serde_json::Value;
 
-use crate::chat::{CALLS, CALLS_REST, END_TURN, IMAGE, Version, function, write_messages};
+use crate::chat::{CALLS, CALLS_REST, END_TURN, MARKS, Version, function, write_messages};
 
 const EXAMPLE: &str = r#"
 
@@ -41,7 +41,7 @@ pub fn prompt(messages: &[Message], tools: &[Value], effort: Effort, date: &str)
     let system = |p: &mut Prompt, m: Option<&Message>| {
         p.format("<|start|>system<|message|>");
         match m {
-            Some(m) => p.content(m, IMAGE),
+            Some(m) => p.content_with(m, MARKS),
             None => {
                 p.format("You are a helpful AI assistant.\nKnowledge cutoff: 2026-01-04.\n");
                 p.format(&format!("Current date: {date}."));

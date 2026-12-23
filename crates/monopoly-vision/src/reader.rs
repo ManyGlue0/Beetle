@@ -1,7 +1,9 @@
 //! From pixels to what an encoder takes.
 
-use monopoly_runtime::{Filter, Image, ImageReader, Prepared};
+use anyhow::Result;
+use monopoly_runtime::{Film, Filter, Image, ImageReader, Parts, Prepared};
 
+use crate::film::Filming;
 use crate::tiles::Tiling;
 
 /// How images are prepared for an encoder.
@@ -26,6 +28,10 @@ pub struct Reader {
     pub(crate) edge: usize,
     /// The encoder gives a token of its own after each row but the last.
     pub(crate) breaks: bool,
+    /// How videos are prepared, if the model takes them.
+    pub(crate) filming: Option<Filming>,
+    /// Frames are taken as they are stored, even if their pixels are not square.
+    pub(crate) stored: bool,
 }
 
 /// How the size is chosen to which an image is resized.
@@ -78,6 +84,14 @@ impl ImageReader for Reader {
         };
         Prepared { hash: image.hash(&[width, height]), ..prepared }
     }
+
+    fn films(&self) -> bool {
+        self.filming.is_some()
+    }
+
+    fn film(&self, film: &Film) -> Result<Parts> {
+        self.bare(film)
+    }
 }
 
 impl Reader {
@@ -119,13 +133,12 @@ impl Reader {
             columns: full_width / self.side,
             rows: full_height / self.side,
             breaks: self.breaks,
-            sound: false,
-            hash: 0,
+            ..Prepared::default()
         }
     }
 
     /// The arithmetic is in f64, as in the models' own code and in llama.cpp.
-    fn by_sides(&self, width: usize, height: usize, even: bool) -> (usize, usize) {
+    pub(crate) fn by_sides(&self, width: usize, height: usize, even: bool) -> (usize, usize) {
         let (w, h) = self.near_sides(width as f64, height as f64, even);
         // one side was already as short as it can be
         let limited = |short: usize| (self.tokens.1 / (short / self.side)).max(1) * self.side;
@@ -156,7 +169,7 @@ impl Reader {
         size
     }
 
-    fn by_shape(&self, width: usize, height: usize) -> (usize, usize) {
+    pub(crate) fn by_shape(&self, width: usize, height: usize) -> (usize, usize) {
         let most = self.tokens.1;
         let (mut columns, mut rows) = (width as f64 / self.side as f64, height as f64 / self.side as f64);
         if rows * columns > most as f64 {
@@ -273,10 +286,10 @@ fn between(image: &Image, width: usize, height: usize) -> Image {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    const READER: Reader = Reader {
+    pub(crate) const READER: Reader = Reader {
         placeholder: 1,
         side: 32,
         size: Size::Sides { even: true },
@@ -289,6 +302,8 @@ mod tests {
         first: usize::MAX,
         edge: 0,
         breaks: false,
+        filming: None,
+        stored: false,
     };
 
     #[test]

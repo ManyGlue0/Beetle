@@ -277,16 +277,23 @@ impl Packer<'_> {
         Ok(Linear { w, bias, k: k.next_multiple_of(32), n, limits: None })
     }
 
-    /// What makes `n` values from the `k` of a patch. The encoders that are for videos too have a matrix for each of
-    /// two frames, and an image is the same frame twice.
-    pub fn patch(&mut self, name: &str, k: usize, n: usize) -> Result<Linear> {
-        let bias = self.bias(name, n)?;
-        let second = format!("{name}.weight.1");
-        let second = if self.has(&second) { self.floats(&second, k * n)? } else { vec![0.0; k * n] };
-        let add = |i: usize, row: &mut Vec<f32>| {
-            row.iter_mut().zip(&second[i * k..]).for_each(|(v, more)| *v += more);
+    /// What makes `n` values from the `k` of a patch, and with `second` from how those of the second frame differ from
+    /// the first. The encoders that are for videos too have a matrix for each of two frames, and an image is the same
+    /// frame twice. In files that only have their sum each gets half of it.
+    pub fn patch(&mut self, name: &str, k: usize, n: usize, second: bool) -> Result<Linear> {
+        let more = format!("{name}.weight.1");
+        let more = if self.has(&more) { Some(self.floats(&more, k * n)?) } else { None };
+        let of_second = |i: usize, row: &mut Vec<f32>| match &more {
+            Some(more) => row.copy_from_slice(&more[i * k..][..k]),
+            None => row.iter_mut().for_each(|v| *v *= 0.5),
         };
-        let w = self.rows(&[name.to_owned()], k, n, add)?;
+        let of_both = |i: usize, row: &mut Vec<f32>| {
+            let more = more.iter().flat_map(|more| &more[i * k..]);
+            row.iter_mut().zip(more).for_each(|(v, more)| *v += more);
+        };
+        let bias = if second { None } else { self.bias(name, n)? };
+        let names = [name.to_owned()];
+        let w = if second { self.rows(&names, k, n, of_second)? } else { self.rows(&names, k, n, of_both)? };
         Ok(Linear { w, bias, k: k.next_multiple_of(32), n, limits: None })
     }
 }

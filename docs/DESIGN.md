@@ -60,7 +60,7 @@ crates/
   monopoly-server    the OpenAI-compatible API, structured output, access rules.
   monopoly-engine    the engine of families that keep everything in VRAM: loading, streams, prompts, recorded
                      passes, drafts and adapters. A family brings its sizes and its layers.
-  monopoly-vision    the encoders of images and of sound, with a description of what sets each apart.
+  monopoly-vision    the encoders of images, videos and sound, with a description of what sets each apart.
   monopoly-hub       model catalogue, downloads of models and datasets, local model lookup.
   monopoly-train     from data in many forms to examples, and the training loop. The passes are the family's.
   monopoly-families  the list of the families.
@@ -251,7 +251,7 @@ Before the first release, each family with text, images, drafts and LoRA adapter
 13. **Mistral 5 Nano**: DeltaNets, sparse attention, hyper-connections and 512 experts in a small space, in VRAM, in RAM and
     on the SSD. Done.
 14. **Audio input**, in the server, in `chat`, and in the questions for the d1-Omni models. Done.
-15. **Video input**, as a series of pictures.
+15. **Video input**, as a series of pictures, in the same places. FFmpeg decodes the files. Done.
 16. **Spoken answers**, for the models that can speak.
 17. **The release.** Programs for Windows and Linux that run on RTX 20 to 50 cards, a one-line installer, and
     `docs/PERFORMANCE.md` with speeds against other engines.

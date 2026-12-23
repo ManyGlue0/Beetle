@@ -180,6 +180,10 @@ impl Listener {
         }
     }
 
+    pub(crate) fn samples_per_token(&self) -> usize {
+        HOP * self.joined
+    }
+
     /// The rows for a part of a sound.
     fn rows(&self, samples: &[f32]) -> Vec<f32> {
         let n = samples.len();
@@ -263,6 +267,7 @@ impl SoundReader for Listener {
                 breaks: false,
                 sound: true,
                 hash: hash.wrapping_add(i as u64),
+                cut: None,
             }
         });
         prepared.collect()

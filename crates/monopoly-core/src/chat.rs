@@ -34,14 +34,40 @@ pub struct Message {
     pub call_id: Option<String>,
 }
 
-/// An image or a sound in a message.
+/// An image, a sound or a video in a message.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MediaFile {
     /// Where it is in the text, in bytes.
     pub at: usize,
-    /// It is a sound and not an image.
-    pub sound: bool,
+    pub kind: Media,
     pub data: Arc<[u8]>,
+}
+
+/// What a file has to be read as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Media {
+    Image,
+    Sound,
+    Video,
+}
+
+/// What stands for each kind of file in a prompt, with one token that its own take the place of. Nothing for a kind
+/// that the model does not take.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Marks {
+    pub image: &'static str,
+    pub sound: &'static str,
+    pub video: &'static str,
+}
+
+impl Marks {
+    pub fn of(&self, file: &MediaFile) -> &'static str {
+        match file.kind {
+            Media::Image => self.image,
+            Media::Sound => self.sound,
+            Media::Video => self.video,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -81,14 +107,14 @@ impl Message {
         };
         let call_id = m["tool_call_id"].as_str().map(str::to_owned);
         let (text, media) = content(&m["content"])?;
-        ensure!(media.is_empty() || role != Role::Assistant, "an image or a sound in an answer");
+        ensure!(media.is_empty() || role != Role::Assistant, "an image, a sound or a video in an answer");
         let (reasoning, in_reasoning) = content(reasoning)?;
-        ensure!(in_reasoning.is_empty(), "an image or a sound in the reasoning");
+        ensure!(in_reasoning.is_empty(), "an image, a sound or a video in the reasoning");
         Ok(Self { role, text, media, reasoning, calls, call_id })
     }
 }
 
-/// The text of a message's content, and its images and sounds: a string or a list of parts.
+/// The text of a message's content, and its images, sounds and videos: a string or a list of parts.
 fn content(content: &Value) -> Result<(String, Vec<MediaFile>)> {
     let parts = match content {
         Value::Null => return Ok(Default::default()),
@@ -104,10 +130,13 @@ fn content(content: &Value) -> Result<(String, Vec<MediaFile>)> {
                 text += part["text"].as_str().context("a text part without text")?;
             }
             (_, Some("image_url" | "input_image" | "image")) => {
-                media.push(MediaFile { at: text.len(), sound: false, data: image(part)?.into() });
+                media.push(MediaFile { at: text.len(), kind: Media::Image, data: image(part)?.into() });
             }
             (_, Some("input_audio" | "audio_url" | "audio")) => {
-                media.push(MediaFile { at: text.len(), sound: true, data: sound(part)?.into() });
+                media.push(MediaFile { at: text.len(), kind: Media::Sound, data: sound(part)?.into() });
+            }
+            (_, Some("video_url" | "input_video" | "video")) => {
+                media.push(MediaFile { at: text.len(), kind: Media::Video, data: video(part)?.into() });
             }
             (_, Some(kind)) => bail!("content of type `{kind}` is not supported"),
         }
@@ -125,11 +154,19 @@ fn image(part: &Value) -> Result<Vec<u8>> {
 
 /// The file in a part with a sound: its base64 in `data`, as OpenAI has it, or a `data:` URL.
 pub fn sound(part: &Value) -> Result<Vec<u8>> {
-    let place = [&part["input_audio"], &part["audio_url"], &part["audio"]].into_iter().find(|v| !v.is_null());
-    let place = place.context("a part with a sound without input_audio")?;
-    let data = [&place["data"], &place["url"], place].into_iter().find_map(Value::as_str);
-    let data = data.context("an input_audio without data")?;
-    if data.starts_with("data:") { data_url(data) } else { base64(data) }
+    inside(part, ["input_audio", "audio_url", "audio"]).context("a part with a sound without input_audio and its data")?
+}
+
+/// The same for a video.
+pub fn video(part: &Value) -> Result<Vec<u8>> {
+    inside(part, ["video_url", "input_video", "video"]).context("a part with a video without video_url and its url")?
+}
+
+/// What is under the first of these names that is there.
+fn inside(part: &Value, names: [&str; 3]) -> Option<Result<Vec<u8>>> {
+    let place = names.iter().map(|name| &part[*name]).find(|v| !v.is_null())?;
+    let data = [&place["data"], &place["url"], place].into_iter().find_map(Value::as_str)?;
+    Some(if data.starts_with("data:") { data_url(data) } else { base64(data) })
 }
 
 /// The file in a `data:` URL.
@@ -217,7 +254,7 @@ pub enum Event {
 pub struct Prompt {
     pub text: String,
     pub literal: Vec<Range<usize>>,
-    /// The images and sounds, whose `at` counts in their messages. The text has a placeholder for each.
+    /// The images, sounds and videos, whose `at` counts in their messages. The text has a placeholder for each.
     pub media: Vec<MediaFile>,
     /// What the model writes itself in every answer, which is what training teaches it. Families without training
     /// leave it empty.
@@ -237,24 +274,24 @@ impl Prompt {
         self.literal.push(start..self.text.len());
     }
 
-    /// The text of a message with `placeholder` where its images are.
-    pub fn content(&mut self, m: &Message, placeholder: &str) {
-        self.content_with(m, |_| placeholder);
+    /// The text of a message with `image` where its images are, for models that take nothing else.
+    pub fn content(&mut self, m: &Message, image: &'static str) {
+        self.content_with(m, Marks { image, ..Marks::default() });
     }
 
-    /// The text of a message with what `placeholder` gives for each image and sound in their places.
-    pub fn content_with<'a>(&mut self, m: &Message, placeholder: impl Fn(&MediaFile) -> &'a str) {
+    /// The text of a message with the marks of its images, sounds and videos in their places.
+    pub fn content_with(&mut self, m: &Message, marks: Marks) {
         let mut done = 0;
         for file in &m.media {
             self.words(&m.text[done..file.at]);
-            self.format(placeholder(file));
+            self.format(marks.of(file));
             self.media.push(file.clone());
             done = file.at;
         }
         self.words(&m.text[done..]);
     }
 
-    /// Of the text; an image or a sound still has one token.
+    /// Of the text; an image, a sound or a video still has one token.
     pub fn tokens(&self, tokenizer: &Tokenizer) -> Result<Vec<u32>> {
         tokenizer.encode_prompt(&self.text, &self.literal)
     }
@@ -351,7 +388,7 @@ mod tests {
             {"type": "text", "text": "b"}, {"type": "input_image", "image_url": url},
         ]}))
         .unwrap();
-        let file = |at| MediaFile { at, sound: false, data: b"abc"[..].into() };
+        let file = |at| MediaFile { at, kind: Media::Image, data: b"abc"[..].into() };
         assert_eq!((m.text.as_str(), &m.media[..]), ("éb", &[file(2), file(3)][..]));
         let mut p = Prompt::default();
         p.format("<user>");
@@ -362,13 +399,16 @@ mod tests {
         for part in [
             json!({"type": "input_audio", "input_audio": {"data": "YWJj", "format": "wav"}}),
             json!({"type": "audio_url", "audio_url": {"url": "data:audio/mpeg;base64,YWJj"}}),
+            json!({"type": "video_url", "video_url": {"url": "data:video/mp4;base64,YWJj"}}),
+            json!({"type": "input_video", "input_video": {"data": "YWJj"}}),
         ] {
+            let kind = if part["type"].as_str().unwrap().contains("video") { Media::Video } else { Media::Sound };
             let m = Message::from_json(&json!({"role": "user", "content": [part, {"type": "text", "text": "b"}]}));
             let m = m.unwrap();
-            assert_eq!(m.media, [MediaFile { at: 0, sound: true, data: b"abc"[..].into() }]);
+            assert_eq!(m.media, [MediaFile { at: 0, kind, data: b"abc"[..].into() }]);
             let mut p = Prompt::default();
-            p.content_with(&m, |file| if file.sound { "<sound>" } else { "<image>" });
-            assert_eq!(p.text, "<sound>b");
+            p.content_with(&m, Marks { image: "<image>", sound: "<sound>", video: "<video>" });
+            assert_eq!(p.text, if kind == Media::Video { "<video>b" } else { "<sound>b" });
         }
     }
 

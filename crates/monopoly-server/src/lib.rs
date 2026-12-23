@@ -62,6 +62,8 @@ const REQUESTS: usize = 16;
 const BODIES: usize = 2 * REQUESTS;
 /// Largest body, or more if the context has room for more text.
 const BODY_BYTES: usize = 64 << 20;
+/// The same for models that take videos.
+const BODY_BYTES_FILMS: usize = 256 << 20;
 /// How long a body may take.
 const BODY_TIME: Duration = Duration::from_secs(60);
 
@@ -221,7 +223,8 @@ async fn admit(State(service): State<Arc<Service>>, request: Request, next: Next
 
 async fn models(State(service): State<Arc<Service>>) -> Json<Value> {
     let readers = service.format.readers();
-    let more = [("image", readers.images.is_some()), ("audio", readers.sounds.is_some())];
+    let films = readers.images.is_some_and(|reader| reader.films());
+    let more = [("image", readers.images.is_some()), ("audio", readers.sounds.is_some()), ("video", films)];
     let kinds: Vec<&str> = ["text"].into_iter().chain(more.iter().filter(|m| m.1).map(|m| m.0)).collect();
     let gives = if service.format.decisions().is_some() { "decisions" } else { "text" };
     let model = json!({
@@ -271,7 +274,8 @@ async fn take(
     let busy = || error(StatusCode::SERVICE_UNAVAILABLE, "too many requests are waiting already");
     let body = {
         let _reading = service.bodies.try_acquire().map_err(|_| busy())?;
-        let most = BODY_BYTES.max(16 * service.context);
+        let films = service.format.images().is_some_and(|reader| reader.films());
+        let most = (if films { BODY_BYTES_FILMS } else { BODY_BYTES }).max(16 * service.context);
         let late = |_| error(StatusCode::REQUEST_TIMEOUT, "the request took too long to arrive");
         tokio::time::timeout(BODY_TIME, read_body(body, most)).await.map_err(late)??
     };

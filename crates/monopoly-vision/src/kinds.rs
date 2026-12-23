@@ -4,6 +4,7 @@ use anyhow::{Result, bail};
 use monopoly_runtime::Filter;
 
 use crate::Then;
+use crate::film::{Filming, Frames, Pick};
 use crate::reader::{Resize, Size};
 
 pub(crate) struct Kind {
@@ -47,6 +48,8 @@ pub(crate) struct Kind {
     pub merge: &'static [&'static str],
     /// The first of them takes the first value of each patch, then the second one of each, and so on.
     pub interleaved: bool,
+    /// How it takes videos, if the model has learned that.
+    pub filming: Option<Filming>,
 }
 
 /// How the grid of learned places is stretched over the patches.
@@ -107,6 +110,7 @@ const QWEN3: Kind = Kind {
     plain_first: false,
     merge: &["mm.0", "mm.2"],
     interleaved: false,
+    filming: Some(Filming { pick: Pick::Nearest, most: 768, pairs: true, frames: Frames::Together, pool: 1 }),
 };
 
 /// Meta's Perception Encoder.
@@ -132,9 +136,14 @@ const MUSE: Kind = Kind {
     plain_first: false,
     merge: &["mm.0", "mm.1", "mm.2"],
     interleaved: true,
+    filming: Some(Filming { pick: Pick::Before, most: 600, pairs: true, frames: Frames::Shape(256), pool: 2 }),
 };
 
-const MUSE_1: Kind = Kind { lying: true, ..MUSE };
+const MUSE_1: Kind = Kind {
+    lying: true,
+    filming: Some(Filming { pick: Pick::Before, most: 96, pairs: true, frames: Frames::Shape(144), pool: 1 }),
+    ..MUSE
+};
 
 const INKLING: Kind = Kind {
     size: Size::Own,
@@ -142,6 +151,7 @@ const INKLING: Kind = Kind {
     whole: None,
     merge: &["mm.1", "mm.2"],
     interleaved: false,
+    filming: None,
     ..MUSE
 };
 
@@ -155,6 +165,7 @@ const LFM2: Kind = Kind {
     turn: None,
     merge: &["mm.1", "mm.2"],
     merging: Then::GeluTanh,
+    filming: None,
     ..QWEN3
 };
 
@@ -182,6 +193,7 @@ const GEMMA: Kind = Kind {
     pooled: true,
     unit_values: true,
     merge: &["mm.input_projection"],
+    filming: Some(Filming { pick: Pick::Steps, most: 32, pairs: false, frames: Frames::Filled(70), pool: 1 }),
     ..QWEN3
 };
 
@@ -201,6 +213,7 @@ const PIXTRAL: Kind = Kind {
     plain_first: true,
     merge: &["mm.patch_merger", "mm.1", "mm.2"],
     interleaved: true,
+    filming: None,
     ..QWEN3
 };
 

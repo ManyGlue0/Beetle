@@ -19,9 +19,9 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use monopoly_core::Tokenizer;
-use monopoly_core::chat::{Effort, Message, Prompt, Role, in_call_order, python_json};
+use monopoly_core::chat::{Effort, Marks, Message, Prompt, Role, in_call_order, python_json};
 use monopoly_runtime::{AnswerParser, CallForm, ChatFormat, ImageReader, Markers, TagParser, function_tags};
-use monopoly_vision::Reader;
+use monopoly_vision::{Reader, Viewer, Words};
 use serde_json::{Value, json};
 
 const TOOLS: &str = "
@@ -45,11 +45,18 @@ If you choose to call a function, use exactly this format:
 </function>
 </tool_call>";
 
-const IMAGE: &str = "<|vision_start|><|image_pad|><|vision_end|>";
+/// What a video becomes says itself where each image starts and ends.
+const MARKS: Marks =
+    Marks { image: "<|vision_start|><|image_pad|><|vision_end|>", sound: "", video: "<|image_pad|>" };
+/// The time in the middle before each pair of frames.
+const FRAMES: Words = Words {
+    before: |_, [first, last]| format!("<{:.1} seconds><|vision_start|>", (first + last) / 2.0),
+    after: "<|vision_end|>",
+};
 
 pub struct Chat {
     tokenizer: Arc<Tokenizer>,
-    images: Option<Reader>,
+    images: Option<Viewer>,
     markers: Markers,
     call_end: u32,
 }
@@ -68,6 +75,7 @@ impl Chat {
             before_call: Vec::new(),
             ends: vec![id("<|im_end|>")?, id("<|endoftext|>")?],
         };
+        let images = images.map(|reader| Viewer::new(reader, tokenizer.clone(), FRAMES));
         Ok(Self { call_end: id("</tool_call>")?, markers, images, tokenizer })
     }
 }
@@ -160,11 +168,11 @@ fn write_messages(p: &mut Prompt, messages: &[Message]) {
         match m.role {
             Role::System | Role::User => {
                 p.format(if m.role == Role::User { "<|im_start|>user\n" } else { "<|im_start|>system\n" });
-                p.content(m, IMAGE);
+                p.content_with(m, MARKS);
             }
             Role::Tool => {
                 p.format("<|im_start|>tool\n");
-                p.content(m, IMAGE);
+                p.content_with(m, MARKS);
                 p.format("\n");
             }
             Role::Assistant => {

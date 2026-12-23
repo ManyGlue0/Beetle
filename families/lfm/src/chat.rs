@@ -23,13 +23,13 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use monopoly_core::chat::{Effort, MediaFile, Message, Prompt, Role, in_call_order, python_json};
+use monopoly_core::chat::{Effort, Marks, Message, Prompt, Role, in_call_order, python_json};
 use monopoly_core::{Header, Tokenizer};
 use monopoly_runtime::{
-    AnswerParser, CallForm, ChatFormat, Decisions, Image, ImageReader, Markers, Prepared, SoundReader, TagParser,
-    function_tags, python_calls,
+    AnswerParser, CallForm, ChatFormat, Decisions, Film, Image, ImageReader, Markers, Parts, Prepared, SoundReader,
+    TagParser, function_tags, python_calls,
 };
-use monopoly_vision::{Listener, Reader, Tiles};
+use monopoly_vision::{Listener, Reader, Tiles, Viewer, Words};
 use serde_json::Value;
 
 use crate::decisions::{self, Hears};
@@ -104,12 +104,8 @@ impl Style {
         }
     }
 
-    /// What stands for an image or a sound.
-    fn placeholder(self, file: &MediaFile) -> &'static str {
-        match (file.sound, self.sound) {
-            (false, _) => self.image(),
-            (true, sound) => sound,
-        }
+    fn marks(self) -> Marks {
+        Marks { image: self.image(), sound: self.sound, video: self.image() }
     }
 
     /// Whether the prompt opens the reasoning.
@@ -132,24 +128,32 @@ pub struct Chat {
     judge: Option<Box<dyn Decisions>>,
 }
 
+/// The time in the middle before each pair of frames.
+const FRAMES: Words = Words {
+    before: |_, [first, last]| format!("<{:.1} seconds><|vision_start|>", (first + last) / 2.0),
+    after: "<|vision_end|>",
+};
+/// Most frames that a model looks at which hears too.
+const FRAMES_WITH_SOUND: usize = 384;
+
 /// How the model takes images.
 struct Images {
-    reader: Reader,
+    viewer: Viewer,
     tokenizer: Arc<Tokenizer>,
 }
 
 impl ImageReader for Images {
     fn placeholder(&self) -> u32 {
-        self.reader.placeholder()
+        self.viewer.placeholder()
     }
 
     fn prepare(&self, image: &Image) -> Prepared {
-        self.reader.prepare(image)
+        self.viewer.prepare(image)
     }
 
     fn parts(&self, image: &Image) -> Vec<(Vec<u32>, Prepared)> {
-        let Some(Tiles { columns, tiles, whole, marked }) = self.reader.tiles(image) else {
-            return self.reader.parts(image);
+        let Some(Tiles { columns, tiles, whole, marked }) = self.viewer.reader().tiles(image) else {
+            return self.viewer.parts(image);
         };
         let mark = |name: String| self.tokenizer.id(&name).filter(|_| marked).into_iter().collect();
         let tiles = tiles.into_iter().enumerate();
@@ -157,6 +161,14 @@ impl ImageReader for Images {
         let mut parts: Vec<_> = tiles.map(|(i, tile)| (mark(place(i)), tile)).collect();
         parts.push((mark("<|img_thumbnail|>".to_owned()), whole));
         parts
+    }
+
+    fn films(&self) -> bool {
+        self.viewer.films()
+    }
+
+    fn film(&self, film: &Film) -> Result<Parts> {
+        self.viewer.film(film)
     }
 }
 
@@ -187,12 +199,24 @@ impl Chat {
             before_call: Vec::new(),
             ends: vec![end, id("<|endoftext|>")?],
         };
-        let images = images.map(|reader| Arc::new(Images { reader, tokenizer: tokenizer.clone() }));
+        let images = images.map(|reader| {
+            let mut viewer = Viewer::new(reader, tokenizer.clone(), FRAMES);
+            if sounds.is_some() {
+                viewer = viewer.at_most(FRAMES_WITH_SOUND);
+            }
+            // the models for decisions have learned from frames alone
+            viewer = match &sounds {
+                _ if decisions::is_judge(model) => viewer.as_stored(),
+                Some(sounds) => viewer.hearing(sounds.clone()),
+                None => viewer,
+            };
+            Arc::new(Images { viewer, tokenizer: tokenizer.clone() })
+        });
         let reader = images.clone().map(|images| images as Arc<dyn ImageReader>);
         let listener = sounds.clone().map(|sounds| Arc::new(sounds) as Arc<dyn SoundReader>);
         let hears = Hears { images: reader, sounds: listener };
-        let marks = [style.image(), style.sound];
-        let judge = decisions::judge(model, tokenizer.clone(), hears, marks, [IMAGE_TOKENS[1], SOUND_TOKENS[1]])?;
+        let bare = Marks { image: IMAGE_TOKENS[1], sound: SOUND_TOKENS[1], video: "" };
+        let judge = decisions::judge(model, tokenizer.clone(), hears, style.marks(), bare)?;
         Ok(Self { call_end: id(call_end)?, style, markers, images, sounds, judge, tokenizer })
     }
 }
@@ -311,7 +335,7 @@ fn write_messages(p: &mut Prompt, style: Style, messages: &[Message]) {
         match m.role {
             Role::System | Role::User => {
                 p.format(if m.role == Role::User { "<|im_start|>user\n" } else { "<|im_start|>system\n" });
-                p.content_with(m, |file| style.placeholder(file));
+                p.content_with(m, style.marks());
             }
             Role::Tool => {
                 let (open, close) = match style.tools {
@@ -321,7 +345,7 @@ fn write_messages(p: &mut Prompt, style: Style, messages: &[Message]) {
                 };
                 p.format("<|im_start|>tool\n");
                 p.format(open);
-                p.content_with(m, |file| style.placeholder(file));
+                p.content_with(m, style.marks());
                 p.format(close);
             }
             Role::Assistant => {
@@ -363,7 +387,7 @@ fn write_calls(p: &mut Prompt, style: Style, m: &Message) {
 
 #[cfg(test)]
 mod tests {
-    use monopoly_core::chat::ToolCall;
+    use monopoly_core::chat::{Media, MediaFile, ToolCall};
     use serde_json::json;
 
     use super::*;
@@ -434,7 +458,8 @@ mod tests {
 
     #[test]
     fn images_and_sounds() {
-        let media = [false, true].map(|sound| MediaFile { at: 5, sound, data: b"abc"[..].into() }).to_vec();
+        let file = |kind| MediaFile { at: 5, kind, data: b"abc"[..].into() };
+        let media = [Media::Image, Media::Sound].map(file).to_vec();
         let message = Message { media, ..user("Look: what is it?") };
         for (style, image) in [
             (LFM25, "<|image_start|><image><|image_end|>"),
@@ -455,5 +480,14 @@ mod tests {
         let all = [user("Hi"), answer("", "Hello."), user("Bye")];
         assert_eq!(text, prompt(LFM3, &all, &[], Effort::Off).text);
         assert!(next_turn(LFM25, &[], Effort::High, true).text.starts_with("</think><|im_end|>\n"));
+    }
+
+    #[test]
+    fn videos() {
+        let file = MediaFile { at: 0, kind: Media::Video, data: b"abc"[..].into() };
+        let message = Message { media: vec![file], ..user("What is it?") };
+        let p = prompt(LFM3, &[message], &[], Effort::High);
+        assert!(p.text.contains("user\n<|vision_start|><|image|><|vision_end|>What is it?"), "{}", p.text);
+        assert_eq!((FRAMES.before)(4, [2.0, 2.5]), "<2.2 seconds><|vision_start|>");
     }
 }

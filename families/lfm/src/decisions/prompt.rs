@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use monopoly_core::Tokenizer;
-use monopoly_core::chat::{MediaFile, Prompt};
+use monopoly_core::chat::{Marks, MediaFile, Prompt};
 use monopoly_core::python::{python_json, python_json_lines, python_str};
 use serde_json::Value;
 
@@ -24,7 +24,7 @@ pub struct Writer {
     /// Whether it is d1-2B or d1-Omni-2B.
     typed: bool,
     /// What stands for an image and for a sound.
-    marks: [&'static str; 2],
+    marks: Marks,
     /// What the answer starts with.
     lead: String,
     /// The strings of control tokens, longest first.
@@ -51,7 +51,7 @@ pub struct Put {
 
 impl Writer {
     /// `template`: the model's for questions; `marks`: what stands for an image and for a sound.
-    pub fn new(tokenizer: Arc<Tokenizer>, template: &str, typed: bool, marks: [&'static str; 2]) -> Result<Self> {
+    pub fn new(tokenizer: Arc<Tokenizer>, template: &str, typed: bool, marks: Marks) -> Result<Self> {
         // the models have the same template, but for this
         let end = r"{{ '<|im_end|>\n<|im_start|>assistant\n' }}";
         let lead = template.rsplit_once(end).context("a template for questions that Monopoly does not know")?.1;
@@ -110,7 +110,7 @@ impl Writer {
         let mut p = Prompt::default();
         p.format("<|startoftext|><|im_start|>user\n");
         for file in &media {
-            p.format(self.marks[usize::from(file.sound)]);
+            p.format(self.marks.of(file));
         }
         p.media = media;
         match state {
@@ -130,7 +130,7 @@ impl Writer {
             p.format(HEADER);
         }
         match q.spoken {
-            Some(_) => p.format(self.marks[1]),
+            Some(_) => p.format(self.marks.sound),
             None => p.words(&self.said(&q.instructions)),
         }
         let spoken = q.spoken.clone();

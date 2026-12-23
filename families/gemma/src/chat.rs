@@ -21,20 +21,23 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use monopoly_core::chat::{Effort, Event, MediaFile, Message, Prompt, Role, in_call_order};
+use monopoly_core::chat::{Effort, Event, Marks, Message, Prompt, Role, in_call_order};
 use monopoly_core::{Header, Tokenizer};
 use monopoly_runtime::{AnswerParser, CallForm, ChatFormat, ImageReader, Markers, SoundReader, TagParser};
-use monopoly_vision::{Listener, Reader};
+use monopoly_vision::{Listener, Reader, Viewer, Words};
 use serde_json::Value;
 
 use crate::calls;
 
 /// What stands for a part of an image.
 pub const IMAGE_TOKEN: &str = "<|image|>";
-const IMAGE: &str = "<|image><|image|><image|>";
 /// What stands for a part of a sound.
 pub const SOUND_TOKEN: &str = "<|audio|>";
-const SOUND: &str = "<|audio><|audio|><audio|>";
+/// What a video becomes says itself where each image starts and ends.
+const MARKS: Marks =
+    Marks { image: "<|image><|image|><image|>", sound: "<|audio><|audio|><audio|>", video: IMAGE_TOKEN };
+/// The time in minutes and seconds before each frame.
+const FRAMES: Words = Words { before: |i, [at, _]| before_frame(i, at as usize), after: "<image|>" };
 const THINK: &str = "<|channel>";
 const THINK_END: &str = "<channel|>";
 /// What the model writes after `THINK`.
@@ -47,7 +50,7 @@ pub struct Chat {
     tokenizer: Arc<Tokenizer>,
     markers: Markers,
     call_end: u32,
-    images: Option<Reader>,
+    images: Option<Viewer>,
     sounds: Option<Listener>,
     /// The prompt has an empty reasoning if there is to be none.
     closes: bool,
@@ -75,6 +78,7 @@ impl Chat {
             ends: [vec![id(END)?, id(RESULT)?], tokenizer.id("<eos>").into_iter().collect()].concat(),
         };
         let closes = template.contains("if not enable_thinking");
+        let images = images.map(|reader| Viewer::new(reader, tokenizer.clone(), FRAMES));
         Ok(Self { call_end: id("<tool_call|>")?, markers, images, sounds, closes, tokenizer })
     }
 }
@@ -238,16 +242,17 @@ fn start_answer(p: &mut Prompt, last: Last, closes: bool, thinks: bool) {
     }
 }
 
-fn placeholder(file: &MediaFile) -> &'static str {
-    if file.sound { SOUND } else { IMAGE }
+fn before_frame(i: usize, second: usize) -> String {
+    format!("{}{:02}:{:02} <|image>", if i > 0 { " " } else { "" }, second / 60, second % 60)
 }
 
-/// The text of a message, with the images and sounds in it. The template takes the white space from around each piece.
+/// The text of a message, with its images, sounds and videos. The template takes the white space from around each
+/// piece.
 fn content(p: &mut Prompt, m: &Message) {
     let mut done = 0;
     for file in &m.media {
         p.words(m.text[done..file.at].trim());
-        p.format(placeholder(file));
+        p.format(MARKS.of(file));
         p.media.push(file.clone());
         done = file.at;
     }
@@ -258,7 +263,7 @@ fn content(p: &mut Prompt, m: &Message) {
 fn write_result(p: &mut Prompt, m: &Message, name: &str) {
     calls::write_result(p, name, &m.text);
     for file in &m.media {
-        p.format(placeholder(file));
+        p.format(MARKS.of(file));
         p.media.push(file.clone());
     }
 }
@@ -311,4 +316,15 @@ fn write_messages(p: &mut Prompt, messages: &[Message]) -> Last {
         before = Some(m.role);
     }
     last
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_of_frames() {
+        assert_eq!((FRAMES.before)(0, [0.0; 2]), "00:00 <|image>");
+        assert_eq!((FRAMES.before)(3, [75.9; 2]), " 01:15 <|image>");
+    }
 }

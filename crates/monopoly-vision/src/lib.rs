@@ -6,12 +6,14 @@
 //! kernels are in `kernels/vision.cu`.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use monopoly_core::{Gguf, Header, TensorInfo, Value, codecs};
 use monopoly_cuda::{DevBuf, Gpu, args};
-use monopoly_runtime::{ImageEncoder, ImageRows, Placed, Prepared, Readers};
+use monopoly_runtime::{Cut, ImageEncoder, ImageRows, Placed, Prepared, Readers};
 
+mod film;
 mod hearing;
 mod kinds;
 mod mel;
@@ -24,6 +26,7 @@ mod tiles;
 pub mod tiny;
 mod weights;
 
+pub use film::{Viewer, Words};
 pub use hearing::{Hearing, Listener};
 use kinds::{Grid, Kind};
 use ops::{Normed, Then};
@@ -187,6 +190,8 @@ struct Entry {
     /// Of a patch's pixels, and of what the matrix makes from them.
     norms: Option<[Norm; 2]>,
     patch: Linear,
+    /// What is added for the difference between the second frame and the first.
+    second: Option<Linear>,
     /// An embedding for each place of a square grid.
     places: Option<u64>,
     norm: Option<Norm>,
@@ -280,6 +285,8 @@ impl Vision {
             first: model.u64("clip.vision.image_input_max_pixels").map_or(usize::MAX, |n| n.max(1) as usize),
             edge,
             breaks: model.tensor(BREAK).is_some(),
+            filming: kind.filming,
+            stored: false,
         };
         let values = |t: &TensorInfo| codecs::dequant_row(t.ty.id(), model.data(t), t.n_elements() as usize);
         let row_end = model.tensor(BREAK).map(values);
@@ -296,7 +303,11 @@ impl Vision {
                     true => Some([p.norm("v.patch_norm.1", pixels)?, p.norm("v.patch_norm.2", d)?]),
                     false => None,
                 },
-                patch: p.patch("v.patch_embd", pixels, d)?,
+                patch: p.patch("v.patch_embd", pixels, d, false)?,
+                second: match kind.filming.is_some_and(|how| how.pairs) {
+                    true => Some(p.patch("v.patch_embd", pixels, d, true)?),
+                    false => None,
+                },
                 places: p.optional("v.position_embd.weight", places * d)?,
                 norm: first_norm(p, &["v.pre_ln", "v.embedding_norm", "v.patch_norm.3"], d)?,
                 whole: p.has(whole[0]).then(|| p.sum(&whole, d)).transpose()?,
@@ -400,14 +411,21 @@ impl Vision {
     pub fn encode(&self, gpu: &Gpu, image: &Prepared) -> Result<Vec<f32>> {
         let &Sizes { kind, d, heads, hidden, patch_side: side, merge, epsilon, .. } = &self.sizes;
         let (columns, rows) = (image.width / side, image.height / side);
-        let whole = columns == merge * image.columns && rows == merge * image.rows;
-        let right = whole && image.tokens() > 0 && image.pixels.len() == 3 * image.width * image.height;
+        // patches along a side of what becomes one before they are joined, which is more in some videos
+        let pool = columns / (merge * image.columns).max(1);
+        let whole = columns == merge * pool * image.columns && rows == merge * pool * image.rows;
+        let pooled = pool == 1 || kind.filming.is_some_and(|how| how.pool == pool);
+        let size = 3 * image.width * image.height;
+        let right = whole && pooled && image.tokens() > 0 && [size, 2 * size].contains(&image.pixels.len());
         ensure!(right, "not a prepared image");
-        ensure!(image.columns * image.rows <= self.sizes.most(), "an image of {} tokens", image.tokens());
+        let (pixels, second) = image.pixels.split_at(size);
+        let most = self.sizes.most();
+        ensure!(image.columns * image.rows * pool * pool <= most, "an image of {} tokens", image.tokens());
         if matches!(kind.grid, Grid::Tables) {
             ensure!(columns.max(rows) <= self.grid, "{columns} x {rows} patches for {} places", self.grid);
         }
-        let order = Order::new(image.columns, image.rows, merge, kind.whole.map(|_| self.grid / merge));
+        let window = kind.whole.map(|_| self.grid / (merge * pool));
+        let order = Order::new(image.columns, image.rows, merge, pool, window);
         // a row for the whole image comes first, one place before the patches on each side
         let before = usize::from(self.entry.tensors.whole.is_some());
         let mut places = vec![[-1; 2]; before];
@@ -442,12 +460,16 @@ impl Vision {
             let (base, entry) = (self.entry.bring(gpu, &room)?, &self.entry.tensors);
             let (n, k) = (n - before, entry.patch.k);
             let (x_patches, places) = (x.at(before * d * F32), places.at(before * 8));
-            let (pixels, patches) = (gpu.upload(&image.pixels)?, gpu.alloc(n * k * F16)?);
+            let patches = gpu.alloc(n * k * F16)?;
             let raw = entry.norms.as_ref().map(|_| gpu.alloc(n * k * F32)).transpose()?;
             let (halves, floats) = raw.as_ref().map_or((patches.ptr, 0), |raw| (0, raw.ptr));
-            gpu.launch("vit_patch", n, 256, args![
-                pixels.ptr, image.width as i32, image.height as i32, side as i32, places, halves, floats, k as i32,
-            ])?;
+            let cut = |pixels: &[f32]| {
+                let pixels = gpu.upload(pixels)?;
+                gpu.launch("vit_patch", n, 256, args![
+                    pixels.ptr, image.width as i32, image.height as i32, side as i32, places, halves, floats, k as i32,
+                ])
+            };
+            cut(pixels)?;
             let mut bias = entry.patch.bias;
             if let Some([of_pixels, made]) = &entry.norms {
                 ensure!(3 * side * side == k, "patches of {side} pixels a side with a norm");
@@ -457,6 +479,11 @@ impl Vision {
                 bias = None;
             } else {
                 product(base, &Linear { bias: None, ..entry.patch }, None, patches.ptr, x_patches, d, n, Then::Floats)?;
+            }
+            if !second.is_empty() {
+                let matrix = entry.second.as_ref().context("an encoder that takes one frame at a time")?;
+                cut(&second.iter().zip(pixels).map(|(second, first)| second - first).collect::<Vec<_>>())?;
+                product(base, matrix, None, patches.ptr, x_patches, d, n, Then::Add)?;
             }
             ensure!(entry.places.is_some() || bias.is_none(), "a bias of the patches without a grid");
             if let Some(grid) = entry.places {
@@ -576,9 +603,17 @@ impl Vision {
             }
             // the usual norm, whatever those of the blocks are
             Some(last) => {
-                let to = if exit.joined.is_some() { Normed::floats(x.ptr) } else { Normed::halves(y.ptr) };
+                let more = exit.joined.is_some() || pool > 1;
+                let to = if more { Normed::floats(x.ptr) } else { Normed::halves(y.ptr) };
                 let epsilon = if kind.rms && !kind.rms_last { 1e-6 } else { epsilon };
-                norm_of(base, last, x.ptr, to, (n, d), epsilon, kind.rms_last)?
+                norm_of(base, last, x.ptr, to, (n, d), epsilon, kind.rms_last)?;
+                if pool > 1 {
+                    ensure!(exit.joined.is_none(), "a norm of joined patches where it is not expected");
+                    let squares = (n - before) / (pool * pool);
+                    gpu.launch("vit_mean", (d.div_ceil(256), squares), 256, args![
+                        x.at(before * d * F32), (pool * pool) as i32, y.at(before * d * F16), d as i32,
+                    ])?;
+                }
             }
             None => gpu.launch("vit_halves", (n * d).div_ceil(256), 256, args![x.ptr, y.ptr, (n * d) as i64])?,
         }
@@ -616,11 +651,13 @@ fn first_norm(p: &mut Packer, names: &[&str], n: usize) -> Result<Option<Norm>> 
     name.map(|name| p.norm(name, n)).transpose()
 }
 
-/// The order in which the patches of an image are kept: by window, then by token.
+/// The order in which the patches of an image are kept: by window, then by token, then by square.
 struct Order {
     columns: usize,
-    /// Patches along each side of a token.
+    /// Squares along each side of a token.
     merge: usize,
+    /// Patches along each side of a square, whose mean is taken. One in images.
+    pool: usize,
     /// The tokens, counted row by row.
     tokens: Vec<usize>,
     /// Patches of each window.
@@ -628,9 +665,9 @@ struct Order {
 }
 
 impl Order {
-    /// For `columns` x `rows` tokens of `merge` x `merge` patches, in windows of so many tokens a side if there are
-    /// any.
-    fn new(columns: usize, rows: usize, merge: usize, window: Option<usize>) -> Self {
+    /// For `columns` x `rows` tokens of `merge` x `merge` squares of `pool` x `pool` patches, in windows of so many
+    /// tokens a side if there are any.
+    fn new(columns: usize, rows: usize, merge: usize, pool: usize, window: Option<usize>) -> Self {
         let side = window.unwrap_or(columns.max(rows));
         let (mut tokens, mut windows) = (Vec::with_capacity(columns * rows), Vec::new());
         for top in (0..rows).step_by(side) {
@@ -639,19 +676,23 @@ impl Order {
                 for row in top..rows.min(top + side) {
                     tokens.extend((left..columns.min(left + side)).map(|column| row * columns + column));
                 }
-                windows.push((tokens.len() - before) * merge * merge);
+                windows.push((tokens.len() - before) * (merge * pool).pow(2));
             }
         }
-        Self { columns, merge, tokens, windows }
+        Self { columns, merge, pool, tokens, windows }
     }
 
     /// The row and the column of each patch.
     fn places(&self) -> Vec<[i32; 2]> {
-        let merge = self.merge;
+        let (merge, pool) = (self.merge, self.pool);
         let patches = |&token: &usize| {
             let (row, column) = (token / self.columns, token % self.columns);
-            let patch = move |i: usize| [row * merge + i / merge, column * merge + i % merge].map(|v| v as i32);
-            (0..merge * merge).map(patch)
+            let patch = move |i: usize| {
+                let (square, i) = (i / (pool * pool), i % (pool * pool));
+                let (row, column) = (row * merge + square / merge, column * merge + square % merge);
+                [row * pool + i / pool, column * pool + i % pool].map(|v| v as i32)
+            };
+            (0..(merge * pool).pow(2)).map(patch)
         };
         self.tokens.iter().flat_map(patches).collect()
     }
@@ -716,20 +757,35 @@ impl Senses {
     /// The embeddings of what a prompt has besides text and that is not wholly within its first `known` tokens.
     pub fn encode_new(&self, gpu: &Gpu, images: &[Placed], known: usize) -> Result<Vec<ImageRows>> {
         let new = images.iter().filter(|p| p.first + p.image.tokens() > known);
-        let rows = |p: &Placed| {
-            Ok(ImageRows { first: p.first, sound: p.image.sound, values: self.encode(gpu, &p.image)? })
+        // the pieces of the sound of a video follow each other
+        let mut last: Option<(Arc<Prepared>, Vec<f32>)> = None;
+        let mut rows = |p: &Placed| {
+            let Some(cut) = &p.image.cut else { return self.encode(gpu, &p.image) };
+            if last.as_ref().is_none_or(|(encoded, _)| !Arc::ptr_eq(encoded, &cut.whole)) {
+                last = Some((cut.whole.clone(), self.encode(gpu, &cut.whole)?));
+            }
+            Ok(cut_out(last.as_ref().map_or(&[], |(_, values)| values), cut, &p.image))
         };
-        new.map(rows).collect()
+        new.map(|p| Ok(ImageRows { first: p.first, sound: p.image.sound, values: rows(p)? })).collect()
     }
 
     /// The embeddings of the tokens of an image or a part of a sound, one after the other.
     pub fn encode(&self, gpu: &Gpu, image: &Prepared) -> Result<Vec<f32>> {
+        if let Some(cut) = &image.cut {
+            return Ok(cut_out(&self.encode(gpu, &cut.whole)?, cut, image));
+        }
         match (image.sound, &self.vision, &self.hearing) {
             (false, Some(vision), _) => vision.encode(gpu, image),
             (true, _, Some(hearing)) => hearing.encode(gpu, image),
             _ => bail!("the model was loaded without an encoder for that"),
         }
     }
+}
+
+/// The embeddings of a piece from those of the whole.
+fn cut_out(values: &[f32], cut: &Cut, piece: &Prepared) -> Vec<f32> {
+    let width = values.len() / cut.whole.tokens();
+    values[cut.first * width..][..piece.tokens() * width].to_vec()
 }
 
 /// Whether a file has an encoder of images. Some only have one of sound.
@@ -759,15 +815,19 @@ mod tests {
 
     #[test]
     fn windows() {
-        let order = Order::new(5, 3, 2, Some(2));
+        let order = Order::new(5, 3, 2, 1, Some(2));
         assert_eq!(order.windows, [16, 16, 8, 8, 8, 4]);
         assert_eq!(order.tokens, [0, 1, 5, 6, 2, 3, 7, 8, 4, 9, 10, 11, 12, 13, 14]);
         assert_eq!(order.places()[4 * 5..][..4], [[0, 6], [0, 7], [1, 6], [1, 7]]);
         let values = order.tokens.iter().flat_map(|&t| [t as f32, 0.5]).collect();
         assert!(order.sorted(values, 2).chunks(2).enumerate().all(|(i, v)| v == [i as f32, 0.5]));
-        let whole = Order::new(3, 2, 2, None);
+        let whole = Order::new(3, 2, 2, 1, None);
         assert_eq!((whole.windows, whole.tokens), (vec![24], vec![0, 1, 2, 3, 4, 5]));
-        let nine = Order::new(2, 1, 3, None).places();
+        let nine = Order::new(2, 1, 3, 1, None).places();
         assert_eq!((nine.len(), &nine[8..12]), (18, &[[2, 2], [0, 3], [0, 4], [0, 5]][..]));
+        // two by two squares of two by two patches
+        let squares = Order::new(2, 1, 2, 2, None).places();
+        assert_eq!((squares.len(), &squares[3..6]), (32, &[[1, 1], [0, 2], [0, 3]][..]));
+        assert_eq!((squares[8], squares[15], squares[16]), ([2, 0], [3, 3], [0, 4]));
     }
 }

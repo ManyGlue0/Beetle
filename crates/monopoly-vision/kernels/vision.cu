@@ -189,6 +189,16 @@ MP_KERNEL void vit_pool(const float* __restrict__ x, int per, float factor, cons
     for (int i = threadIdx.x, n = 0; i < D; i += blockDim.x, ++n) out[(size_t)blockIdx.x * D + i] = __float2half_rn(mine[n] * inv);
 }
 
+// The mean of `per` rows of D values that follow each other. Grid (ceil(D / 256), N / per), 256 threads.
+MP_KERNEL void vit_mean(const float* __restrict__ x, int per, __half* __restrict__ out, int D) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= D) return;
+    const float* rows = x + (size_t)blockIdx.y * per * D;
+    float sum = 0.0f;
+    for (int p = 0; p < per; ++p) sum += rows[(size_t)p * D + i];
+    out[(size_t)blockIdx.y * D + i] = __float2half_rn(sum / (float)per);
+}
+
 // out[i] = x[i] for i < n. Grid ceil(n / 256), 256 threads.
 MP_KERNEL void vit_halves(const float* __restrict__ x, __half* __restrict__ out, long long n) {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
