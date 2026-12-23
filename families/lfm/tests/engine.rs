@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 use monopoly_core::{Gguf, Sampling, Value};
 use monopoly_lfm::{Engine, Options};
 use monopoly_runtime::{Input, Model, Reading, Row, Slot};
-use monopoly_testing::{Build, adapters, alone, apart, begin, going_back, input, text};
+use monopoly_testing::{Build, adapters, alone, apart, begin, dflash, going_back, input, text};
 use monopoly_vision::tiny;
 
 const D: usize = 384;
@@ -247,6 +247,20 @@ fn prompts_go_on_from_what_is_known() {
     let mut e = load(Lfm2, small);
     begin(&mut e, 0, &text(50, 1, VOCAB));
     assert_eq!(begin(&mut e, 0, &text(50, 1, VOCAB)[..10]).0, 9);
+}
+
+/// Guesses that are taken back leave nothing behind in the convolutions.
+#[test]
+fn drafts() {
+    let _alone = alone();
+    for (version, taps) in [(Lfm3, [1, 4]), (Moe, [0, 5])] {
+        let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("small-{version:?}-dflash.gguf"));
+        dflash::write(&path, D, VOCAB, taps, true);
+        dflash::drafts(|options| load(version, options), &path, VOCAB);
+    }
+    let drafter = Some(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("small-Lfm3-dflash.gguf"));
+    let options = Options { drafter, ..Options::default() };
+    assert!(Engine::load(Gguf::open(model(D1)).unwrap(), &options, &mut |_, _| {}).is_err());
 }
 
 /// The scores of two answers at some tokens.

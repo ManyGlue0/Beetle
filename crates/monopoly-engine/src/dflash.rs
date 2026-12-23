@@ -9,7 +9,7 @@
 //!
 //! Follows `dflash.cpp` and `dflash2.cpp` of llama.cpp.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use monopoly_core::{Gguf, Header, Value, codecs};
@@ -26,6 +26,7 @@ use crate::engine::{Engine, Work};
 use crate::load::{FeedForward, Loader, Soften, check, room};
 use crate::network::{DrafterShape, Memory, Network, Rope, Shape};
 use crate::pass::{After, Pass, Tokens};
+use crate::plan::Options;
 use crate::state::{Room, Scratch};
 
 const ARCHITECTURE: &str = "dflash";
@@ -165,12 +166,17 @@ pub fn shape(path: &Path, model: &Shape, kv: KvFormats, pass: f32) -> Result<Dra
     })
 }
 
-/// The drafter for a model in the file `path`, if there is one beside it.
-pub fn beside(path: &Path, model: &Shape) -> Option<PathBuf> {
-    monopoly_runtime::beside(path, |path, name| {
+/// The options with the drafter that is beside the model in the file `path`, if there is one, unless they name another
+/// or want none.
+pub fn beside(options: Options, path: &Path, model: &Shape) -> Options {
+    if options.drafter.is_some() || options.drafts == Some(0) {
+        return options;
+    }
+    let drafter = monopoly_runtime::beside(path, |path, name| {
         let fits = || Header::read(path).is_ok_and(|file| Config::from_gguf(&file, model).is_ok());
-        (name.starts_with("dflash") && name.ends_with(".gguf") && fits()).then(|| name.to_owned())
-    })
+        (name.contains("dflash") && name.ends_with(".gguf") && fits()).then(|| name.to_owned())
+    });
+    Options { drafter, ..options }
 }
 
 pub struct DFlash {

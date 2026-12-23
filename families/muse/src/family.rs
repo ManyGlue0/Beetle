@@ -53,9 +53,6 @@ impl Family for Muse {
 /// The options in the engine's terms, with the drafter beside the model unless one is named or none is wanted.
 fn from(options: &Options, model: &Header) -> Result<monopoly_engine::Options> {
     let own: monopoly_engine::Options = options.try_into()?;
-    if own.drafter.is_some() || own.drafts == Some(0) {
-        return Ok(own);
-    }
     let shape = Config::from_gguf(model)?.shape(own.kv);
-    Ok(monopoly_engine::Options { drafter: dflash::beside(&model.paths[0], &shape), ..own })
+    Ok(dflash::beside(own, &model.paths[0], &shape))
 }

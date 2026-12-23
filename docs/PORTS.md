@@ -295,11 +295,23 @@ with `-ub 1024 -fa 1`. Writing is the mean of eight chat prompts with 300 tokens
 | | Prompt, llama.cpp | Monopoly | Writing, llama.cpp | Monopoly |
 |---|---|---|---|---|
 | LFM2-1.2B, Q4_K_M | 30,600 tok/s | 29,500 tok/s | 626 tok/s | 784 tok/s |
-| LFM3-1.7B, Q8_0 | 20,700 tok/s | 18,300 tok/s | 235 tok/s | 326 tok/s |
+| LFM3-1.7B, Q8_0 | 20,700 tok/s | 18,300 tok/s | 251 tok/s | 328 tok/s |
 | LFM2.5-8B-A1B, UD-Q4_K_XL | 15,900 tok/s | 16,700 tok/s | 349 tok/s | 436 tok/s |
 | LFM2.5-24B-A2B, UD-Q4_K_XL | 9,540 tok/s | 9,410 tok/s | 213 tok/s | 274 tok/s |
 
 With `--chunk 2048` LFM3 reads 20,200 tok/s.
+
+Liquid AI's DFlash2 drafters for LFM3-1.7B and LFM3-VL-2B, at Q8_0, with the same eight chat prompts:
+
+| | llama.cpp, without | with 7 drafts | Monopoly, without | with 7 or 15, as it chooses |
+|---|--:|--:|--:|--:|
+| LFM3-1.7B, Q8_0 | 251 tok/s | 329 tok/s | 328 tok/s | 541 tok/s |
+| LFM3-VL-2B, Q8_0 | 253 tok/s | 298 tok/s | 332 tok/s | 481 tok/s |
+
+A pass with 7 drafts takes 5.4 ms and one with 15 takes 5.9 ms, where a token without drafts takes 3.0. Greedy texts of 300
+tokens leave the ones without drafts only where two tokens are nearly alike: the other one was at most 0.15 behind in
+eight comparisons. Both programs check one series of guesses; Liquid AI's own programs check a tree of them, which
+accepts more. The DSpark drafters, which are meant for slower devices, are not supported for LFM3.
 
 With the experts of 20 of the 24B's 40 layers in RAM, llama.cpp reads 4096 tokens at 861 tok/s and writes 50 to 51 tok/s, and
 Monopoly 3270 to 3310 and 57 to 60 tok/s.

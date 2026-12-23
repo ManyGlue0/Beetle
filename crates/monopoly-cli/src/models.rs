@@ -76,7 +76,7 @@ pub fn pull(text: &str, folders: &[PathBuf], images: bool, then: Then) -> Result
     let all = hub.files(Repo::model(&entry.repo))?;
     let quants: Vec<Quant> = monopoly_hub::quants(&entry, &all);
     ensure!(!quants.is_empty(), "{} has no GGUF files named {}*", entry.repo, entry.prefix);
-    let drafter = all.iter().find(|f| Some(&f.path) == entry.drafter.as_ref());
+    let drafter = drafter(&hub, &entry, &all)?;
     let quant = match name.quant {
         Some(_) => {
             let quant = &quants[name.choose(&quants.iter().map(|q| q.name.as_str()).collect::<Vec<_>>())?];
@@ -84,16 +84,18 @@ pub fn pull(text: &str, folders: &[PathBuf], images: bool, then: Then) -> Result
             known_formats(monopoly_families::of(&model)?, &model)?;
             quant
         }
-        None => suitable(&hub, &entry, &quants, drafter.map_or(0, |f| f.size as usize))?,
+        None => suitable(&hub, &entry, &quants, drafter.as_ref().map_or(0, |f| f.size as usize))?,
     };
     let mut files = quant.files.clone();
-    files.extend(drafter.cloned());
+    let elsewhere = entry.drafter_repo != entry.repo;
+    let (own, other) = if elsewhere { (None, drafter) } else { (drafter, None) };
+    files.extend(own);
     if images {
         files.push(encoder(&entry, &all)?);
         files.extend(["vocoder-", "tokenizer-"].iter().filter_map(|part| voice(part, &all)));
     }
 
-    let size: u64 = files.iter().map(|f| f.size).sum();
+    let size: u64 = files.iter().chain(&other).map(|f| f.size).sum();
     let (label, gibs) = (&quant.name, gib(size as usize));
     println!("{label} of {}, {gibs:.1} GiB, into {}", entry.repo, folder.display());
     if then == Then::Stop {
@@ -107,6 +109,10 @@ pub fn pull(text: &str, folders: &[PathBuf], images: bool, then: Then) -> Result
         ensure!(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"), "not downloaded");
     }
     download(&hub, Repo::model(&entry.repo), &files, &folder)?;
+    if let Some(drafter) = other {
+        println!("and the drafter from {}", entry.drafter_repo);
+        download(&hub, Repo::model(&entry.drafter_repo), &[drafter], &folder)?;
+    }
     Ok(Some(folder.join(files[0].path.split('/').collect::<PathBuf>())))
 }
 
@@ -194,6 +200,16 @@ fn known_formats(family: &dyn Family, model: &Header) -> Result<()> {
         Some(t) => bail!("`{}` is in the format {}, which Monopoly does not read", t.name, t.ty),
         None => Ok(()),
     }
+}
+
+/// The file with the drafter, from the repository's files or those of its own.
+fn drafter(hub: &Hub, entry: &Entry, files: &[RemoteFile]) -> Result<Option<RemoteFile>> {
+    let Some(name) = &entry.drafter else { return Ok(None) };
+    let of = |files: &[RemoteFile]| files.iter().find(|f| f.path == *name).cloned();
+    if entry.drafter_repo == entry.repo {
+        return Ok(of(files));
+    }
+    Ok(of(&hub.files(Repo::model(&entry.drafter_repo))?))
 }
 
 fn encoder(entry: &Entry, files: &[RemoteFile]) -> Result<RemoteFile> {

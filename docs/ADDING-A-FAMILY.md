@@ -96,8 +96,8 @@ Then:
   voices and languages (`families/lfm/src/speech.rs`). The part that makes codes from the model's output and sound from the
   codes is in `crates/monopoly-vision/src/speaking.rs`.
 - **Drafts:** `drafter_shape` and `drafter`. A head that guesses one token after the other is a `Chain`; a DFlash or DFlash2 file,
-  which guesses a block at once, is a `DFlash`, and `dflash::beside` finds it next to the model. Anything else
-  implements `Drafter`.
+  which guesses a block at once, is a `DFlash`, and `dflash::beside` finds it next to the model; the tests have
+  a small one in `monopoly_testing::dflash`. Anything else implements `Drafter`.
 - **Experts:** `Loader::experts` and `Pass::experts` in place of the feed-forward block (`families/lfm`).
 - **Decisions**, if the model scores answers instead of writing: `ChatFormat::decisions` returns what turns a request into
   prompts and scores into answers. `Config::both_ways` tells that tokens see those after them too, and

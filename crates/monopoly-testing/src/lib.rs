@@ -1,6 +1,7 @@
 //! What the families' tests share: writing small models with random weights, and driving an engine with them.
 
 mod checks;
+pub mod dflash;
 
 use std::collections::HashMap;
 use std::path::Path;

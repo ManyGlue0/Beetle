@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use monopoly_core::{Gguf, Header, Tokenizer};
-use monopoly_engine::{Config as _, Network};
+use monopoly_engine::{Config as _, Network, dflash};
 use monopoly_runtime::{ChatFormat, Family, Free, ImageEncoder, Options, Plan};
 
 use crate::Engine;
@@ -24,7 +24,7 @@ impl Family for Lfm {
     }
 
     fn options(&self) -> &[&str] {
-        &["cpu-layers", "forget", "images", "kv", "lora", "no-record", "ram"]
+        &["cpu-layers", "drafter", "forget", "images", "kv", "lora", "no-record", "ram"]
     }
 
     fn streamed<'a>(&self, model: &'a Header) -> Option<Vec<&'a str>> {
@@ -33,7 +33,7 @@ impl Family for Lfm {
 
     fn plan(&self, model: &Header, options: &Options, free: Free) -> Result<Plan> {
         let cfg = Config::from_gguf(model)?;
-        monopoly_engine::plan::<Model>(model, &cfg, &from(options, &cfg)?, free)
+        monopoly_engine::plan::<Model>(model, &cfg, &from(options, model, &cfg)?, free)
     }
 
     fn load(
@@ -42,7 +42,7 @@ impl Family for Lfm {
         options: &Options,
         progress: &mut dyn FnMut(&str, usize, usize),
     ) -> Result<Box<dyn monopoly_runtime::Engine>> {
-        let options = from(options, &Config::from_gguf(&model)?)?;
+        let options = from(options, &model, &Config::from_gguf(&model)?)?;
         Ok(Box::new(Engine::load(model, &options, &mut |done, all| progress("layers", done, all))?))
     }
 
@@ -55,11 +55,17 @@ impl Family for Lfm {
     }
 }
 
-/// The options in the engine's terms. Keys and values in 6 bits, the usual format, change what these small models write
-/// more than all other rounding together, and in 8 bits they do not. They take little room. A model that reads a prompt
-/// as a whole keeps them for a moment only, so there is no reason to round them.
-fn from(options: &Options, cfg: &Config) -> Result<monopoly_engine::Options> {
+/// The options in the engine's terms, with the drafter beside the model unless one is named or none is wanted. Keys and
+/// values in 6 bits, the usual format, change what these small models write more than all other rounding together, and
+/// in 8 bits they do not. They take little room. A model that reads a prompt as a whole keeps them for a moment only,
+/// so there is no reason to round them.
+fn from(options: &Options, model: &Header, cfg: &Config) -> Result<monopoly_engine::Options> {
     let usual = if cfg.both_ways() { "f16" } else { "q8" };
     let own: monopoly_engine::Options = options.try_into()?;
-    Ok(monopoly_engine::Options { kv: if options.kv.is_none() { usual.parse()? } else { own.kv }, ..own })
+    let own = monopoly_engine::Options { kv: if options.kv.is_none() { usual.parse()? } else { own.kv }, ..own };
+    if cfg.both_ways() {
+        return Ok(own);
+    }
+    let shape = cfg.shape(own.kv);
+    Ok(dflash::beside(own, &model.paths[0], &shape))
 }

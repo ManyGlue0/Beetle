@@ -244,7 +244,8 @@ Before the first release, each family with text, images, drafts and LoRA adapter
 
 9. **Muse Glimmer 1.5** and 1.0. Dense, with a sliding window in most layers, and a DFlash2 drafter like Inkling's, or a
    DFlash. Done.
-10. **LFM 2 to 3**, and Liquid AI's d1: short convolutions and attention, dense or with experts. Done.
+10. **LFM 2 to 3**, and Liquid AI's d1: short convolutions and attention, dense or with experts, with DFlash2 drafters for
+    LFM3. Done.
 11. **Dense layers on the CPU**, for all dense families, when a model does not fit in VRAM. Done.
 12. **Gemma 4**, all sizes: dense or with experts, embeddings per layer in the small ones, and drafters in files of their
     own. Done.

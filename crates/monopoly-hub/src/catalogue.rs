@@ -17,8 +17,9 @@ pub struct Entry {
     pub default: Option<String>,
     /// The file with the image encoder.
     pub encoder: Option<String>,
-    /// The file with a model that guesses tokens for it.
+    /// The file with a model that guesses tokens for it, and its repository.
     pub drafter: Option<String>,
+    pub drafter_repo: String,
 }
 
 /// A line of the catalogue, as in `Entry`; "" for what there is not.
@@ -29,10 +30,12 @@ pub struct Line {
     default: &'static str,
     encoder: &'static str,
     drafter: &'static str,
+    /// "" for the model's own.
+    drafter_repo: &'static str,
 }
 
 const fn line(name: &'static str, repo: &'static str, prefix: &'static str, default: &'static str) -> Line {
-    Line { name, repo, prefix, default, encoder: "", drafter: "" }
+    Line { name, repo, prefix, default, encoder: "", drafter: "", drafter_repo: "" }
 }
 
 pub const CATALOGUE: &[Line] = &[
@@ -92,9 +95,15 @@ pub const CATALOGUE: &[Line] = &[
             "UD-IQ3_XXS",
         )
     },
-    line("lfm3-1.7b", "LiquidAI/LFM3-1.7B-GGUF", "LFM3-1.7B-", "Q8_0"),
+    Line {
+        drafter: "LFM3-1.7B-DFlash2-Q8_0.gguf",
+        drafter_repo: "LiquidAI/LFM3-1.7B-DFlash2-GGUF",
+        ..line("lfm3-1.7b", "LiquidAI/LFM3-1.7B-GGUF", "LFM3-1.7B-", "Q8_0")
+    },
     Line {
         encoder: "mmproj-LFM3-VL-2B-F16.gguf",
+        drafter: "LFM3-VL-2B-DFlash2-Q8_0.gguf",
+        drafter_repo: "LiquidAI/LFM3-VL-2B-DFlash2-GGUF",
         ..line("lfm3-vl-2b", "LiquidAI/LFM3-VL-2B-GGUF", "LFM3-VL-2B-", "Q8_0")
     },
     Line {
@@ -151,6 +160,7 @@ impl Entry {
             default: some(line.default),
             encoder: some(line.encoder),
             drafter: some(line.drafter),
+            drafter_repo: if line.drafter_repo.is_empty() { line.repo } else { line.drafter_repo }.into(),
         })
     }
 
@@ -199,6 +209,7 @@ impl Name {
             default: None,
             encoder: None,
             drafter: None,
+            drafter_repo: self.model.clone(),
         })
     }
 

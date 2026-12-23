@@ -18,6 +18,7 @@ guesses ahead and the large one checks the guesses:
 | Qwen3.8-27B, UD-Q4_K_XL | 17 GB | 41 / 77 | **43 / 85** |
 | Muse Glimmer 1.5, UD-Q4_K_XL | 16 GB | 45 / **111** | **47** / 101 |
 | LFM2.5-24B-A2B, UD-Q4_K_XL | 15 GB | 213 | **274** |
+| LFM3-1.7B, Q8_0 | 2 GB | 251 / 329 | **328 / 541** |
 | Mistral 5 Nano, UD-IQ3_XXS | 41 GB | 31 | **52** |
 | DeepSeek V4 Flash, IQ2_XXS | 87 GB | | 7.5 |
 | GLM-5.3-Flash, UD-IQ2_XXS | 95 GB | | 5.2 |
@@ -85,7 +86,7 @@ desktop. `deepseek-v4-flash` and `glm-5.3-flash` need a fast SSD, with about 90 
 | **Gemma 4** | `gemma-4-e2b`, `gemma-4-e4b`, `gemma-4-12b`, `gemma-4-26b`, `gemma-4-31b` | pictures, videos, drafts, LoRA; sounds up to 12B |
 | **Mistral 5 Nano** | `mistral-5-nano` | pictures, drafts, experts from the SSD |
 | **Muse Glimmer** | `muse-glimmer-1.5`, `muse-glimmer` | pictures, videos, drafts, LoRA |
-| **LFM 2 to 3** | `lfm3-1.7b`, `lfm3-vl-2b`, `lfm3-omni-2b`, `lfm3-audio-2b`, `lfm2.5-1.2b`, `lfm2.5-8b`, `lfm2.5-24b`, `lfm2.5-vl-3b`, `lfm2.5-audio-1.5b`, `lfm2-1.2b` | by model: pictures, sounds, videos, **speech**, LoRA |
+| **LFM 2 to 3** | `lfm3-1.7b`, `lfm3-vl-2b`, `lfm3-omni-2b`, `lfm3-audio-2b`, `lfm2.5-1.2b`, `lfm2.5-8b`, `lfm2.5-24b`, `lfm2.5-vl-3b`, `lfm2.5-audio-1.5b`, `lfm2-1.2b` | by model: pictures, sounds, videos, **speech**, drafts, LoRA |
 | **Inkling 2** | `inkling-2-mini` | pictures, drafts, LoRA and [training it](docs/TRAINING.md) |
 | **GLM-5.3-Flash** | `glm-5.3-flash` | experts from the SSD |
 | **DeepSeek V4 Flash** | `deepseek-v4-flash` | experts from the SSD |

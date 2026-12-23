@@ -1,18 +1,25 @@
 //! The model's tensors on the GPU, and its layers.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use monopoly_core::{Header, Tokenizer};
 use monopoly_cuda::DevBuf;
 use monopoly_cuda::attention::Attention;
 use monopoly_cuda::shortconv::ShortConv;
-use monopoly_engine::{After, Experts, FeedForward, Gating, Loader, Network, Pass, SpeechTokens, Trunk};
+use monopoly_engine::{
+    After, Config as _, DFlash, Drafter, DrafterShape, Experts, FeedForward, Gating, Loader, Network, Options, Pass,
+    SpeechTokens, Trunk, dflash,
+};
 use monopoly_runtime::{ChatFormat, Reading};
 use monopoly_vision::{Scorer, Senses};
 
 use crate::chat::{Chat, IMAGE_TOKENS, SOUND_TOKENS, SPEECH};
 use crate::config::{Config, Mixer};
+
+/// How long a pass takes without drafts, in units of what each adds.
+const PASS: f32 = 80.0;
 
 pub struct Model {
     cfg: Config,
@@ -126,6 +133,17 @@ impl Network for Model {
         let (images, sounds) = (senses.and_then(Senses::reader), senses.and_then(Senses::listener));
         let voice = senses.and_then(|senses| senses.speaking.as_ref()).map(|speaking| speaking.tone());
         Ok(Arc::new(Chat::new(model, tokenizer, images.cloned(), sounds.cloned(), voice)?))
+    }
+
+    fn drafter_shape(_: &Header, cfg: &Config, options: &Options) -> Result<Option<DrafterShape>> {
+        let shape = |path: &PathBuf| dflash::shape(path, &cfg.shape(options.kv), options.kv, PASS);
+        ensure!(options.drafter.is_none() || !cfg.both_ways(), "a model that only answers questions has no drafter");
+        options.drafter.as_ref().map(shape).transpose()
+    }
+
+    fn drafter(loader: &Loader, cfg: &Config, options: &Options) -> Result<Box<dyn Drafter<Self>>> {
+        let path = options.drafter.as_ref().context("no file with a drafter")?;
+        Ok(Box::new(DFlash::load(loader.gpu, path, &cfg.shape(options.kv))?))
     }
 }
 

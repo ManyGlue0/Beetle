@@ -266,7 +266,7 @@ struct Special {
     #[arg(long, value_name = "FILE", num_args = 0..=1, require_equals = true)]
     images: Option<Option<PathBuf>>,
     /// The model that guesses tokens; the one beside the model if none is named. Inkling: a DSpark file (dspark-*.gguf)
-    /// or the folder of a DFlash2; Muse: a DFlash file (dflash-*.gguf); Gemma and Mistral: an mtp-*.gguf
+    /// or the folder of a DFlash2; Muse and LFM: a DFlash file (*dflash*.gguf); Gemma and Mistral: an mtp-*.gguf
     #[arg(long, value_name = "PATH")]
     drafter: Option<PathBuf>,
     /// Qwen3.5, Muse, LFM, Gemma, Inkling: a LoRA adapter in llama.cpp's GGUF format, which changes how the model

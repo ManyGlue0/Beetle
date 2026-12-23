@@ -79,9 +79,10 @@ has one voice of its own in `chat`. FFmpeg plays the sound, so it has to be inst
 
 ## Drafts
 
-Inkling, Muse and Gemma write faster with a second, small model that guesses their next tokens. For Inkling that is a
-DSpark file (`dspark-*.gguf`) or the folder of a DFlash2, for Muse a DFlash or DFlash2 file (`dflash-*.gguf`), and for
-Gemma the assistant of its size (`mtp-*.gguf`). One in the model's folder or the one above is used without asking;
+Inkling, Muse, Gemma, LFM3-1.7B and LFM3-VL-2B write faster with a second, small model that guesses their next tokens.
+For Inkling that is a DSpark file (`dspark-*.gguf`) or the folder of a DFlash2, for Muse and LFM a DFlash or DFlash2 file
+(`*dflash*.gguf`), and for Gemma the assistant of its size (`mtp-*.gguf`). `pull` downloads it with the model. One in the
+model's folder or the one above is used without asking;
 `--drafter` names another, and `--draft 0` does without. Mistral 5 Nano has one too (`mtp-*.gguf`), but on a card with
 24 GB its experts need the room more, and it writes faster without.
 
