@@ -183,7 +183,7 @@ fn attention_of(case: Case) {
 
     // 40 tokens that all read, and two sets
     let (shared, ends) = (40, [57, T]);
-    let own = Sets::table(shared, &ends);
+    let own = Sets::table(shared, &ends, false);
     // tokens `from..from + t` in one pass
     let run = |cache: Cache, single: bool, stream: usize, from: usize, t: usize, table: Option<&[i32]>| {
         let n = chunks(&gpu, kv, if single { 1 } else { 2 });

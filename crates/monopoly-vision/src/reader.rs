@@ -18,6 +18,8 @@ pub struct Reader {
     pub(crate) std: [f32; 3],
     /// How large images are cut, if they are.
     pub(crate) tiling: Option<Tiling>,
+    /// The model wants to be told which part of the image each tile is.
+    pub(crate) marked: bool,
     /// An image with more pixels is brought down to so many first.
     pub(crate) first: usize,
     /// The longest side of an image for `Size::Edge`.
@@ -283,6 +285,7 @@ mod tests {
         mean: [0.5; 3],
         std: [0.5; 3],
         tiling: None,
+        marked: false,
         first: usize::MAX,
         edge: 0,
         breaks: false,

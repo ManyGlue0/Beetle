@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use monopoly_core::{Gguf, Sampling, Value};
 use monopoly_lfm::{Engine, Options};
-use monopoly_runtime::{Model, Reading, Row, Slot};
+use monopoly_runtime::{Input, Model, Reading, Row, Slot};
 use monopoly_testing::{Build, adapters, alone, apart, begin, going_back, input, text};
 use monopoly_vision::tiny;
 
@@ -28,15 +28,17 @@ enum Version {
     Lfm3,
     /// The same, but it reads both ways and only answers questions.
     D1,
+    /// Like the first, but it reads both ways with its convolutions too, and has blocks of their own for the answers.
+    Omni,
 }
 
-use Version::{D1, Lfm2, Lfm3, Moe};
+use Version::{D1, Lfm2, Lfm3, Moe, Omni};
 
 /// KV heads of each layer, 0 for a convolution, and whether its attention has a window.
 const LAYERS: [(usize, bool); 6] = [(0, false), (2, true), (0, false), (0, false), (2, false), (0, false)];
 
 fn model(version: Version) -> PathBuf {
-    static PATHS: [OnceLock<PathBuf>; 4] = [const { OnceLock::new() }; 4];
+    static PATHS: [OnceLock<PathBuf>; 5] = [const { OnceLock::new() }; 5];
     PATHS[version as usize].get_or_init(|| write(version, HashMap::new())).clone()
 }
 
@@ -49,20 +51,29 @@ fn write(version: Version, merged: HashMap<String, Vec<f32>>) -> PathBuf {
     let newer = matches!(version, Lfm3 | D1);
     let (arch, heads, size, conv) = match version {
         Lfm2 => ("lfm2", 8, 64, 3),
+        Omni => ("lfm2", 4, 64, 3),
         Moe => ("lfm2moe", 8, 64, 3),
         Lfm3 | D1 => ("lfm3", 4, 128, 7),
     };
     b.file.kv("general.architecture", Value::Str(arch.into()));
     for (key, v) in [
-        ("block_count", LAYERS.len()),
+        ("block_count", LAYERS.len() + if version == Omni { 2 } else { 0 }),
         ("embedding_length", D),
         ("context_length", 4096),
-        ("feed_forward_length", FF),
         ("attention.head_count", heads),
         ("attention.key_length", size),
         ("shortconv.l_cache", conv),
     ] {
         b.number(&format!("{arch}.{key}"), v);
+    }
+    if version == Omni {
+        let widths = [vec![Value::I32(FF as i32); LAYERS.len()], vec![Value::I32(256); 2]].concat();
+        b.file.kv("lfm2.feed_forward_length", Value::Arr(widths));
+        b.file.kv("lfm2.attention.causal", Value::Bool(false));
+        b.number("lfm2.decision.block_count", 2);
+        b.float("lfm2.attention.layer_norm_epsilon", 1e-5);
+    } else {
+        b.number(&format!("{arch}.feed_forward_length"), FF);
     }
     b.float(&format!("{arch}.attention.layer_norm_rms_epsilon"), 1e-5);
     b.float(&format!("{arch}.rope.freq_base"), 1e6);
@@ -130,8 +141,34 @@ fn write(version: Version, merged: HashMap<String, Vec<f32>>) -> PathBuf {
         b.matrix(&name("ffn_up"), D, FF, false);
         b.matrix(&name("ffn_down"), FF, D, false);
     }
+    if version == Omni {
+        write_scorer(&mut b);
+    }
     b.file.write(&path).unwrap();
     path
+}
+
+fn write_scorer(b: &mut Build) {
+    let both = |b: &mut Build, name: &str, k: Option<usize>, n: usize| {
+        match k {
+            Some(k) => b.matrix(&format!("{name}.weight"), k, n, false),
+            None => b.values(&format!("{name}.weight"), &[n], 1.0, 0.1),
+        }
+        b.values(&format!("{name}.bias"), &[n], 0.0, 0.1);
+    };
+    for l in LAYERS.len()..LAYERS.len() + 2 {
+        let name = |s: &str| format!("blk.{l}.{s}");
+        both(b, &name("attn_norm"), None, D);
+        both(b, &name("attn_qkv"), Some(D), 3 * D);
+        both(b, &name("attn_output"), Some(D), D);
+        both(b, &name("ffn_norm"), None, D);
+        both(b, &name("ffn_up"), Some(D), 256);
+        both(b, &name("ffn_down"), Some(256), D);
+    }
+    both(b, "cls.norm", None, D);
+    both(b, "cls", Some(D), D);
+    both(b, "cls.output", Some(D), 1);
+    b.values("token_types.weight", &[D, 3], 0.0, 0.5);
 }
 
 fn load(version: Version, options: Options) -> Engine {
@@ -258,6 +295,43 @@ fn questions_both_ways() {
     let slots = vec![Slot { at: 600, labels: [vec![1]].into() }];
     let long = Reading { prompt: input(&text(601, 1, VOCAB)), shared: 1, ends: vec![601], slots };
     assert!(e.decide(&[long]).is_err());
+}
+
+/// The scores for a kind of question at some tokens.
+fn judge(e: &mut Engine, prompt: Input, shared: usize, kind: u32, at: &[usize]) -> Vec<f32> {
+    let slots = at.iter().map(|&at| Slot { at, labels: [vec![kind]].into() }).collect();
+    let reading = Reading { ends: vec![prompt.len()], prompt, shared, slots };
+    e.decide(&[reading]).unwrap().remove(0).concat()
+}
+
+#[test]
+fn answers_with_scores_of_their_own() {
+    let _alone = alone();
+    let mut e = load(Omni, Options::default());
+    let (prompt, at) = (text(200, 1, VOCAB), [90, 130, 199]);
+    let scores = judge(&mut e, input(&prompt), 0, 1, &at);
+    assert_eq!(judge(&mut e, input(&prompt), 0, 1, &at), scores);
+    let changed = |scores: &[f32], others: &[f32]| scores.iter().zip(others).all(|(a, b)| a != b);
+    assert!(changed(&scores, &judge(&mut e, input(&prompt), 0, 2, &at)));
+    // every place sees what comes after it, and what all questions read, which does not see them
+    let with = |i: usize| {
+        let mut other = prompt.clone();
+        other[i] = (other[i] + 1) % 256;
+        input(&other)
+    };
+    assert!(changed(&scores, &judge(&mut e, with(195), 0, 1, &at)));
+    let apart = judge(&mut e, input(&prompt), 80, 1, &at);
+    assert!(changed(&scores, &apart) && changed(&apart, &judge(&mut e, with(3), 80, 1, &at)));
+
+    let mut slow = load(Omni, Options { cpu_layers: Some(3), ..Options::default() });
+    let got = judge(&mut slow, input(&prompt), 80, 1, &at);
+    assert!(apart.iter().zip(&got).all(|(a, b)| (a - b).abs() < 0.05), "{apart:?} and {got:?}");
+    // a kind that there is not, and a place that is read by all
+    for (kind, at) in [(3, 90), (1, 10)] {
+        let slots = vec![Slot { at, labels: [vec![kind]].into() }];
+        let reading = Reading { prompt: input(&prompt), shared: 80, ends: vec![200], slots };
+        assert!(e.decide(&[reading]).is_err());
+    }
 }
 
 #[test]

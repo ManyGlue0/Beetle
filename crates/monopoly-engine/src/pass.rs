@@ -55,7 +55,15 @@ pub enum Seen {
     /// The table that `Sets::own` is, and the number of tokens that all read.
     Sets { own: DevBuf, shared: usize },
     /// For GPUs that cannot do that: `Sets::cells`.
-    Listed { list: DevBuf, count: DevBuf },
+    Listed { list: DevBuf, count: DevBuf, shared: usize },
+}
+
+impl Seen {
+    /// Tokens that all read.
+    fn shared(&self) -> usize {
+        let (Self::Sets { shared, .. } | Self::Listed { shared, .. }) = self;
+        *shared
+    }
 }
 
 /// From how many drafts and the token before them on that is faster than each token's own attention.
@@ -213,7 +221,7 @@ impl<N: Network> Pass<'_, N> {
             Some(&Seen::Sets { ref own, shared }) => {
                 return step.attend_sets(w, h, cache, Sets { position, own: own.ptr, shared }, m, b.y.ptr);
             }
-            Some(Seen::Listed { list, count }) => {
+            Some(Seen::Listed { list, count, .. }) => {
                 let cells = Cells::Listed { list: list.ptr, count: count.ptr, stride: self.t };
                 return step.attend(w, h, cache, cells, m, b.y.ptr);
             }
@@ -236,6 +244,14 @@ impl<N: Network> Pass<'_, N> {
         let &[product, out] = scratch else { unreachable!("a short convolution has two buffers") };
         let rows = shortconv::Rows { all: &kept.all, cells, ring };
         self.step().short_conv(w, rows, b.position.ptr, [product, out], b.x.ptr, b.y.ptr)
+    }
+
+    /// A short convolution over `b.x` for a prompt that is read whole, with as many tokens after each as before it.
+    /// Those that all read do not read the others.
+    pub fn centred_conv(&self, w: &ShortConv, scratch: &[u64]) -> Result<()> {
+        let &[product, out] = scratch else { unreachable!("a short convolution has two buffers") };
+        let apart = self.sets.map_or(0, Seen::shared);
+        self.step().centred_conv(w, apart, [product, out], self.b.x.ptr, self.b.y.ptr)
     }
 
     /// How the output before layer `l` is added.

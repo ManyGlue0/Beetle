@@ -8,8 +8,8 @@ use monopoly_cuda::DevBuf;
 use monopoly_cuda::attention::Attention;
 use monopoly_cuda::shortconv::ShortConv;
 use monopoly_engine::{After, Experts, FeedForward, Gating, Loader, Network, Pass, Trunk};
-use monopoly_runtime::ChatFormat;
-use monopoly_vision::Senses;
+use monopoly_runtime::{ChatFormat, Reading};
+use monopoly_vision::{Scorer, Senses};
 
 use crate::chat::{Chat, IMAGE_TOKENS, SOUND_TOKENS};
 use crate::config::{Config, Mixer};
@@ -18,6 +18,7 @@ pub struct Model {
     cfg: Config,
     trunk: Trunk,
     layers: Vec<Layer>,
+    scorer: Option<Scorer>,
 }
 
 struct Layer {
@@ -78,7 +79,8 @@ impl Network for Model {
             layers.push(Layer::load(loader, cfg, l)?);
             progress(l + 1);
         }
-        Ok(Self { cfg: cfg.clone(), trunk, layers })
+        let scorer = cfg.scorer.map(|shape| Scorer::load(loader.gpu, loader.model, shape)).transpose()?;
+        Ok(Self { cfg: cfg.clone(), trunk, layers, scorer })
     }
 
     fn trunk(&self) -> &Trunk {
@@ -92,6 +94,7 @@ impl Network for Model {
             (Weights::Attention(w), Mixer::Attention { kv, window }) => {
                 p.attention(w, self.cfg.heads_of(kv), kept, self.cfg.rope_of(window), p.b.list(1))?
             }
+            (Weights::Conv(w), _) if self.scorer.is_some() => p.centred_conv(w, p.b.list(0))?,
             (Weights::Conv(w), _) => p.short_conv(w, kept, p.b.list(0))?,
             _ => unreachable!("the weights are those of the mixer"),
         }
@@ -104,6 +107,18 @@ impl Network for Model {
 
     fn after(&self, l: usize) -> After<'_> {
         self.added(&self.layers[l].after_ff)
+    }
+
+    fn scores(&self, p: &Pass<Self>, r: &Reading) -> Result<Option<Vec<Vec<f32>>>> {
+        let Some(scorer) = &self.scorer else { return Ok(None) };
+        // it only sees the text after the images or the sound
+        let (first, x) = (r.shared, p.b.x.at(r.shared * self.cfg.n_embd * size_of::<f32>()));
+        let kind = r.slots[0].labels[0][0];
+        let one = r.ends.len() == 1 && r.slots.iter().all(|s| s.at >= first && *s.labels == [vec![kind]]);
+        ensure!(one, "this model takes one question at a time");
+        let places: Vec<usize> = r.slots.iter().map(|s| s.at - first).collect();
+        let scores = scorer.scores(p.gpu, x, p.t - first, kind as usize, &places)?;
+        Ok(Some(scores.into_iter().map(|score| vec![score]).collect()))
     }
 
     fn chat(model: &Header, tokenizer: Arc<Tokenizer>, senses: Option<&Senses>) -> Result<Arc<dyn ChatFormat>> {

@@ -23,6 +23,8 @@ pub struct Tiles {
     /// Row by row.
     pub tiles: Vec<Prepared>,
     pub whole: Prepared,
+    /// The model wants to be told which is which.
+    pub marked: bool,
 }
 
 impl Tiling {
@@ -80,7 +82,7 @@ impl Reader {
             self.normalized(&Image { width: side, height: side, rgb })
         };
         let whole = monopoly_runtime::ImageReader::prepare(self, image);
-        Some(Tiles { columns, tiles: (0..rows * columns).map(tile).collect(), whole })
+        Some(Tiles { columns, tiles: (0..rows * columns).map(tile).collect(), whole, marked: self.marked })
     }
 }
 

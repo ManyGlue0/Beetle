@@ -18,6 +18,7 @@ mod mel;
 mod ops;
 mod reader;
 mod rope;
+mod scorer;
 mod tiles;
 #[doc(hidden)]
 pub mod tiny;
@@ -29,6 +30,7 @@ use ops::{Normed, Then};
 pub use reader::Reader;
 use reader::Size;
 pub use rope::place_images;
+pub use scorer::{Scorer, ScorerShape};
 pub use tiles::Tiles;
 use tiles::Tiling;
 pub use weights::Home;
@@ -274,6 +276,7 @@ impl Vision {
             mean,
             std,
             tiling,
+            marked: kind.marked,
             first: model.u64("clip.vision.image_input_max_pixels").map_or(usize::MAX, |n| n.max(1) as usize),
             edge,
             breaks: model.tensor(BREAK).is_some(),

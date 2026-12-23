@@ -39,3 +39,24 @@ MP_KERNEL void mp_short_conv_keep(const float* __restrict__ in, float* __restric
     in += (size_t)y * 3 * D;
     rows[(size_t)ring_cell(*posp + y, wrap) * D + i] = in[i] * in[2 * D + i];
 }
+
+// The same for a prompt that is read whole: the conv of K tokens, an odd number, has as many after a token as before it, and w
+// has the weight of the first of them first. What is outside of the prompt is 0, and to the first `apart` tokens so are the others.
+MP_KERNEL void mp_centred_conv(const float* __restrict__ in, const float* __restrict__ w, int T, int apart, int D, int K,
+                               float* __restrict__ out, int8_t* __restrict__ outq, float* __restrict__ outd) {
+    const int y = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= D) return;
+    const int end = y < apart ? apart : T;
+    float acc = 0.0f;
+    for (int j = 0; j < K; ++j) {
+        const int t = y + j - K / 2;
+        if (t >= 0 && t < end) acc += w[(size_t)i * K + j] * in[(size_t)t * 3 * D + i] * in[(size_t)t * 3 * D + 2 * D + i];
+    }
+    const float v = acc * in[(size_t)y * 3 * D + D + i];
+    const float amax = warp_max(fabsf(v));
+    const float d = amax / 127.0f;
+    const size_t o = (size_t)y * D + i;
+    out[o] = v;
+    outq[o] = amax == 0.0f ? 0 : (int8_t)roundf(v / d);
+    if ((threadIdx.x & 31) == 0) outd[o >> 5] = d;
+}

@@ -190,15 +190,16 @@ pub struct Sets {
 impl Sets {
     /// Heads that `Step::attend_sets` is there for.
     pub fn check(h: Heads) -> Result<()> {
-        let supported = h.size == 128 && [1, 2, 4, 8].contains(&h.group());
+        let supported = [64, 128].contains(&h.size) && [1, 2, 4, 8].contains(&h.group());
         ensure!(supported, "reading both ways with {} heads of {} values over {}", h.queries, h.size, h.kv);
         Ok(())
     }
 
-    /// The table `own` of a prompt of which the first `shared` tokens are read by all, and by those the whole prompt.
-    /// The others are in sets that do not read each other: each ends where the next one starts, at one of `ends`.
-    pub fn table(shared: usize, ends: &[usize]) -> Vec<[i32; 2]> {
-        let end = ends.last().copied().unwrap_or(shared);
+    /// The table `own` of a prompt of which the first `shared` tokens are read by all, and by those the whole prompt,
+    /// or with `apart` only they themselves. The others are in sets that do not read each other: each ends where the
+    /// next one starts, at one of `ends`.
+    pub fn table(shared: usize, ends: &[usize], apart: bool) -> Vec<[i32; 2]> {
+        let end = ends.last().copied().filter(|_| !apart).unwrap_or(shared);
         let mut table = vec![[0, end as i32]; shared];
         for &end in ends {
             let start = table.len();

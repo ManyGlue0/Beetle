@@ -261,8 +261,12 @@ impl From<&[u32]> for Input {
 impl Input {
     /// The tokens of a prompt, with its images and sounds decoded.
     pub fn read(prompt: &Prompt, tokenizer: &Tokenizer, readers: Readers) -> Result<Self> {
-        let tokens = prompt.tokens(tokenizer)?;
-        if prompt.media.is_empty() {
+        Self::with_media(prompt.tokens(tokenizer)?, &prompt.media, readers)
+    }
+
+    /// Tokens with an image or a sound for each of their placeholders, in order.
+    pub fn with_media(tokens: Vec<u32>, media: &[MediaFile], readers: Readers) -> Result<Self> {
+        if media.is_empty() {
             return Ok(tokens.into());
         }
         let prepare = |file: &MediaFile| -> Result<(u32, Parts)> {
@@ -275,7 +279,7 @@ impl Input {
             let parts = reader.parts(&Image::decode(&file.data)?);
             Ok((reader.placeholder(), parts.into_iter().map(|(before, image)| (before, Arc::new(image))).collect()))
         };
-        Self::place(&tokens, prompt.media.iter().map(prepare).collect::<Result<_>>()?)
+        Self::place(&tokens, media.iter().map(prepare).collect::<Result<_>>()?)
     }
 
     /// Give every part of an image or a sound as many of its placeholder as it has tokens, where there is one for all

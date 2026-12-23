@@ -13,6 +13,8 @@ pub(crate) struct Kind {
     pub tokens: (usize, usize),
     /// Large images are cut.
     pub tiled: bool,
+    /// Before each piece is a token that says which one it is.
+    pub marked: bool,
     /// Patches along each side of a token.
     pub side: usize,
     /// The patches of a token are taken as a single one.
@@ -88,6 +90,7 @@ const QWEN3: Kind = Kind {
     resize: Resize::Smooth(Filter::Cubic),
     tokens: (8, 2116),
     tiled: false,
+    marked: false,
     side: 2,
     fused: false,
     signed: false,
@@ -112,6 +115,7 @@ const MUSE: Kind = Kind {
     resize: Resize::Smooth(Filter::Lanczos),
     tokens: (1, 4096),
     tiled: false,
+    marked: false,
     side: 2,
     fused: false,
     signed: false,
@@ -146,12 +150,16 @@ const LFM2: Kind = Kind {
     resize: Resize::Smooth(Filter::Linear),
     tokens: (64, 256),
     tiled: true,
+    marked: true,
     grid: Grid::Smooth,
     turn: None,
     merge: &["mm.1", "mm.2"],
     merging: Then::GeluTanh,
     ..QWEN3
 };
+
+/// The same in d1-omni.
+const D1_OMNI: Kind = Kind { marked: false, merging: Then::Gelu, ..LFM2 };
 
 /// Convolutions and attention take turns.
 const LFM3: Kind = Kind {
@@ -204,6 +212,7 @@ pub(crate) fn named(name: &str) -> Result<&'static Kind> {
         "muse-glimmer-1.5" => &MUSE,
         "inkling2v" => &INKLING,
         "lfm2" => &LFM2,
+        "d1omni_v" => &D1_OMNI,
         "lfm3vl" => &LFM3,
         "gemma4v" => &GEMMA,
         "gemma4uv" => &GEMMA_12B,

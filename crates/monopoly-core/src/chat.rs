@@ -124,7 +124,7 @@ fn image(part: &Value) -> Result<Vec<u8>> {
 }
 
 /// The file in a part with a sound: its base64 in `data`, as OpenAI has it, or a `data:` URL.
-fn sound(part: &Value) -> Result<Vec<u8>> {
+pub fn sound(part: &Value) -> Result<Vec<u8>> {
     let place = [&part["input_audio"], &part["audio_url"], &part["audio"]].into_iter().find(|v| !v.is_null());
     let place = place.context("a part with a sound without input_audio")?;
     let data = [&place["data"], &place["url"], place].into_iter().find_map(Value::as_str);

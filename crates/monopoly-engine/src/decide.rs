@@ -4,7 +4,7 @@
 use anyhow::{Context, Result, ensure};
 use monopoly_core::Sampling;
 use monopoly_cuda::attention::Sets;
-use monopoly_runtime::{Input, Model, Reading, Row, Scores};
+use monopoly_runtime::{ImageRows, Input, Model, Placed, Reading, Row, Scores};
 
 use crate::engine::Engine;
 use crate::network::{Config, Network};
@@ -13,13 +13,18 @@ use crate::pass::{Pass, Seen, Tokens};
 /// Answers whose logits are computed at once.
 const AT_ONCE: usize = 32;
 
+/// The images of a prompt and their embeddings, for the next one if it has the same.
+type Encoded = (Vec<Placed>, Vec<ImageRows>);
+
 impl<N: Network> Engine<N> {
     pub(crate) fn decide_all(&mut self, readings: &[Reading]) -> Result<Scores> {
+        let whole = self.config().both_ways();
         for r in readings {
             let (n, context) = (r.prompt.len(), self.state.rooms.positions);
             ensure!(n <= context, "a prompt with questions has {n} tokens and the context {context}");
             let grows = [r.shared].iter().chain(&r.ends).is_sorted_by(|a, b| a < b);
-            ensure!(r.shared > 0 && grows && r.ends.last() == Some(&n), "questions that do not follow each other");
+            let right = (r.shared > 0 || whole) && grows && r.ends.last() == Some(&n);
+            ensure!(right, "questions that do not follow each other");
             let inside = r.slots.iter().all(|s| s.at < n && !s.labels.is_empty());
             let ordered = r.slots.is_sorted_by(|a, b| a.at < b.at);
             ensure!(inside && ordered && !r.slots.is_empty(), "answers outside of the prompt or in another order");
@@ -28,8 +33,9 @@ impl<N: Network> Engine<N> {
             ensure!(known, "a token is outside the vocabulary of {}", self.shape.vocab);
             r.prompt.check_images(self.readers())?;
         }
-        if self.config().both_ways() {
-            return readings.iter().map(|r| self.read_whole(r)).collect();
+        if whole {
+            let mut encoded = Encoded::default();
+            return readings.iter().map(|r| self.read_whole(r, &mut encoded)).collect();
         }
         readings.iter().map(|r| self.read_in_order(r)).collect()
     }
@@ -48,27 +54,32 @@ impl<N: Network> Engine<N> {
         Ok(vec![r.slots[0].scores(&self.logits()?)])
     }
 
-    fn read_whole(&mut self, r: &Reading) -> Result<Vec<Vec<f32>>> {
+    fn read_whole(&mut self, r: &Reading, encoded: &mut Encoded) -> Result<Vec<Vec<f32>>> {
         self.settle(0)?;
         self.reset(0)?;
-        let images = self.encode_images(&r.prompt.images, 0)?;
+        if encoded.0 != r.prompt.images {
+            *encoded = (r.prompt.images.clone(), self.encode_images(&r.prompt.images, 0)?);
+        }
         let n = r.prompt.len();
         self.ensure_batch(n)?;
-        let table = Sets::table(r.shared, &r.ends);
+        let table = Sets::table(r.shared, &r.ends, self.config().shared_apart());
         let b = self.batch.as_ref().expect("there is room for a chunk");
         let pass = self.pass(b, n, Tokens::Next { stream: 0, first: Some(0), slots: None });
         let sets = if pass.prefix().is_some() {
             Seen::Sets { own: self.gpu.upload(table.as_flattened())?, shared: r.shared }
         } else {
             let (list, count) = Sets::cells(r.shared, &table);
-            Seen::Listed { list: self.gpu.upload(&list)?, count: self.gpu.upload(&count)? }
+            Seen::Listed { list: self.gpu.upload(&list)?, count: self.gpu.upload(&count)?, shared: r.shared }
         };
-        let pass = Pass { images: &images, sets: Some(&sets), ..pass };
+        let pass = Pass { images: &encoded.1, sets: Some(&sets), ..pass };
         self.settle_weights(n)?;
         self.gpu.write(b.tokens.ptr, &r.prompt.tokens)?;
         self.gpu.write(b.position.ptr, &[0i32])?;
         pass.layers()?;
         pass.finish()?;
+        if let Some(scores) = self.net.scores(&pass, r)? {
+            return Ok(scores);
+        }
         pass.gather(&r.slots.iter().map(|s| s.at).collect::<Vec<_>>())?;
         let vocab = self.shape.vocab;
         let rows = self.gpu.alloc(r.slots.len().min(AT_ONCE) * vocab * size_of::<f32>())?;

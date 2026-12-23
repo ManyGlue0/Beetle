@@ -95,7 +95,9 @@ Then:
   implements `Drafter`.
 - **Experts:** `Loader::experts` and `Pass::experts` in place of the feed-forward block (`families/lfm`).
 - **Decisions**, if the model scores answers instead of writing: `ChatFormat::decisions` returns what turns a request into
-  prompts and scores into answers. `Config::both_ways` tells that tokens see those after them too.
+  prompts and scores into answers. `Config::both_ways` tells that tokens see those after them too, and
+  `Config::shared_apart` that images and sounds do not see the text. A model with a part of its own for the scores makes
+  them in `Network::scores`.
 - **Adapters:** nothing, as long as matrices are loaded by the `Loader` and multiplied by `Step::product` or `products`.
 - **Layers in RAM:** what `Loader::feed_forward` and `Loader::experts` load can stay in RAM for the CPU, and
   `Pass::feed_forward` and `Pass::experts` see to it. The family only lists `cpu-layers` among its options.

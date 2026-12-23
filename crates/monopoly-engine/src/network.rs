@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 use monopoly_core::{Header, Tokenizer};
 use monopoly_cuda::kv::KvFormats;
 use monopoly_cuda::{Gpu, Limits};
-use monopoly_runtime::{ChatFormat, Span};
+use monopoly_runtime::{ChatFormat, Reading, Span};
 use monopoly_vision::Senses;
 
 use crate::draft::Drafter;
@@ -34,6 +34,11 @@ pub trait Config: Sized {
     /// Whether the layers without a window attend to the tokens after each too. Such a model writes nothing. It reads a
     /// prompt as a whole, or not at all.
     fn both_ways(&self) -> bool {
+        false
+    }
+
+    /// Whether what all questions of such a prompt are about does not read the questions.
+    fn shared_apart(&self) -> bool {
         false
     }
 }
@@ -169,6 +174,12 @@ pub trait Network: Sized + 'static {
     /// How the output of layer `l` is added to the sums.
     fn after(&self, _l: usize) -> After<'_> {
         After::Add
+    }
+
+    /// The scores at the slots of a prompt that was read whole, from its normed output in `b.x`, if the model has a
+    /// part of its own for that.
+    fn scores(&self, _pass: &Pass<Self>, _reading: &Reading) -> Result<Option<Vec<Vec<f32>>>> {
+        Ok(None)
     }
 
     /// `senses` has the encoders of images and sound, if they are loaded.

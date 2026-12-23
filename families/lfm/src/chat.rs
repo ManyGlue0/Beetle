@@ -32,7 +32,7 @@ use monopoly_runtime::{
 use monopoly_vision::{Listener, Reader, Tiles};
 use serde_json::Value;
 
-use crate::decisions::Judge;
+use crate::decisions::{self, Hears};
 
 /// What stands for a part of an image: LFM3's token, and the one before, which LFM3 has too.
 pub const IMAGE_TOKENS: [&str; 2] = ["<|image|>", "<image>"];
@@ -129,7 +129,7 @@ pub struct Chat {
     call_end: u32,
     images: Option<Arc<Images>>,
     sounds: Option<Listener>,
-    judge: Option<Judge>,
+    judge: Option<Box<dyn Decisions>>,
 }
 
 /// How the model takes images.
@@ -148,8 +148,10 @@ impl ImageReader for Images {
     }
 
     fn parts(&self, image: &Image) -> Vec<(Vec<u32>, Prepared)> {
-        let Some(Tiles { columns, tiles, whole }) = self.reader.tiles(image) else { return self.reader.parts(image) };
-        let mark = |name: String| self.tokenizer.id(&name).into_iter().collect();
+        let Some(Tiles { columns, tiles, whole, marked }) = self.reader.tiles(image) else {
+            return self.reader.parts(image);
+        };
+        let mark = |name: String| self.tokenizer.id(&name).filter(|_| marked).into_iter().collect();
         let tiles = tiles.into_iter().enumerate();
         let place = |i: usize| format!("<|img_row_{}_col_{}|>", i / columns + 1, i % columns + 1);
         let mut parts: Vec<_> = tiles.map(|(i, tile)| (mark(place(i)), tile)).collect();
@@ -187,7 +189,10 @@ impl Chat {
         };
         let images = images.map(|reader| Arc::new(Images { reader, tokenizer: tokenizer.clone() }));
         let reader = images.clone().map(|images| images as Arc<dyn ImageReader>);
-        let judge = Judge::new(model, tokenizer.clone(), reader, style.image())?;
+        let listener = sounds.clone().map(|sounds| Arc::new(sounds) as Arc<dyn SoundReader>);
+        let hears = Hears { images: reader, sounds: listener };
+        let marks = [style.image(), style.sound];
+        let judge = decisions::judge(model, tokenizer.clone(), hears, marks, [IMAGE_TOKENS[1], SOUND_TOKENS[1]])?;
         Ok(Self { call_end: id(call_end)?, style, markers, images, sounds, judge, tokenizer })
     }
 }
@@ -232,7 +237,7 @@ impl ChatFormat for Chat {
     }
 
     fn decisions(&self) -> Option<&dyn Decisions> {
-        self.judge.as_ref().map(|judge| judge as _)
+        self.judge.as_deref()
     }
 }
 

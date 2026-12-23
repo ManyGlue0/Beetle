@@ -13,7 +13,8 @@ use crate::Input;
 pub struct Slot {
     /// The token after which it does.
     pub at: usize,
-    /// The tokens that stand for each answer.
+    /// The tokens that stand for each answer. For a model that makes its scores in another way it is the number of the
+    /// score at this place.
     pub labels: Arc<[Vec<u32>]>,
 }
 
@@ -29,7 +30,7 @@ impl Slot {
 #[derive(Clone, Debug)]
 pub struct Reading {
     pub prompt: Input,
-    /// How many tokens that has.
+    /// How many tokens that has; only a model that reads prompts whole can do without.
     pub shared: usize,
     /// Where each question ends. They follow each other and do not read each other. A model that reads from left to
     /// right takes one per prompt, with its slot at the end.

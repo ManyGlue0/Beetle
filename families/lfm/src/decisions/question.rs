@@ -1,9 +1,11 @@
 //! Requests as the System One API writes them.
 
 use anyhow::{Context, Result, bail, ensure};
-use monopoly_core::chat::data_url;
+use monopoly_core::chat::{MediaFile, data_url, sound};
 use serde_json::{Map, Value};
 
+/// The models that take all types of questions.
+const TYPED: &str = "d1-2B and d1-Omni-2B";
 /// Most answers to choose from.
 const OPTIONS: usize = 255;
 /// Most levels of a score, and of a scale that is read like one.
@@ -13,11 +15,24 @@ const VALUES: usize = 128;
 /// Most things that are looked for at once.
 pub const INSTANCES: usize = 16;
 
+/// What a model takes besides questions of the types choice, score and noul in writing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Takes {
+    /// The other types, and wishes for how the answers are made.
+    pub typed: bool,
+    /// What an answer means under the names `yes` and `no` too.
+    pub yes_and_no: bool,
+    /// Spoken questions.
+    pub spoken: bool,
+}
+
 /// A question with its name in the request.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Question {
     pub id: String,
     pub instructions: Value,
+    /// Instead of the instructions, if they are spoken.
+    pub spoken: Option<MediaFile>,
     pub kind: Kind,
 }
 
@@ -98,22 +113,23 @@ pub enum Readout {
     Likeliest,
 }
 
-/// `typed`: the model also takes the kinds of questions that the older one does not.
-pub fn questions(request: &Value, typed: bool) -> Result<Vec<Question>> {
+pub fn questions(request: &Value, takes: Takes) -> Result<Vec<Question>> {
     let all = request["questions"].as_object().filter(|m| !m.is_empty());
     let all = all.context("`questions` is not an object with a question for each name")?;
-    let read = |(id, q): (&String, &Value)| question(id, q, typed).with_context(|| format!("question `{id}`"));
+    let read = |(id, q): (&String, &Value)| question(id, q, takes).with_context(|| format!("question `{id}`"));
     all.iter().map(read).collect()
 }
 
-fn question(id: &str, q: &Value, typed: bool) -> Result<Question> {
+fn question(id: &str, q: &Value, Takes { typed, yes_and_no, spoken }: Takes) -> Result<Question> {
     ensure!(q.is_object(), "it is not an object");
     let instructions = q.get("instructions").filter(|v| !v.is_null()).context("it has no `instructions`")?.clone();
-    ensure!(instructions["type"] != "input_audio", "a spoken question, which Monopoly does not take yet");
+    let is_spoken = instructions["type"] == "input_audio";
+    ensure!(!is_spoken || spoken, "a spoken question, which only d1-Omni-2B takes");
+    let spoken = is_spoken.then(|| heard(&instructions)).transpose()?;
     let kind = q["type"].as_str().unwrap_or_default();
     let only = |field: &str, of: &str| {
         let ok = q.get(field).is_none() || kind == of && typed;
-        ensure!(ok, "`{field}` is for questions of the type {of} to d1-2B");
+        ensure!(ok, "`{field}` is for questions of the type {of} to {TYPED}");
         anyhow::Ok(())
     };
     [("multiple", "choice"), ("range", "number"), ("step", "number"), ("unit", "number"), ("max", "boxes")]
@@ -130,7 +146,9 @@ fn question(id: &str, q: &Value, typed: bool) -> Result<Question> {
         "noul" => {
             let criteria = &q["criteria"];
             ensure!(criteria.is_null() || criteria.is_object(), "`criteria` is not an object");
-            Kind::Truth(["true", "false"].map(|key| criteria[key].clone()))
+            let other = |name: &str| criteria.get(name).filter(|_| yes_and_no);
+            let means = |(key, name)| criteria.get(key).or_else(|| other(name)).cloned().unwrap_or_default();
+            Kind::Truth([("true", "yes"), ("false", "no")].map(means))
         }
         "number" if typed => number(q)?,
         "box" if typed => Kind::Box,
@@ -142,7 +160,7 @@ fn question(id: &str, q: &Value, typed: bool) -> Result<Question> {
         _ if typed => bail!("its `type` is none of choice, score, noul, number, box and boxes"),
         _ => bail!("its `type` is none of choice, score and noul"),
     };
-    Ok(Question { id: id.to_owned(), instructions, kind })
+    Ok(Question { id: id.to_owned(), instructions, spoken, kind })
 }
 
 fn choice(q: &Value) -> Result<Kind> {
@@ -179,7 +197,7 @@ fn number(q: &Value) -> Result<Kind> {
 pub fn wishes(request: &Value, typed: bool) -> Result<Wishes> {
     let field = |key: &str| request.get(key).filter(|v| !v.is_null());
     let given = ["score_readout", "abstain_below", "set_size"].into_iter().find(|key| field(key).is_some());
-    ensure!(typed || given.is_none(), "`{}` is for d1-2B", given.unwrap_or_default());
+    ensure!(typed || given.is_none(), "`{}` is for {TYPED}", given.unwrap_or_default());
     let score = match field("score_readout").map(|v| v.as_str().unwrap_or_default()) {
         None if !typed => Readout::Mean,
         None | Some("median") => Readout::Median,
@@ -196,9 +214,9 @@ pub fn wishes(request: &Value, typed: bool) -> Result<Wishes> {
     })
 }
 
-/// The state without its images, and the files of all images in the order in which the model sees them: those of the
-/// request itself come first. In a state made of chat messages they are parts of a message's content.
-pub fn state(request: &Value, most: usize) -> Result<(Value, Vec<Vec<u8>>)> {
+/// The state without its images and sounds, and the files of all of them in the order in which the model gets them:
+/// those of the request itself come first. In a state made of chat messages they are parts of a message's content.
+pub fn state(request: &Value, most: usize) -> Result<(Value, Vec<MediaFile>)> {
     let state = request.get("state").context("there is no `state`; it can be null")?;
     let mut files = Vec::new();
     for key in ["files", "images", "audio", "videos"] {
@@ -206,9 +224,10 @@ pub fn state(request: &Value, most: usize) -> Result<(Value, Vec<Vec<u8>>)> {
             Value::Null => continue,
             list => list.as_array().with_context(|| format!("`{key}` is not a list"))?,
         };
-        ensure!(list.is_empty() || ["files", "images"].contains(&key), "Monopoly does not take `{key}` yet");
+        ensure!(list.is_empty() || key != "videos", "Monopoly does not take `videos` yet");
         for file in list {
-            files.push(image(file.as_str().with_context(|| format!("something in `{key}` is not a data: URL"))?)?);
+            let url = file.as_str().with_context(|| format!("something in `{key}` is not a data: URL"))?;
+            files.push(media(url, key == "audio")?);
         }
     }
     let mut state = state.clone();
@@ -222,21 +241,27 @@ pub fn state(request: &Value, most: usize) -> Result<(Value, Vec<Vec<u8>>)> {
             match part["type"].as_str() {
                 Some("image_url") if !part["image_url"].is_null() => {
                     let url = part["image_url"]["url"].as_str().or(part["image_url"].as_str());
-                    files.push(image(url.context("an image_url without a url")?)?);
+                    files.push(media(url.context("an image_url without a url")?, false)?);
                 }
-                Some(kind @ ("input_audio" | "video_url")) => bail!("Monopoly does not take {kind} yet"),
+                Some("input_audio") if !part["input_audio"].is_null() => files.push(heard(&part)?),
+                Some("video_url") => bail!("Monopoly does not take video_url yet"),
                 _ => parts.push(part),
             }
         }
     }
-    ensure!(files.len() <= most, "{} images, and {most} are the most", files.len());
+    ensure!(files.len() <= most, "{} images and sounds, and {most} are the most", files.len());
     Ok((state, files))
 }
 
-fn image(url: &str) -> Result<Vec<u8>> {
-    let sound = ["data:audio/", "data:video/"].iter().any(|kind| url.starts_with(kind));
-    ensure!(!sound, "a file that is not an image, which Monopoly does not take yet");
-    data_url(url)
+/// The file in a `data:` URL. `sound`: it is one, whatever the URL says.
+fn media(url: &str, sound: bool) -> Result<MediaFile> {
+    ensure!(!url.starts_with("data:video/"), "a video, which Monopoly does not take yet");
+    Ok(MediaFile { at: 0, sound: sound || url.starts_with("data:audio/"), data: data_url(url)?.into() })
+}
+
+/// The file in a part of the type input_audio.
+fn heard(part: &Value) -> Result<MediaFile> {
+    Ok(MediaFile { at: 0, sound: true, data: sound(part)?.into() })
 }
 
 /// A value with `change` applied to all text in it.

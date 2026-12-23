@@ -57,4 +57,17 @@ impl Step<'_> {
         }
         self.products(out, &[(&w.out, y)])
     }
+
+    /// The same over a whole prompt, where a token's sum has as many tokens after it as before it. To the first
+    /// `apart` of them there is nothing after those.
+    pub fn centred_conv(&self, w: &ShortConv, apart: usize, [product, out]: [u64; 2], x: u64, y: u64) -> Result<()> {
+        let d = w.out.k;
+        ensure!(w.kernel % 2 == 1, "a conv over {} tokens has no middle", w.kernel);
+        self.products(x, &[(&w.input, product)])?;
+        self.gpu.launch("mp_centred_conv", (d.div_ceil(256), self.t), 256, args![
+            product, w.conv.ptr, self.t as i32, apart as i32, d as i32, w.kernel as i32, out, self.q8.values,
+            self.q8.scales,
+        ])?;
+        self.products(out, &[(&w.out, y)])
+    }
 }

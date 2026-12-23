@@ -439,7 +439,7 @@ fn main() -> Result<()> {
         }
         Command::Decide { load, questions } => {
             let mut options = load.options()?;
-            if options.images.is_none() && !questions.image.is_empty() {
+            if options.images.is_none() && !(questions.image.is_empty() && questions.audio.is_empty()) {
                 options.images = Some(encoder_beside(&load.model)?);
             }
             decide::decide(&mut *generate::load(&load.model, &options)?, &questions)

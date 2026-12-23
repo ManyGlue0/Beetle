@@ -1,4 +1,4 @@
-//! The steps that the encoders of images and of sound share.
+//! The steps that the encoders of images and of sound and the scorer share.
 
 use anyhow::{Result, ensure};
 use monopoly_cuda::{Gpu, args};
@@ -17,6 +17,7 @@ pub(crate) enum Then {
     Floats = 4,
     /// To f16 again.
     Silu = 5,
+    Relu = 6,
 }
 
 /// `t` rows from `x` on times a matrix of the part at `base`, to rows of `to` values.

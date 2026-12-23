@@ -14,7 +14,7 @@ use crate::generate::long_text;
 #[derive(Args)]
 pub struct Questions {
     /// What the questions are about
-    #[arg(required_unless_present_any = ["request", "image"])]
+    #[arg(required_unless_present_any = ["request", "image", "audio"])]
     state: Option<String>,
     /// A question to answer with yes or no, or with one of several answers: "Who should reply? billing | shipping"
     #[arg(long, value_name = "QUESTION", required_unless_present = "request")]
@@ -22,8 +22,11 @@ pub struct Questions {
     /// An image that the questions are about
     #[arg(long, value_name = "FILE")]
     pub image: Vec<PathBuf>,
+    /// A sound that they are about, such as something said
+    #[arg(long, value_name = "FILE")]
+    pub audio: Vec<PathBuf>,
     /// Instead a JSON file with `state` and `questions`, as /v1/systemone takes them
-    #[arg(long, value_name = "FILE", conflicts_with_all = ["state", "ask", "image"])]
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["state", "ask", "image", "audio"])]
     request: Option<PathBuf>,
 }
 
@@ -34,12 +37,15 @@ impl Questions {
             return serde_json::from_slice(&file).with_context(|| format!("{} is not JSON", path.display()));
         }
         let questions = self.ask.iter().map(|q| (q.clone(), question(q))).collect::<Map<_, _>>();
-        let image = |path: &PathBuf| -> Result<String> {
-            let file = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-            Ok(format!("data:image/*;base64,{}", base64::engine::general_purpose::STANDARD.encode(file)))
+        let urls = |kind: &str, paths: &[PathBuf]| -> Result<Vec<String>> {
+            let url = |path: &PathBuf| -> Result<String> {
+                let file = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+                Ok(format!("data:{kind}/*;base64,{}", base64::engine::general_purpose::STANDARD.encode(file)))
+            };
+            paths.iter().map(url).collect()
         };
-        let images = self.image.iter().map(image).collect::<Result<Vec<_>>>()?;
-        Ok(json!({"state": self.state, "questions": questions, "images": images}))
+        let (images, sounds) = (urls("image", &self.image)?, urls("audio", &self.audio)?);
+        Ok(json!({"state": self.state, "questions": questions, "images": images, "audio": sounds}))
     }
 }
 

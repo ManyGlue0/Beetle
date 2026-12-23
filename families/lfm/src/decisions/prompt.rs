@@ -21,8 +21,10 @@ pub type Labels = Arc<[Vec<u32>]>;
 
 pub struct Writer {
     tokenizer: Arc<Tokenizer>,
-    /// Whether it is d1-2B.
+    /// Whether it is d1-2B or d1-Omni-2B.
     typed: bool,
+    /// What stands for an image and for a sound.
+    marks: [&'static str; 2],
     /// What the answer starts with.
     lead: String,
     /// The strings of control tokens, longest first.
@@ -42,18 +44,20 @@ pub struct Edges {
 /// The tokens of a question, and where in them its answers are.
 pub struct Put {
     pub tokens: Vec<u32>,
+    /// The question itself if it is spoken: its placeholder is among the tokens.
+    pub spoken: Option<MediaFile>,
     pub slots: Vec<(usize, Labels)>,
 }
 
 impl Writer {
-    /// `template`: the model's for questions.
-    pub fn new(tokenizer: Arc<Tokenizer>, template: &str, typed: bool) -> Result<Self> {
-        // both models have the same template, but for this
+    /// `template`: the model's for questions; `marks`: what stands for an image and for a sound.
+    pub fn new(tokenizer: Arc<Tokenizer>, template: &str, typed: bool, marks: [&'static str; 2]) -> Result<Self> {
+        // the models have the same template, but for this
         let end = r"{{ '<|im_end|>\n<|im_start|>assistant\n' }}";
         let lead = template.rsplit_once(end).context("a template for questions that Monopoly does not know")?.1;
         let mut controls: Vec<String> = tokenizer.controls().filter(|s| s.len() > 1).map(str::to_owned).collect();
         controls.sort_by_key(|s| std::cmp::Reverse(s.len()));
-        let mut writer = Self { typed, lead: lead.to_owned(), controls, edges: None, tokenizer };
+        let mut writer = Self { typed, marks, lead: lead.to_owned(), controls, edges: None, tokenizer };
         if typed {
             let thousandths = Scale { low: 0.0, high: 0.999, values: 1000 };
             let codes = Scale { high: 1.0, values: 128, ..thousandths };
@@ -102,13 +106,13 @@ impl Writer {
     }
 
     /// What all questions are about, up to the first of them.
-    pub fn about(&self, state: &Value, images: Vec<Vec<u8>>, image: &str) -> Prompt {
+    pub fn about(&self, state: &Value, media: Vec<MediaFile>) -> Prompt {
         let mut p = Prompt::default();
         p.format("<|startoftext|><|im_start|>user\n");
-        for file in images {
-            p.format(image);
-            p.media.push(MediaFile { at: 0, sound: false, data: file.into() });
+        for file in &media {
+            p.format(self.marks[usize::from(file.sound)]);
         }
+        p.media = media;
         match state {
             Value::Null => return p,
             Value::String(s) => p.words(&self.plain(s)),
@@ -125,9 +129,13 @@ impl Writer {
         if next {
             p.format(HEADER);
         }
-        p.words(&self.said(&q.instructions));
+        match q.spoken {
+            Some(_) => p.format(self.marks[1]),
+            None => p.words(&self.said(&q.instructions)),
+        }
+        let spoken = q.spoken.clone();
         let labels = match &q.kind {
-            Kind::Choice { options, multiple: true } => return self.each_of(p, options),
+            Kind::Choice { options, multiple: true } => return Ok(Put { spoken, ..self.each_of(p, options)? }),
             Kind::Choice { options, .. } => {
                 p.format("\n\nOptions:\n");
                 let keys: Vec<&str> = options.iter().map(|o| o.key.as_str()).collect();
@@ -183,12 +191,12 @@ impl Writer {
                     labels
                 }
             }
-            Kind::Box | Kind::Boxes(_) => return self.boxes(p, &q.kind),
+            Kind::Box | Kind::Boxes(_) => return Ok(Put { spoken, ..self.boxes(p, &q.kind)? }),
         };
         p.format(TURN);
         p.format(&self.lead);
         let tokens = p.tokens(&self.tokenizer)?;
-        Ok(Put { slots: vec![(tokens.len() - 1, labels)], tokens })
+        Ok(Put { slots: vec![(tokens.len() - 1, labels)], tokens, spoken })
     }
 
     fn each_of(&self, mut p: Prompt, options: &[Answer]) -> Result<Put> {
@@ -282,7 +290,7 @@ impl Writer {
             }
         }
         ensure!(end == answer.text.len() && slots.len() == names.len(), "names of options that cannot be answered");
-        Ok(Put { tokens, slots })
+        Ok(Put { tokens, slots, spoken: None })
     }
 
     /// The tokens among `forms` that are one.

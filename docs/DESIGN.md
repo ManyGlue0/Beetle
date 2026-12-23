@@ -243,14 +243,14 @@ Before the first release, each family with text, images, drafts and LoRA adapter
 
 9. **Muse Glimmer 1.5** and 1.0. Dense, with a sliding window in most layers, and a DFlash2 drafter like Inkling's, or a
    DFlash. Done.
-10. **LFM 2 to 3**, and Liquid AI's d1: short convolutions and attention, dense or with experts. Done, except for those
-    that hear or speak: they come with milestones 14 and 16.
+10. **LFM 2 to 3**, and Liquid AI's d1: short convolutions and attention, dense or with experts. Done, except for the
+    spoken answers of some: they come with milestone 16.
 11. **Dense layers on the CPU**, for all dense families, when a model does not fit in VRAM. Done.
 12. **Gemma 4**, all sizes: dense or with experts, embeddings per layer in the small ones, and drafters in files of their
-    own. Done, except for hearing: that comes with milestone 14.
+    own. Done.
 13. **Mistral 5 Nano**: DeltaNets, sparse attention, hyper-connections and 512 experts in a small space, in VRAM, in RAM and
     on the SSD. Done.
-14. **Audio input**, in the server and in `chat`.
+14. **Audio input**, in the server, in `chat`, and in the questions for the d1-Omni models. Done.
 15. **Video input**, as a series of pictures.
 16. **Spoken answers**, for the models that can speak.
 17. **The release.** Programs for Windows and Linux that run on RTX 20 to 50 cards, a one-line installer, and

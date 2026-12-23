@@ -7,6 +7,7 @@ use monopoly_cuda::attention::{Heads, Sets};
 use monopoly_cuda::kv::KvFormats;
 use monopoly_cuda::shortconv::ShortConv;
 use monopoly_engine::{Memory, Mixture, Rope, Shape};
+use monopoly_vision::ScorerShape;
 
 /// `general.architecture` of the models.
 pub const ARCHITECTURES: [&str; 3] = ["lfm2", "lfm2moe", "lfm3"];
@@ -39,6 +40,9 @@ pub struct Config {
     ropes: Vec<Rope>,
     /// Attention to everything is also to what follows.
     both_ways: bool,
+    /// Of an LFM2 that reads both ways, whose convolutions do so too. Its last blocks are not layers like the others,
+    /// but score the answers.
+    pub scorer: Option<ScorerShape>,
 }
 
 impl monopoly_engine::Config for Config {
@@ -49,11 +53,30 @@ impl monopoly_engine::Config for Config {
         let int = |s: &str| g.u64(&key(s)).map(|v| v as usize);
         let float = |s: &str| g.f64(&key(s)).map(|v| v as f32);
         let both_ways = matches!(g.get(&key("attention.causal")), Some(Value::Bool(false)));
-        ensure!(!both_ways || arch == "lfm3", "an LFM2 model that reads both ways");
+        let scoring = int("decision.block_count").unwrap_or(0);
+        ensure!(!both_ways || (arch == "lfm3") == (scoring == 0), "a model that reads both ways, of an unknown type");
 
-        let (n_embd, n_layer) = (int("embedding_length")?, int("block_count")?);
+        let (n_embd, blocks) = (int("embedding_length")?, int("block_count")?);
         let queries = int("attention.head_count")?;
+        let n_layer = blocks.saturating_sub(scoring);
         ensure!((1..=1024).contains(&n_layer) && queries > 0, "{n_layer} layers with {queries} heads");
+        // the scoring blocks have a size of their own
+        let widths = match g.arr(&key("feed_forward_length")) {
+            Ok(list) => list.iter().filter_map(Value::as_u64).map(|n| n as usize).collect(),
+            Err(_) => vec![int("feed_forward_length")?; blocks],
+        };
+        let same = widths.len() == blocks && widths[..n_layer].iter().all(|n| *n == widths[0]);
+        ensure!(same, "layers with feed-forward blocks of different sizes");
+        let scorer = (scoring > 0 && both_ways).then(|| -> Result<ScorerShape> {
+            Ok(ScorerShape {
+                blocks: (n_layer, blocks),
+                width: n_embd,
+                heads: queries,
+                hidden: widths[n_layer],
+                kinds: g.tensor("token_types.weight").context("there is no token_types.weight")?.n_rows(),
+                epsilon: float("attention.layer_norm_epsilon")?,
+            })
+        });
         let kv = g.arr(&key("attention.head_count_kv"))?;
         let window = int("attention.sliding_window").unwrap_or(0);
         ensure!(window <= 1 << 24, "a window of {window} tokens");
@@ -82,7 +105,7 @@ impl monopoly_engine::Config for Config {
         let c = Self {
             n_embd,
             n_vocab: g.tensor("token_embd.weight").context("there is no token_embd.weight")?.n_rows(),
-            n_ff: int("feed_forward_length")?,
+            n_ff: widths[0],
             experts: Mixture::from_gguf(g)?.map(|of| (of, int("leading_dense_block_count").unwrap_or(0))),
             rms_eps,
             context_length: int("context_length")?,
@@ -91,6 +114,7 @@ impl monopoly_engine::Config for Config {
             conv: int("shortconv.l_cache")?,
             ropes,
             both_ways,
+            scorer: scorer.transpose()?,
         };
         c.check().context("the model's hyperparameters are outside what the kernels can run")?;
         Ok(c)
@@ -119,6 +143,10 @@ impl monopoly_engine::Config for Config {
 
     fn both_ways(&self) -> bool {
         self.both_ways
+    }
+
+    fn shared_apart(&self) -> bool {
+        self.scorer.is_some()
     }
 
     /// The convolution's, the attention's, the feed-forward block's, the experts'.
@@ -156,6 +184,8 @@ impl Config {
         }
         heads.dedup();
         ensure!(heads.len() <= 1, "layers with {heads:?} KV heads");
+        c.scorer.map_or(Ok(()), |scorer| scorer.check())?;
+        ensure!(c.scorer.is_none() || c.conv % 2 == 1, "a convolution over {} tokens both ways", c.conv);
         ensure!(c.ropes.iter().all(|r| r.base > 0.0), "a rope base that is not positive");
         ensure!(c.rms_eps.is_finite() && c.rms_eps >= 0.0, "epsilon {}", c.rms_eps);
         ensure!(c.context_length > 0, "a context of 0 tokens");

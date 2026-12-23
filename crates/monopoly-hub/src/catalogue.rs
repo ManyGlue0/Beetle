@@ -97,6 +97,14 @@ pub const CATALOGUE: &[Line] = &[
         encoder: "mmproj-LFM3-VL-2B-F16.gguf",
         ..line("lfm3-vl-2b", "LiquidAI/LFM3-VL-2B-GGUF", "LFM3-VL-2B-", "Q8_0")
     },
+    Line {
+        encoder: "mmproj-LFM3-Omni-2B-F16.gguf",
+        ..line("lfm3-omni-2b", "LiquidAI/LFM3-Omni-2B-GGUF", "LFM3-Omni-2B-", "Q8_0")
+    },
+    Line {
+        encoder: "mmproj-LFM3-Audio-2B-F16.gguf",
+        ..line("lfm3-audio-2b", "LiquidAI/LFM3-Audio-2B-GGUF", "LFM3-Audio-2B-", "Q8_0")
+    },
     line("lfm2.5-1.2b", "unsloth/LFM2.5-1.2B-Instruct-GGUF", "LFM2.5-1.2B-Instruct-", "Q8_0"),
     line("lfm2.5-8b", "unsloth/LFM2.5-8B-A1B-GGUF", "LFM2.5-8B-A1B-", "UD-Q4_K_XL"),
     line("lfm2.5-24b", "unsloth/LFM2.5-24B-A2B-GGUF", "LFM2.5-24B-A2B-", "UD-Q4_K_XL"),
@@ -104,9 +112,21 @@ pub const CATALOGUE: &[Line] = &[
         encoder: "mmproj-LFM2.5-VL-3B-F16.gguf",
         ..line("lfm2.5-vl-3b", "LiquidAI/LFM2.5-VL-3B-GGUF", "LFM2.5-VL-3B-", "Q8_0")
     },
+    Line {
+        encoder: "mmproj-LFM2.5-Audio-1.5B-F16.gguf",
+        ..line("lfm2.5-audio-1.5b", "LiquidAI/LFM2.5-Audio-1.5B-GGUF", "LFM2.5-Audio-1.5B-", "Q8_0")
+    },
     line("lfm2-1.2b", "LiquidAI/LFM2-1.2B-GGUF", "LFM2-1.2B-", "Q8_0"),
     Line { encoder: "mmproj-d1-2B-F16.gguf", ..line("d1-2b", "LiquidAI/d1-2B-GGUF", "d1-2B-", "Q8_0") },
     Line { encoder: "mmproj-d1-3B-F16.gguf", ..line("d1-3b", "LiquidAI/d1-3B-GGUF", "d1-3B-", "Q8_0") },
+    Line {
+        encoder: "mmproj-d1-Omni-2B-F16.gguf",
+        ..line("d1-omni-2b", "LiquidAI/d1-Omni-2B-GGUF", "d1-Omni-2B-", "Q8_0")
+    },
+    Line {
+        encoder: "mmproj-d1-omni-600M-F16.gguf",
+        ..line("d1-omni-600m", "LiquidAI/d1-omni-600M-GGUF", "d1-omni-600M-", "Q8_0")
+    },
     line("glm-5.3-flash", "unsloth/GLM-5.3-Flash-GGUF", "GLM-5.3-Flash-", "UD-IQ2_XXS"),
     Line {
         encoder: "mmproj-F32.gguf",

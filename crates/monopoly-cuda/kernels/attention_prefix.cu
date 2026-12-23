@@ -249,6 +249,10 @@ MP_ATTN_PREFIX_WIDE(512, 16)
         __shared__ __align__(16) uint16_t tiles[fa::tiles(HD)];                                                             \
         attn_pf<HD, G, true>(tiles, q, kc, vc, kf, vf, posp, part, ml, T, n_kv, NS, CH, scale, 0, 0, nullptr, own, shared); \
     }
+MP_ATTN_SETS(64, 1)
+MP_ATTN_SETS(64, 2)
+MP_ATTN_SETS(64, 4)
+MP_ATTN_SETS(64, 8)
 MP_ATTN_SETS(128, 1)
 MP_ATTN_SETS(128, 2)
 MP_ATTN_SETS(128, 4)

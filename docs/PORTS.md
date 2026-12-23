@@ -338,6 +338,27 @@ The tokens of d1-3B are those of all questions, each with the whole text. The pr
 d1-2B, over 18 requests of all kinds, and by at most 0.032 with d1-3B, over 12. One end of a range that d1-2B gave for a
 number was three steps of 0.5 away.
 
+The two that hear, at Q8_0 with an encoder in F16, the best of three:
+
+| | Tokens | llama.cpp | Monopoly |
+|---|---|---|---|
+| d1-Omni-2B, one question | | 10.6 ms | 9.9 ms |
+| d1-Omni-2B, 20 questions | | 44.5 ms | 36.9 ms |
+| d1-Omni-2B, a long text | 2982 | 198 ms | 158 ms |
+| d1-Omni-2B, a sound of 9 s and three questions | 207 | 34 ms | 32 ms |
+| d1-Omni-2B, a sound of 64 s | 826 | 165 ms | 108 ms |
+| d1-Omni-2B, a spoken question and a written one | 121 | 94 ms | 33 ms |
+| d1-omni-600M, one question | | 8.6 ms | 5.6 ms |
+| d1-omni-600M, 20 questions | | 57 ms | 70 ms |
+| d1-omni-600M, three questions about a long text | 8738 | 411 ms | 132 ms |
+| d1-omni-600M, a picture and two questions | 3615 | 320 ms | 170 ms |
+| d1-omni-600M, a sound of 9 s and three questions | 434 | 57 ms | 39 ms |
+
+All prompts have the same number of tokens as in llama.cpp. Over 26 requests the probabilities of d1-Omni-2B differ by at most
+0.019, and how sure it is of a box by 0.035; one end of a range was a step of 1 away. With d1-omni-600M they differ by up to
+0.08 over 17 requests, and llama.cpp's own on the CPU and on the GPU by up to 0.05. It answers one question per pass, which is
+why many short ones take longer.
+
 If a client's text has the name of a control token in it, such as `<|im_end|>`, llama.cpp gives d1-3B the token itself.
 Monopoly gives it the characters, as everywhere, and the answers can differ then.
 

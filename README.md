@@ -11,8 +11,9 @@ GLM-5.3-Flash, with 89 GiB of experts streamed from an SSD, is as fast as in GLM
 and experts in RAM if VRAM is short. DeepSeek V4 Flash, 81 GiB and streamed from an SSD too, gives the same tokens as
 DeepSeek-SSD, reads prompts faster and writes about as fast or a little faster. The dense models from Qwen3.5 to 3.8,
 Muse Glimmer, LFM from 2 to 3, Gemma 4 and Mistral 5 Nano are new here, with images, parallel requests and LoRA
-adapters, and all but LFM with drafts. Layers that do not fit in VRAM run on the CPU. So is d1 new, which answers questions with probabilities
-instead of writing.
+adapters, and all but LFM with drafts. Layers that do not fit in VRAM run on the CPU. So is d1 new, which answers
+questions with probabilities instead of writing.
+
 The plan is in [docs/DESIGN.md](docs/DESIGN.md), and [docs/ADDING-A-FAMILY.md](docs/ADDING-A-FAMILY.md) tells how to
 add a family.
 
@@ -28,7 +29,7 @@ Monopoly brings four engines together, and adds to them:
 | Muse Glimmer 1.0 and 1.5 | written for Monopoly |
 | Gemma 4: E2B, E4B, 12B, 26B-A4B and 31B | written for Monopoly |
 | Mistral 5 Nano | written for Monopoly |
-| LFM 2, 2.5 and 3, dense, with experts, with images and with ears; the decision models d1-2B and d1-3B | written for Monopoly |
+| LFM 2, 2.5 and 3, dense, with experts, with images and with ears; the decision models d1-2B, d1-3B, d1-Omni-2B and d1-omni-600M | written for Monopoly |
 
 ## Building
 
@@ -86,15 +87,17 @@ its experts need the room more, and it writes faster without.
 `--lora FILE` loads an adapter, in llama.cpp's format, that changes how Qwen3.5 to 3.8, Muse, LFM, Gemma or Inkling write.
 `monopoly train` makes one for Inkling from your own examples or from a dataset on Hugging Face: see [docs/TRAINING.md](docs/TRAINING.md).
 
-Liquid AI's d1 models do not write. They read a text or pictures, and tell how likely each answer to a question is:
+Liquid AI's d1 models do not write. They read a text, pictures or a sound, and tell how likely each answer to a question is:
 
 ```
 monopoly decide d1-2b "I was charged twice and nobody answers!" --ask "Is the customer angry?" \
     --ask "Which team should handle this? billing | shipping | technical"
 ```
 
-`--image FILE` shows a picture. `--request FILE.json` takes a request as the server does, with more kinds of questions:
-scores, and with d1-2B also numbers, places in a picture, and several answers at once.
+`--image FILE` shows a picture, and `--audio FILE` plays a sound to d1-Omni-2B or d1-omni-600M. The second is the smallest and
+fastest, but understands less, speech above all. `--request FILE.json` takes a request as the server does, with more kinds of
+questions: scores, and with d1-2B and d1-Omni-2B also numbers, places in a picture, and several answers at once. The question
+itself can be spoken for d1-Omni-2B.
 
 ## The server
 

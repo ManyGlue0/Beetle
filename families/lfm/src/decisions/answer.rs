@@ -19,8 +19,8 @@ type Table = Vec<(f64, f64)>;
 /// What makes probabilities of scores.
 #[derive(Clone, Debug, Default)]
 pub struct Calibration {
-    /// Whether it is d1-2B's, whose confidence is the probability of the answer. That of others is 0 if all answers are
-    /// as likely.
+    /// Whether it is that of d1-2B or d1-Omni-2B, whose confidence is the probability of the answer. That of others is
+    /// 0 if all answers are as likely.
     typed: bool,
     /// By the type of question.
     temperatures: HashMap<String, f64>,
@@ -51,6 +51,12 @@ impl Calibration {
         Ok(found)
     }
 
+    /// The same, but scores are taken as they are where there are images or sounds.
+    pub fn cold_with_media(mut self) -> Self {
+        self.temperatures.insert("image".into(), 1.0);
+        self
+    }
+
     fn temperature(&self, kind: &str, options: usize) -> f64 {
         let bucket = match options {
             0..=2 => "2",
@@ -67,10 +73,17 @@ impl Calibration {
     }
 
     /// The answer to a question. `scores`: those of its answers, for each place where it is answered. `scale`: that of
-    /// the edges of boxes. `images`: whether there are any.
-    pub fn answer(&self, q: &Question, scores: &[Vec<f32>], scale: Option<Scale>, wishes: &Wishes, images: bool) -> Value {
+    /// the edges of boxes. `media`: whether there are images or sounds.
+    pub fn answer(
+        &self,
+        q: &Question,
+        scores: &[Vec<f32>],
+        scale: Option<Scale>,
+        wishes: &Wishes,
+        media: bool,
+    ) -> Value {
         let heated = |kind: &str, scores: &[f32]| {
-            let image = self.temperatures.get("image").copied().filter(|_| images);
+            let image = self.temperatures.get("image").copied().filter(|_| media);
             softmax(scores, image.unwrap_or_else(|| self.temperature(kind, scores.len())))
         };
         match &q.kind {
