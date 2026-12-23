@@ -149,7 +149,8 @@ Each MoE layer gets one of three modes:
 | `Cpu` | all in RAM, computed by the CPU | one pass over the used experts in RAM | FlashQwen, InklingEngine |
 | `Stream` | on the SSD, cached in RAM and VRAM, computed by the GPU | a router sync, plus reads for the misses | GLM-SSD, DeepSeek-SSD |
 
-The planner takes the free VRAM and RAM, reserves the context, and then:
+The planner takes the free VRAM and RAM, reserves a context of 32768 tokens, or of 16384 if only then everything fits in
+VRAM or the head that drafts does, and then:
 
 1. If everything fits in VRAM, every layer is `Gpu`.
 2. If the rest fits in RAM, and in what `--ram` allows, the fewest layers that make it fit become `Cpu`, spread over the depth as today.
@@ -246,7 +247,7 @@ Before the first release, each family with text, images, drafts and LoRA adapter
     that hear or speak: they come with milestones 14 and 16.
 11. **Dense layers on the CPU**, for all dense families, when a model does not fit in VRAM. Done.
 12. **Gemma 4**, all sizes: dense or with experts, embeddings per layer in the small ones, and drafters in files of their
-    own.
+    own. Done, except for hearing: that comes with milestone 14.
 13. **Mistral 5 Nano**: DeltaNets, sparse attention, hyper-connections and 512 experts in a small space, in VRAM, in RAM and
     on the SSD.
 14. **Audio input**, in the server and in `chat`.

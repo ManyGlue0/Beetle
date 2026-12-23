@@ -133,8 +133,10 @@ impl Tokenizer {
         let mut controls = Vec::new();
         if let Some(types) = g.get("tokenizer.ggml.token_type").and_then(Value::as_arr) {
             for (i, (s, t)) in special.iter_mut().zip(types).enumerate() {
-                *s = matches!(t.as_u64(), Some(TYPE_CONTROL | TYPE_USER_DEFINED));
-                controls.extend((t.as_u64() == Some(TYPE_CONTROL)).then_some(i as u32));
+                // Gemma 4's files call this one a normal token
+                let control = t.as_u64() == Some(TYPE_CONTROL) || tokens[i] == "<eos>";
+                *s = control || t.as_u64() == Some(TYPE_USER_DEFINED);
+                controls.extend(control.then_some(i as u32));
             }
         }
         let mut ids = HashMap::with_capacity(tokens.len());
@@ -608,6 +610,8 @@ mod tests {
         let strings = |v: &[String]| Value::Arr(v.iter().cloned().map(Value::Str).collect());
         let mut types = vec![Value::I32(1); tokens.len()];
         types[256] = Value::I32(TYPE_CONTROL as i32);
+        tokens.push("<eos>".into());
+        types.push(Value::I32(1));
         let kv = [
             ("model", Value::Str(GEMMA.into())),
             ("tokens", strings(&tokens)),
@@ -622,6 +626,7 @@ mod tests {
         assert_eq!(t.encode_start("a ").unwrap(), [bos, a, space]);
         assert_eq!(t.encode_text("a\n\naé").unwrap(), [a, lines, both]);
         assert_eq!(t.encode_text("ü").unwrap(), [0xc3, 0xbc]);
+        assert_eq!(t.encode_prompt("a<eos>", &[]).unwrap(), [a, t.id("<eos>").unwrap()]);
         // three newlines are no token, and nothing merges them
         assert_eq!(t.encode_text("\n\n\n").unwrap().len(), 3);
         // a merge without a token falls back to bytes

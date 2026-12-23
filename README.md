@@ -10,8 +10,9 @@ GLM-5.3-Flash, with 89 GiB of experts streamed from an SSD, is as fast as in GLM
 2 has everything InklingEngine has: both of its drafters, images, LoRA adapters and [training them](docs/TRAINING.md),
 and experts in RAM if VRAM is short. DeepSeek V4 Flash, 81 GiB and streamed from an SSD too, gives the same tokens as
 DeepSeek-SSD, reads prompts faster and writes about as fast or a little faster. The dense models from Qwen3.5 to 3.8,
-Muse Glimmer, and LFM from 2 to 3 are new here, with images, parallel requests and LoRA adapters, and the first two
-with drafts: they have to fit in VRAM. So is d1, which answers questions with probabilities instead of writing.
+Muse Glimmer, LFM from 2 to 3 and Gemma 4 are new here, with images, parallel requests and LoRA adapters, and all but
+LFM with drafts. Layers that do not fit in VRAM run on the CPU. So is d1 new, which answers questions with probabilities
+instead of writing.
 The plan is in [docs/DESIGN.md](docs/DESIGN.md), and [docs/ADDING-A-FAMILY.md](docs/ADDING-A-FAMILY.md) tells how to
 add a family.
 
@@ -25,6 +26,7 @@ Monopoly brings four engines together, and adds to them:
 | DeepSeek V4 Flash | [DeepSeek-SSD](https://github.com/ManyGlue0/DeepSeek-SSD) |
 | Qwen3.5 to 3.8, the dense ones (tried: 3.5 with 0.8B and 3.8 with 27B) | written for Monopoly |
 | Muse Glimmer 1.0 and 1.5 | written for Monopoly |
+| Gemma 4: E2B, E4B, 12B, 26B-A4B and 31B | written for Monopoly |
 | LFM 2, 2.5 and 3, dense, with experts and with images; the decision models d1-2B and d1-3B | written for Monopoly |
 
 ## Building
@@ -52,8 +54,8 @@ goes on with the same command. Models go to `~/.monopoly/models`, or to the firs
 also be given by its `.gguf` file or folder, and one from another repository on Hugging Face as
 `owner/name:quantization`.
 
-What does not fit is worked out when the model is loaded: smaller chunks of the prompt come first, then no drafting,
-then experts in RAM. Dense models keep parts of some layers in RAM too, and draft all the same, which pays there most.
+What does not fit is worked out when the model is loaded: smaller chunks of the prompt come first, then a context of
+16384 tokens instead of 32768, then no drafting, then experts in RAM. Dense models keep parts of some layers in RAM too, and draft all the same, which pays there most.
 `--ctx`, `--kv`, `--draft`, `--cpu-layers` and `--vram` decide it instead. `monopoly run --help` lists the options, with
 those that only some families have apart. `monopoly plan qwen4-35b` tells what goes where without loading anything.
 
@@ -69,11 +71,12 @@ VRAM from the experts.
 `--images` loads the image encoder, an `mmproj-*.gguf` in the model's folder or the one above, or the file named with
 `--images=FILE`. In `chat`, `/image FILE` then shows the model a picture.
 
-Inkling and Muse write faster with a second, small model that guesses their next tokens. For Inkling that is a DSpark
-file (`dspark-*.gguf`) or the folder of a DFlash2, for Muse a DFlash or DFlash2 file (`dflash-*.gguf`). One in the model's
+Inkling, Muse and Gemma write faster with a second, small model that guesses their next tokens. For Inkling that is a
+DSpark file (`dspark-*.gguf`) or the folder of a DFlash2, for Muse a DFlash or DFlash2 file (`dflash-*.gguf`), and for
+Gemma the assistant of its size (`mtp-*.gguf`). One in the model's
 folder or the one above is used without asking; `--drafter` names another, and `--draft 0` does without.
 
-`--lora FILE` loads an adapter, in llama.cpp's format, that changes how Qwen3.5 to 3.8, Muse, LFM or Inkling write.
+`--lora FILE` loads an adapter, in llama.cpp's format, that changes how Qwen3.5 to 3.8, Muse, LFM, Gemma or Inkling write.
 `monopoly train` makes one for Inkling from your own examples or from a dataset on Hugging Face: see [docs/TRAINING.md](docs/TRAINING.md).
 
 Liquid AI's d1 models do not write. They read a text or pictures, and tell how likely each answer to a question is:

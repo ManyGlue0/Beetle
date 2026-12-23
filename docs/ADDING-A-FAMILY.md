@@ -57,9 +57,15 @@ because two families use them:
 If another family has a kernel, a format or a piece of host code that the new one needs, move it there first, check that
 the other family's tests and speed are as before, and commit that alone. A family never depends on another.
 
+**An image encoder that is not known** is mostly answers to the questions that the fields of `Kind` ask: how pictures are
+resized and their values scaled, how positions enter (tables, rotations, or both), how many patches make a token and
+whether they are joined or averaged, and which norms and activations there are. Compare its output with llama.cpp's before
+anything else, on the CPU too: its GPU version can be the less exact one.
+
 **A tokenizer that is not known** is a new entry in `PRE_TOKENIZERS` in `crates/monopoly-core/src/tokenizer.rs`: the
 names `tokenizer.ggml.pre` has, llama.cpp's split patterns for them, and whether a piece that is a token itself is taken
-whole. Only byte-level BPE is there (`tokenizer.ggml.model` = `gpt2`).
+whole. There is byte-level BPE (`tokenizer.ggml.model` = `gpt2`), and Gemma's, which merges characters and falls back to
+bytes (`gemma4`). A family whose texts start with a token although the file does not say so belongs in `STARTED` too.
 
 **A weight format that is not known** has to be added to `codecs.rs` in `monopoly-core` and to `codecs.cuh` in
 `monopoly-cuda`. `cargo test` compares the two.
@@ -231,6 +237,8 @@ same architecture and different templates; `families/qwen35` tells them apart by
   way.
 - `next_turn` is what follows an answer the model has just written. Together with the tokens it wrote it must read like
   what the template gives, or the prompt cache has nothing to reuse.
+- `opened` tells whether a prompt already opens the reasoning, for models that otherwise do that themselves. `parser` gets
+  that, and then begins inside it.
 - `TagParser` in `tags.rs` reads answers with `<think>` and tool calls in XML.
 
 ## 7. The family

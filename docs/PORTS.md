@@ -341,6 +341,45 @@ number was three steps of 0.5 away.
 If a client's text has the name of a control token in it, such as `<|im_end|>`, llama.cpp gives d1-3B the token itself.
 Monopoly gives it the characters, as everywhere, and the answers can differ then.
 
+## Gemma 4, against llama.cpp
+
+Compared in the same way, December 2026, with Unsloth's UD-Q4_K_XL files and their drafters. All of the model is in VRAM.
+Prompts have 4096 tokens, and llama.cpp reads them with `-ub 1024`, which is faster than its default. Writing is the mean
+of eight chat prompts with 300 tokens each. llama.cpp's drafts are 3 or 7 per pass, whichever is faster: 7 with
+E4B, and 3 with the others.
+
+| | Prompt, llama.cpp | Monopoly | Writing, llama.cpp | Monopoly | With drafts, llama.cpp | Monopoly |
+|---|---|---|---|---|---|---|
+| E2B | 23,750 tok/s | 25,480 tok/s | 213 tok/s | 256 tok/s | 240 tok/s | 301 tok/s |
+| E4B | 10,000 tok/s | 9,470 tok/s | 124 tok/s | 162 tok/s | 209 tok/s | 251 tok/s |
+| 12B | 2,590 tok/s | 2,320 tok/s | 78 tok/s | 87 tok/s | 137 tok/s | 165 tok/s |
+| 26B-A4B | 4,590 tok/s | 5,380 tok/s | 121 tok/s | 153 tok/s | 169 tok/s | 230 tok/s |
+| 31B | 945 tok/s | 840 tok/s | 34.5 tok/s | 36.6 tok/s | 73.7 tok/s | 84.2 tok/s |
+
+Dense prompts are where llama.cpp is ahead, by 11 to 13% with the 12B and the 31B.
+
+With the experts of 24 of the 26B's 30 layers in RAM, llama.cpp writes 31.5 tok/s, or 39.5 with drafts, and Monopoly 39.8,
+without drafts, which do not pay there (three of the prompts, 100 tokens each). The 31B with 48 of its 60 layers in RAM writes 3.6 tok/s, which is what the RAM
+gives.
+
+- **Logits:** over the last 100 of 660 tokens of a conversation, the most likely token is the same after all with the 12B and
+  the 31B, with a KL divergence of 0.0011 and 0.0002 on average, and after all with the 26B at 0.0023; llama.cpp differs
+  from itself by 0.0005 and 0.0015 with the 12B and the 26B when it reads in other chunks. With E4B it is 59 of 60. These
+  numbers are with the usual q8 KV cache. E2B differs more, by up to 0.05, but llama.cpp on the CPU or with other chunks
+  differs from itself by 0.07 to 0.17 there.
+- **Images:** the encoder's output is within 0.4% of llama.cpp's with E2B, E4B and the 12B. With the 26B and the 31B it
+  is within 0.5% of llama.cpp's on the CPU, while llama.cpp's on the GPU is 2 to 3% away from both. Prompts have the same
+  number of tokens. Of ten short answers about each of two pictures, 6 to 10 are the same word for word, and the others
+  say the same in other words. A picture of 273 tokens takes 33 ms with E2B and E4B, 3 ms with the 12B, and 82 ms with the
+  26B and the 31B.
+- **Tokens:** the same for a text of 620 KB, and for one of 20 KB that is made of odd characters and special tokens.
+- **Prompts:** 26 conversations are written as each of the two templates in the files writes them.
+- **Tools:** calls, forced calls, JSON of a schema, three requests at once, also with pictures, and a call from a picture were
+  tried through the server with the 26B, and those with pictures with E4B too.
+
+On a card with 24 GB that also runs the desktop, the 31B gets a context of 16384 tokens with its drafter, and the image
+encoder visits the GPU from RAM.
+
 ## The image encoder
 
 The families' encoders are one now. It computes in half precision on the tensor cores, as Inkling's did before. Times on

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use monopoly_core::{Header, gib};
+use monopoly_core::{Header, TensorInfo, codecs, gib};
 use monopoly_cuda::{Gpu, Limits};
 use monopoly_hub::{Entry, Hub, Name, Quant, RemoteFile, Repo};
 use monopoly_runtime::{Free, Options, Place, Plan};
@@ -80,7 +80,9 @@ pub fn pull(text: &str, folders: &[PathBuf], images: bool, then: Then) -> Result
     let quant = match name.quant {
         Some(_) => {
             let quant = &quants[name.choose(&quants.iter().map(|q| q.name.as_str()).collect::<Vec<_>>())?];
-            monopoly_families::of(&hub.header(Repo::model(&entry.repo), quant)?)?;
+            let model = hub.header(Repo::model(&entry.repo), quant)?;
+            monopoly_families::of(&model)?;
+            known_formats(&model)?;
             quant
         }
         None => suitable(&hub, &entry, &quants, drafter.map_or(0, |f| f.size as usize))?,
@@ -118,8 +120,9 @@ const SMALLER: f64 = 0.6;
 /// it. If the one the catalogue recommends isn't either, that one if it runs here, or for a dense model a smaller one
 /// that is, and else the largest that runs. `drafter`: the bytes of a model that goes with it.
 fn suitable<'a>(hub: &Hub, entry: &Entry, quants: &'a [Quant], drafter: usize) -> Result<&'a Quant> {
-    // the kernels need quantized weights
-    let quants: Vec<&Quant> = quants.iter().filter(|q| !["BF16", "F16", "F32"].contains(&q.name.as_str())).collect();
+    // the kernels need quantized weights, and know no Q4_1
+    let without = ["BF16", "F16", "F32", "Q4_1"];
+    let quants: Vec<&Quant> = quants.iter().filter(|q| !without.contains(&q.name.as_str())).collect();
     let names = || quants.iter().map(|q| q.name.as_str()).collect::<Vec<_>>().join(", ");
     let default = entry.default.as_ref().and_then(|name| quants.iter().position(|q| q.name == *name));
     let Some(default) = default else {
@@ -135,6 +138,9 @@ fn suitable<'a>(hub: &Hub, entry: &Entry, quants: &'a [Quant], drafter: usize) -
         let model: Header = 
             hub.header(Repo::model(&entry.repo), quant).with_context(|| format!("looking at {}", quant.name))?;
         let family = monopoly_families::of(&model)?;
+        if known_formats(&model).is_err() {
+            return Ok(None);
+        }
         let plan = family.plan(&model, &Options { streams: 1, ..Options::default() }, free);
         let in_vram = |plan: &Plan| plan.count(Place::Cpu) + plan.count(Place::Disk) == 0;
         Ok(plan.ok().map(|plan| ((in_vram(&plan), plan.head), plan.context)))
@@ -173,6 +179,15 @@ fn suitable<'a>(hub: &Hub, entry: &Entry, quants: &'a [Quant], drafter: usize) -
             }
             bail!("no version of {} runs with the memory that is free here; there are {}", entry.name, names())
         }
+    }
+}
+
+/// Whether there are kernels for all matrices of a model.
+fn known_formats(model: &Header) -> Result<()> {
+    let known = |t: &&TensorInfo| codecs::supported(t.ty.id());
+    match model.tensors.iter().filter(|t| t.dims.len() > 1).find(|t| !known(t)) {
+        Some(t) => bail!("`{}` is in the format {}, which Monopoly does not read", t.name, t.ty),
+        None => Ok(()),
     }
 }
 

@@ -58,6 +58,31 @@ pub const CATALOGUE: &[Line] = &[
         drafter: "dflash-kquant.gguf",
         ..line("muse-glimmer", "unsloth/Muse-Glimmer-30B-GGUF", "Muse-Glimmer-30B-", "UD-Q4_K_XL")
     },
+    Line {
+        encoder: "mmproj-F16.gguf",
+        drafter: "mtp-gemma-4-E2B-it.gguf",
+        ..line("gemma-4-e2b", "unsloth/gemma-4-E2B-it-GGUF", "gemma-4-E2B-it-", "UD-Q4_K_XL")
+    },
+    Line {
+        encoder: "mmproj-F16.gguf",
+        drafter: "mtp-gemma-4-E4B-it.gguf",
+        ..line("gemma-4-e4b", "unsloth/gemma-4-E4B-it-GGUF", "gemma-4-E4B-it-", "UD-Q4_K_XL")
+    },
+    Line {
+        encoder: "mmproj-F16.gguf",
+        drafter: "mtp-gemma-4-12b-it.gguf",
+        ..line("gemma-4-12b", "unsloth/gemma-4-12b-it-GGUF", "gemma-4-12b-it-", "UD-Q4_K_XL")
+    },
+    Line {
+        encoder: "mmproj-F16.gguf",
+        drafter: "mtp-gemma-4-26B-A4B-it.gguf",
+        ..line("gemma-4-26b", "unsloth/gemma-4-26B-A4B-it-GGUF", "gemma-4-26B-A4B-it-", "UD-Q4_K_XL")
+    },
+    Line {
+        encoder: "mmproj-F16.gguf",
+        drafter: "mtp-gemma-4-31B-it.gguf",
+        ..line("gemma-4-31b", "unsloth/gemma-4-31B-it-GGUF", "gemma-4-31B-it-", "UD-Q4_K_XL")
+    },
     line("lfm3-1.7b", "LiquidAI/LFM3-1.7B-GGUF", "LFM3-1.7B-", "Q8_0"),
     Line {
         encoder: "mmproj-LFM3-VL-2B-F16.gguf",
