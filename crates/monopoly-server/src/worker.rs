@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use anyhow::{Result, anyhow};
 use monopoly_core::{Sampling, Tokenizer};
-use monopoly_runtime::{Asked, Drafted, Input, Markers, Model, Row};
+use monopoly_runtime::{Aloud, Asked, Drafted, Input, Markers, Model, Row};
 use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, oneshot};
 
@@ -32,6 +32,7 @@ pub struct Question {
 pub struct Writing {
     pub prompt: Input,
     pub sampling: Sampling,
+    pub aloud: Option<Aloud>,
     pub answer: Answer,
     /// Its place among the requests the server takes at once.
     pub _place: OwnedSemaphorePermit,
@@ -142,7 +143,8 @@ impl Worker<'_> {
             Err(e) => return self.fail(active, &format!("{e:#}")),
         };
         let most = answer.most - answer.tokens;
-        let row = Row { stream, sampling: &active.job.sampling, allowed: mask.as_deref(), most };
+        let aloud = active.job.aloud;
+        let row = Row { stream, sampling: &active.job.sampling, allowed: mask.as_deref(), aloud, most };
         let wanted = || !answer.out.is_closed() && !self.ending.load(Ordering::Relaxed);
         if !wanted() {
             return None;
@@ -157,8 +159,19 @@ impl Worker<'_> {
             active.log.begun = Some((Instant::now(), begun.reused));
             let _ = active.job.answer.out.send(Out::Begun { prompt: active.prompt, cached: begun.reused });
         }
-        let next = active.job.answer.push(self.tokenizer, begun.token);
+        let next = self.take(stream, &mut active, begun.token);
         self.go_on(stream, active, begun.token, next)
+    }
+
+    /// Take the last token of a stream, or what it has said.
+    fn take(&mut self, stream: usize, active: &mut Active, token: u32) -> Result<Next> {
+        let answer = &mut active.job.answer;
+        let Some(aloud) = active.job.aloud else { return answer.push(self.tokenizer, token) };
+        let spoken = self.model.spoken(stream);
+        if spoken.codes.is_empty() {
+            return answer.push(self.tokenizer, token);
+        }
+        Ok(answer.hear(token, spoken, matches!(aloud, Aloud::Only(_))))
     }
 
     /// One pass over all streams that write.
@@ -178,22 +191,28 @@ impl Worker<'_> {
             return;
         }
         let row = |(s, sampling, mask): &'_ (usize, Sampling, Option<Vec<u32>>)| {
-            let answer = &streams[*s].as_ref().expect("it writes").job.answer;
-            (*s, *sampling, mask.clone(), answer.most - answer.tokens)
+            let job = &streams[*s].as_ref().expect("it writes").job;
+            (*s, *sampling, mask.clone(), job.aloud, job.answer.most - job.answer.tokens)
         };
         let rows: Vec<_> = rows.iter().map(row).collect();
         let given: Vec<Row> = rows
             .iter()
-            .map(|(stream, sampling, mask, most)| Row {
+            .map(|(stream, sampling, mask, aloud, most)| Row {
                 stream: *stream,
                 sampling,
                 allowed: mask.as_deref(),
+                aloud: *aloud,
                 most: *most,
             })
             .collect();
         let mut last: Vec<Option<(u32, Result<Next>)>> = rows.iter().map(|_| None).collect();
         let tokenizer = self.tokenizer;
         let result = self.model.decode(&given, &mut |i, token| {
+            if given[i].aloud.is_some() {
+                // what it said can only be asked for after the pass, which gives it one token
+                last[i] = Some((token, Ok(Next::More)));
+                return false;
+            }
             let answer = &mut streams[given[i].stream].as_mut().expect("it writes").job.answer;
             let next = answer.push(tokenizer, token);
             let more = matches!(next, Ok(Next::More));
@@ -206,6 +225,11 @@ impl Worker<'_> {
                 self.fail(active, &format!("{e:#}"));
             }
             return;
+        }
+        for (row, last) in given.iter().zip(&mut last).filter(|(row, _)| row.aloud.is_some()) {
+            if let Some((token, next)) = last {
+                *next = self.take(row.stream, streams[row.stream].as_mut().expect("it writes"), *token);
+            }
         }
         let ending = self.ending.load(Ordering::Relaxed);
         for (row, last) in given.iter().zip(last) {

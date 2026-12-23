@@ -23,6 +23,7 @@ use crate::offload::{Homes, Offload, expert_names};
 use crate::network::{Config, DrafterShape, Network, Shape};
 use crate::pass::{Pass, Tokens};
 use crate::plan::{Options, largest_outside, plan};
+use crate::speech::Marks;
 use crate::state::{Rooms, Scratch, Slots, State};
 use crate::stream::Stream;
 
@@ -37,6 +38,10 @@ const ALL_LOGITS: usize = 64;
 pub enum Work {
     /// One token of a stream.
     Step(usize),
+    /// A moment of its speech, which takes the place of a token.
+    Hear(usize),
+    /// The next moment of a stream's speech.
+    Speak(usize),
     /// One token of so many streams each.
     Together(usize),
     /// Guesses among the first tokens of the vocabulary, after so many tokens that the drafter has not read.
@@ -84,9 +89,12 @@ pub struct Engine<N: Network> {
     pub(crate) next: DevBuf,
     /// The stream and the number of tokens they belong to.
     pub(crate) logits_of: Option<(usize, usize)>,
+    /// The output that the logits are made from, if the model can speak.
+    pub(crate) hidden: Option<DevBuf>,
     pub(crate) state: State,
     pub(crate) net: N,
-    senses: Option<Senses>,
+    pub(crate) senses: Option<Senses>,
+    pub(crate) marks: Option<Marks>,
     pub(crate) gpu: Gpu,
     cfg: N::Config,
     pub(crate) shape: Shape,
@@ -120,7 +128,20 @@ fn encoder<N: Network>(gpu: &Gpu, path: &Path, tokenizer: &Tokenizer, width: usi
     ensure!(!N::IMAGE.is_empty(), "this family takes no images");
     let [image, sound] = [N::IMAGE, N::SOUND].map(|names| names.iter().find_map(|token| tokenizer.id(token)));
     ensure!(image.is_some() || sound.is_some(), "the tokenizer has none of {:?} and {:?}", N::IMAGE, N::SOUND);
-    Senses::load(gpu, path, Placeholders { image, sound }, width, home)
+    let speech = marks::<N>(tokenizer).map(|marks| marks.moment);
+    Senses::load(gpu, path, Placeholders { image, sound, speech }, width, home)
+}
+
+/// The tokens around speech, if the family speaks and the model has them all.
+fn marks<N: Network>(tokenizer: &Tokenizer) -> Option<Marks> {
+    let names = N::SPEECH?;
+    Some(Marks {
+        moment: names.moment.iter().find_map(|name| tokenizer.id(name))?,
+        start: tokenizer.id(names.start)?,
+        mixed: tokenizer.id(names.mixed)?,
+        text_end: tokenizer.id(names.text_end)?,
+        turns: names.turns,
+    })
 }
 
 impl<N: Network> Engine<N> {
@@ -137,6 +158,7 @@ impl<N: Network> Engine<N> {
         let home = if encoder_in_ram > 0 { Home::Ram } else { Home::Vram };
         let senses = options.images.as_ref().map(|path| encoder::<N>(&gpu, path, &tokenizer, shape.width, home));
         let senses = senses.transpose()?;
+        let marks = marks::<N>(&tokenizer).filter(|_| senses.as_ref().is_some_and(|s| s.speaking.is_some()));
         let mut loader = Loader::new(&gpu, &model);
         let adapter = options.lora.as_ref().map(|path| Lora::open(path, &model)).transpose()?;
         let adapted_by = adapter.as_ref().map(|a| a.name.clone());
@@ -197,9 +219,11 @@ impl<N: Network> Engine<N> {
             logits: gpu.alloc(shape.vocab * F32)?,
             next: gpu.alloc(4)?,
             logits_of: None,
+            hidden: marks.map(|_| gpu.alloc(shape.width * F32)).transpose()?,
             state,
             net,
             senses,
+            marks,
             gpu,
             cfg,
             shape,
@@ -397,6 +421,7 @@ impl<N: Network> Engine<N> {
             d.drafter.read(self, stream, &pass)?;
         } else {
             pass.last_logits(self.logits.ptr)?;
+            self.keep_output(pass.b)?;
         }
         if last {
             self.sampler.greedy(&self.gpu, self.logits.ptr, self.shape.vocab, self.next.ptr, None)?;
@@ -420,6 +445,11 @@ impl<N: Network> Engine<N> {
         Ok(all)
     }
 
+    /// After `Pass::last_logits`: keep the output they are made from.
+    fn keep_output(&self, b: &Scratch) -> Result<()> {
+        self.hidden.as_ref().map_or(Ok(()), |hidden| self.gpu.copy(hidden.ptr, b.x.ptr, hidden.bytes))
+    }
+
     /// Process one token as the next one of a stream.
     pub fn step(&mut self, stream: usize, token: u32) -> Result<()> {
         self.check(stream, &[token])?;
@@ -432,11 +462,29 @@ impl<N: Network> Engine<N> {
         }
         (self.stepped, self.staged) = (Some(stream), None);
         self.logits_of = Some((stream, position + 1));
-        self.run(Work::Step(stream), || {
+        self.run_step(Work::Step(stream), stream, 0)
+    }
+
+    /// The same for the last moment of its speech, which `token` stands for.
+    pub(crate) fn step_speech(&mut self, stream: usize, token: u32) -> Result<()> {
+        self.check(stream, &[token])?;
+        let position = self.streams[stream].tokens.len();
+        self.streams[stream].add(&[token]);
+        self.gpu.write(self.single.position.ptr, &[position as i32])?;
+        (self.stepped, self.staged) = (Some(stream), None);
+        self.logits_of = Some((stream, position + 1));
+        let row = self.said_row(stream)?;
+        self.run_step(Work::Hear(stream), stream, row)
+    }
+
+    /// `row`: where the embedding is, if it is not that of the token.
+    fn run_step(&self, work: Work, stream: usize, row: u64) -> Result<()> {
+        self.run(work, || {
             let b = &self.single;
             let pass = self.pass(b, 1, Tokens::Next { stream, first: None, slots: None });
-            pass.layers()?;
+            Pass { row, ..pass }.layers()?;
             pass.last_logits(self.logits.ptr)?;
+            self.keep_output(b)?;
             if let Some(d) = &self.drafting {
                 d.drafter.after(self, stream, PassRows { b, first: 0, n: 1, position: b.position.ptr })?;
             }
@@ -519,7 +567,8 @@ impl<N: Network> Engine<N> {
         let eps = self.net.trunk().eps;
         let (gpu, net, state, width) = (&self.gpu, &self.net, &self.state, self.shape.width);
         let (offload, disk) = (self.offload.as_ref(), self.disk.as_ref());
-        Pass { gpu, net, state, b, t, width, rows, eps, images: &[], offload, disk, sets: None, ends: 0, from: 0 }
+        let images = &[];
+        Pass { gpu, net, state, b, t, width, rows, eps, row: 0, images, offload, disk, sets: None, ends: 0, from: 0 }
     }
 
     /// Something else than a step is about to run.

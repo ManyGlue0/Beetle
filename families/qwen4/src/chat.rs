@@ -47,7 +47,7 @@ If you choose to call a function, use exactly this format:
 
 /// What a video becomes says itself where each image starts and ends.
 const MARKS: Marks =
-    Marks { image: "<|vision_start|><|image_pad|><|vision_end|>", sound: "", video: "<|image_pad|>" };
+    Marks { image: "<|vision_start|><|image_pad|><|vision_end|>", sound: "", video: "<|image_pad|>", speech: "" };
 /// The time in the middle before each pair of frames.
 const FRAMES: Words = Words {
     before: |_, [first, last]| format!("<{:.1} seconds><|vision_start|>", (first + last) / 2.0),

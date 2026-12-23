@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use anyhow::Result;
 use monopoly_core::Tokenizer;
 use monopoly_core::chat::{Event, Utf8Stream};
-use monopoly_runtime::AnswerParser;
+use monopoly_runtime::{Answer as Record, AnswerParser, Spoken};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::constraint::Constraint;
@@ -15,6 +15,10 @@ use crate::constraint::Constraint;
 pub enum Out {
     Begun { prompt: usize, cached: usize },
     Event(Event),
+    /// A piece of speech.
+    Said(Vec<f32>),
+    /// The whole answer, if it was spoken, to go on from later.
+    Record(Vec<u8>),
     Done(Done),
     Failed(String),
 }
@@ -26,6 +30,8 @@ pub struct Done {
     pub tokens: usize,
     /// How many of them were reasoning.
     pub thought: usize,
+    /// How many were moments of speech.
+    pub said: usize,
 }
 
 /// What a token means for the ones after it.
@@ -64,9 +70,52 @@ pub struct Answer {
     /// It may consist of something else than text: a tool call, or what a constraint asks for.
     pub free: bool,
     pub finish: Option<&'static str>,
+    /// The answer so far, if it is spoken.
+    pub record: Option<Record>,
+    pub said: usize,
 }
 
 impl Answer {
+    /// One of nothing but tokens, up to so many.
+    pub fn new(out: UnboundedSender<Out>, reader: Reader, most: usize) -> Self {
+        Self {
+            out,
+            reader,
+            constraint: None,
+            most,
+            tokens: 0,
+            budget: None,
+            thought: 0,
+            guard: None,
+            looped: false,
+            closed: false,
+            stop: Vec::new(),
+            held: String::new(),
+            called: false,
+            free: false,
+            finish: None,
+            record: None,
+            said: 0,
+        }
+    }
+
+    /// Take a moment of speech, which has come in place of `token`. `only`: there is nothing else in the answer.
+    pub fn hear(&mut self, token: u32, spoken: Spoken, only: bool) -> Next {
+        self.tokens += 1;
+        self.said += 1;
+        if let Some(record) = &mut self.record {
+            record.speak(token, &spoken.codes);
+        }
+        if !spoken.samples.is_empty() {
+            let _ = self.out.send(Out::Said(spoken.samples));
+        }
+        if only && spoken.ended {
+            self.finish = Some("stop");
+        }
+        let done = self.finish.is_some() || self.tokens >= self.most || self.out.is_closed();
+        if done { Next::Done } else { Next::More }
+    }
+
     pub fn thinking(&self) -> bool {
         matches!(&self.reader, Reader::Chat(parser) if parser.thinking())
     }
@@ -89,6 +138,9 @@ impl Answer {
         }
         if let Some(constraint) = &mut self.constraint {
             constraint.push(token)?;
+        }
+        if let Some(record) = self.record.as_mut().filter(|_| !events.contains(&Event::End)) {
+            record.write(token);
         }
         for event in events {
             self.give(event);
@@ -166,7 +218,10 @@ impl Answer {
             self.send_text(String::new());
         }
         let finish = self.finish.unwrap_or("length");
-        let done = Done { finish, tokens: self.tokens, thought: self.thought };
+        if let Some(record) = self.record.take().filter(Record::is_spoken) {
+            let _ = self.out.send(Out::Record(record.to_bytes()));
+        }
+        let done = Done { finish, tokens: self.tokens, thought: self.thought, said: self.said };
         let _ = self.out.send(Out::Done(done));
         done
     }
@@ -232,23 +287,9 @@ mod tests {
 
     fn answer(stop: &[&str]) -> (Answer, tokio::sync::mpsc::UnboundedReceiver<Out>) {
         let (out, client) = tokio::sync::mpsc::unbounded_channel();
-        let answer = Answer {
-            out,
-            reader: Reader::Text { ends: vec![], text: Utf8Stream::default() },
-            constraint: None,
-            most: 100,
-            tokens: 0,
-            budget: None,
-            thought: 0,
-            guard: None,
-            looped: false,
-            closed: false,
-            stop: stop.iter().map(|s| s.to_string()).collect(),
-            held: String::new(),
-            called: false,
-            free: false,
-            finish: None,
-        };
+        let reader = Reader::Text { ends: vec![], text: Utf8Stream::default() };
+        let stop = stop.iter().map(|s| s.to_string()).collect();
+        let answer = Answer { stop, ..Answer::new(out, reader, 100) };
         (answer, client)
     }
 

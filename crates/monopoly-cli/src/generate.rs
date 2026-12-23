@@ -8,7 +8,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, ensure};
 use monopoly_core::chat::Utf8Stream;
 use monopoly_core::{Gguf, Sampling, Tokenizer};
-use monopoly_runtime::{Engine, Input, Model, Options, Row};
+use monopoly_runtime::{Aloud, Engine, Input, Model, Options, Row, Spoken};
 use serde_json::Value;
 
 /// Load something with its progress on the terminal.
@@ -57,37 +57,48 @@ impl Generated {
     }
 }
 
-/// Write up to `n` tokens after `prompt`, until the context is full or `each` returns false for a token.
+/// Write up to `n` tokens after `prompt`, until the context is full or `each` returns false for a token. It also gets
+/// what was said with that one, if the answer is to be spoken.
 pub fn generate(
     model: &mut dyn Model,
     prompt: &Input,
     sampling: &Sampling,
+    aloud: Option<Aloud>,
     n: usize,
-    each: &mut dyn FnMut(u32) -> Result<bool>,
+    each: &mut dyn FnMut(u32, &Spoken) -> Result<bool>,
 ) -> Result<Generated> {
     let n = n.min(model.context() + 1 - prompt.len().min(model.context()));
-    let row = |most| Row { stream: 0, sampling, allowed: None, most };
+    let row = |most| Row { stream: 0, sampling, allowed: None, aloud, most };
     let start = Instant::now();
     let begun = model.begin(row(n.max(1)), prompt, true, &mut |_| true)?.context("the prompt was not read")?;
     let (read, reading) = (prompt.len() - begun.reused, start.elapsed().as_secs_f64());
     let start = Instant::now();
     let mut tokens = 0;
     let mut result = Ok(());
-    let mut take = |token| {
+    let mut take = |token, spoken: &Spoken| {
         tokens += 1;
-        let more = each(token).unwrap_or_else(|e| {
+        let more = each(token, spoken).unwrap_or_else(|e| {
             result = Err(e);
             false
         });
         more && tokens < n
     };
-    let mut more = n > 0 && take(begun.token);
+    let mut more = n > 0 && take(begun.token, &model.spoken(0));
     while more {
         let left = model.context() - model.tokens(0).len();
+        // what is said can only be asked for after the pass, which gives one token then
+        let mut last = None;
         model.decode(&[row(left)], &mut |_, token| {
-            more = take(token);
+            if aloud.is_some() {
+                last = Some(token);
+                return false;
+            }
+            more = take(token, &Spoken::default());
             more
         })?;
+        if let Some(token) = last {
+            more = take(token, &model.spoken(0));
+        }
     }
     result?;
     Ok(Generated { tokens, read, reading, writing: start.elapsed().as_secs_f64() })
@@ -102,7 +113,7 @@ pub fn run(engine: &mut dyn Engine, prompt: &str, n: usize, sampling: &Sampling)
     ends.extend(tokenizer.eos);
     print!("{prompt}");
     let mut text = Utf8Stream::default();
-    let done = generate(engine, &tokens, sampling, n, &mut |token| {
+    let done = generate(engine, &tokens, sampling, None, n, &mut |token, _| {
         if ends.contains(&token) {
             return Ok(false);
         }
@@ -153,7 +164,7 @@ pub fn long_prompt(tokenizer: &Tokenizer, n: usize) -> Result<Vec<u32>> {
 
 const WINDOW: usize = 32;
 
-const ONE: Row = Row { stream: 0, sampling: &Sampling::GREEDY, allowed: None, most: 1 };
+const ONE: Row = Row { stream: 0, sampling: &Sampling::GREEDY, allowed: None, aloud: None, most: 1 };
 
 /// Read a prompt from its start on.
 fn read(engine: &mut dyn Engine, prompt: &Input) -> Result<()> {
@@ -201,7 +212,7 @@ pub fn bench(engine: &mut dyn Engine, prompts: &[usize], n: usize, runs: usize) 
         }
         engine.reset(0)?;
         engine.drafted(0);
-        let done = generate(engine, &prompt, &Sampling::GREEDY, n, &mut |_| Ok(true))?;
+        let done = generate(engine, &prompt, &Sampling::GREEDY, None, n, &mut |_, _| Ok(true))?;
         let drafted = engine.drafted(0);
         let accepted = 100.0 * drafted.accepted as f64 / drafted.drafts.max(1) as f64;
         println!(" {:>12.2} {accepted:>8.0}%", done.speed());

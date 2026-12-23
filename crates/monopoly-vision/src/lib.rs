@@ -21,6 +21,7 @@ mod ops;
 mod reader;
 mod rope;
 mod scorer;
+mod speaking;
 mod tiles;
 #[doc(hidden)]
 pub mod tiny;
@@ -34,6 +35,7 @@ pub use reader::Reader;
 use reader::Size;
 pub use rope::place_images;
 pub use scorer::{Scorer, ScorerShape};
+pub use speaking::{Frame, Mouth, Speaking};
 pub use tiles::Tiles;
 use tiles::Tiling;
 pub use weights::Home;
@@ -61,6 +63,8 @@ pub struct Needs {
     pub scratch: usize,
     /// VRAM for the weights in use, if they stay in RAM.
     pub visiting: usize,
+    /// VRAM for the voice.
+    pub voice: usize,
 }
 
 impl Needs {
@@ -69,11 +73,11 @@ impl Needs {
         Self::of_images(&Header::read(path)?).with_context(|| path.display().to_string())
     }
 
-    /// What all encoders in a file take for a model that sees, hears, or both.
-    pub fn of_senses(path: &Path, sight: bool, sound: bool) -> Result<Self> {
+    /// What all encoders in a file take for a model that sees or hears, and its voice if it speaks.
+    pub fn of_senses(path: &Path, sight: bool, sound: bool, speech: bool) -> Result<Self> {
         let read = || -> Result<Self> {
             let model = Header::read(path)?;
-            let mut needs = Self { weights: 0, scratch: 0, visiting: 0 };
+            let mut needs = Self { weights: 0, scratch: 0, visiting: 0, voice: 0 };
             if sight && sees(&model) {
                 needs = Self::of_images(&model)?;
             }
@@ -82,6 +86,9 @@ impl Needs {
                 needs.weights += weights;
                 needs.visiting = needs.visiting.max(visiting);
                 needs.scratch = needs.scratch.max(scratch);
+            }
+            if speech {
+                needs.voice = speaking::needs(path, &model)?;
             }
             Ok(needs)
         };
@@ -107,6 +114,7 @@ impl Needs {
             weights: part("v.") + part("mm."),
             scratch: blocks.max(pixels) + ROWS.min(patches) * hidden * if gated { 3 } else { 1 } * F16,
             visiting: part("v.blk.0.").max(part("mm.")),
+            voice: 0,
         })
     }
 }
@@ -710,17 +718,21 @@ impl Order {
     }
 }
 
-/// What a model sees and hears with. One file has both.
+/// What a model sees, hears and speaks with. One file has all of it, but for the voice of LFM2.5.
 pub struct Senses {
     pub vision: Option<Vision>,
     pub hearing: Option<Hearing>,
+    pub speaking: Option<Speaking>,
+    /// The token that stands for a moment of speech.
+    speech: Option<u32>,
 }
 
-/// The tokens that stand for a part of an image and of a sound, for models that take them.
+/// The tokens that stand for a part of an image, of a sound and of speech, for models that have to do with them.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Placeholders {
     pub image: Option<u32>,
     pub sound: Option<u32>,
+    pub speech: Option<u32>,
 }
 
 impl Senses {
@@ -733,15 +745,23 @@ impl Senses {
             let hearing = tokens.sound.filter(|_| hearing::is_in(&model));
             let hearing = hearing.map(|token| Hearing::load(gpu, &model, token, width, home)).transpose()?;
             ensure!(vision.is_some() || hearing.is_some(), "there is no encoder that this model can use");
-            Ok(Self { vision, hearing })
+            let files = tokens.speech.and_then(|_| speaking::files(path, &model));
+            let speaking = files.map(|files| Speaking::load(gpu, &model, &files, width)).transpose()?;
+            Ok(Self { vision, hearing, speech: tokens.speech.filter(|_| speaking.is_some()), speaking })
         };
         load().with_context(|| format!("loading the encoder {}", path.display()))
+    }
+
+    /// Nothing but an encoder of images.
+    pub fn of_images(vision: Vision) -> Self {
+        Self { vision: Some(vision), hearing: None, speaking: None, speech: None }
     }
 
     pub fn readers(&self) -> Readers<'_> {
         Readers {
             images: self.vision.as_ref().map(|v| &v.reader as _),
             sounds: self.hearing.as_ref().map(|h| &h.listener as _),
+            speech: self.speech,
         }
     }
 
@@ -773,6 +793,9 @@ impl Senses {
     pub fn encode(&self, gpu: &Gpu, image: &Prepared) -> Result<Vec<f32>> {
         if let Some(cut) = &image.cut {
             return Ok(cut_out(&self.encode(gpu, &cut.whole)?, cut, image));
+        }
+        if let (false, Some(speaking)) = (image.codes.is_empty(), &self.speaking) {
+            return speaking.embed(gpu, &image.codes);
         }
         match (image.sound, &self.vision, &self.hearing) {
             (false, Some(vision), _) => vision.encode(gpu, image),
@@ -806,6 +829,11 @@ impl ImageEncoder for Encoder {
 
     fn encode(&self, image: &Prepared) -> Result<Vec<f32>> {
         self.senses.encode(&self.gpu, image)
+    }
+
+    fn speak(&self, outputs: &[f32]) -> Result<(Vec<u16>, Vec<f32>)> {
+        let speaking = self.senses.speaking.as_ref().context("there is no voice in this file")?;
+        speaking.speak(&self.gpu, outputs)
     }
 }
 

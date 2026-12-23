@@ -72,7 +72,7 @@ const LOW: &str = "Reasoning effort is set to low. Keep your thinking brief and 
 pub const IMAGE_TOKEN: &str = "<|image_pad|>";
 /// What a video becomes says itself where each image starts and ends.
 const MARKS: Marks =
-    Marks { image: "<|vision_start|><|image_pad|><|vision_end|>", sound: "", video: IMAGE_TOKEN };
+    Marks { image: "<|vision_start|><|image_pad|><|vision_end|>", sound: "", video: IMAGE_TOKEN, speech: "" };
 /// The time in the middle before each pair of frames.
 const FRAMES: Words = Words {
     before: |_, [first, last]| format!("<{:.1} seconds><|vision_start|>", (first + last) / 2.0),

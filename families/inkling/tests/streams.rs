@@ -14,7 +14,7 @@ use monopoly_runtime::{Input, Model, Row};
 const N: usize = 64;
 
 fn row(sampling: &Sampling, stream: usize) -> Row<'_> {
-    Row { stream, sampling, allowed: None, most: usize::MAX }
+    Row { stream, sampling, allowed: None, aloud: None, most: usize::MAX }
 }
 
 fn same(a: &[u32], b: &[u32]) -> usize {

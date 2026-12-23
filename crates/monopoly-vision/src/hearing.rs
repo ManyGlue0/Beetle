@@ -266,6 +266,7 @@ impl SoundReader for Listener {
                 rows: 1,
                 breaks: false,
                 sound: true,
+                codes: Vec::new(),
                 hash: hash.wrapping_add(i as u64),
                 cut: None,
             }

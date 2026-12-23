@@ -1,21 +1,26 @@
 //! `chat`: a conversation in the terminal.
 
 use std::io::{IsTerminal, Write};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Result, ensure};
 use monopoly_core::chat::{Effort, Event, Media, MediaFile, Message, Role};
 use monopoly_core::{Sampling, Tokenizer};
-use monopoly_runtime::{ChatFormat, Engine, Film, Image, ImageReader, Input, Sound};
+use monopoly_runtime::{
+    Aloud, Answer, ChatFormat, Engine, Film, Image, ImageReader, Input, SPEECH_RATE, Sound, Tone,
+};
 
 use crate::generate::generate;
+use crate::speech::{Player, write_wav};
 
 const HELP: &str = "/new starts another conversation, /exit leaves, Ctrl+C stops an answer. End a line with \\ to go \
                     on in the next one.";
 const IMAGE_HELP: &str = "/image FILE shows the model an image with your next message.";
 const VIDEO_HELP: &str = "/video FILE shows the model a video with your next message.";
 const SOUND_HELP: &str = "/audio FILE plays the model a sound with your next message.";
+const SPEECH_HELP: &str = "/save FILE writes the last answer as it was spoken to a WAV file.";
 
 static ANSWERING: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -33,6 +38,9 @@ pub struct Chat<'a> {
     pub media: Vec<MediaFile>,
     /// The last answer was stopped in a part that has to be closed.
     pub open: bool,
+    /// How answers are spoken, if they are, and what the last one sounded like.
+    pub tone: Option<Tone>,
+    pub said: Vec<f32>,
 }
 
 impl Chat<'_> {
@@ -54,6 +62,7 @@ impl Chat<'_> {
                 command if command.starts_with("/image ") => self.add(&command["/image ".len()..], Media::Image),
                 command if command.starts_with("/audio ") => self.add(&command["/audio ".len()..], Media::Sound),
                 command if command.starts_with("/video ") => self.add(&command["/video ".len()..], Media::Video),
+                command if command.starts_with("/save ") => self.save(command["/save ".len()..].trim()),
                 command if command.starts_with('/') && !command.contains(char::is_whitespace) => self.help(),
                 text => self.answer(text)?,
             }
@@ -79,6 +88,17 @@ impl Chat<'_> {
         if self.format.sounds().is_some() {
             eprintln!("{SOUND_HELP}");
         }
+        if self.tone.is_some() {
+            eprintln!("{SPEECH_HELP}");
+        }
+    }
+
+    fn save(&self, path: &str) {
+        if self.said.is_empty() {
+            eprintln!("Nothing has been said yet. Start with --voice to hear the answers.");
+        } else if let Err(e) = write_wav(Path::new(path.trim_matches('"')), &self.said) {
+            eprintln!("{e:#}");
+        }
     }
 
     /// Take a file that is shown or played to the model with the next message.
@@ -100,6 +120,7 @@ impl Chat<'_> {
             match kind {
                 Media::Image => drop(Image::decode(&file)?),
                 Media::Sound => drop(Sound::decode(&file)?),
+                Media::Speech => unreachable!("answers are not read from files"),
                 Media::Video => {
                     ensure!(readers.images.is_some_and(ImageReader::films), "this model does not take videos");
                     drop(Film::open(file.clone())?);
@@ -122,6 +143,10 @@ impl Chat<'_> {
         } else {
             self.format.next_turn(&[user], self.effort, self.open)
         };
+        let mut next = next;
+        if let (Some(_), Some(speaker)) = (self.tone, self.format.speaker()) {
+            speaker.open(&mut next);
+        }
         let next = Input::read(&next, self.tokenizer, self.format.readers())?;
         let left = self.model.context().saturating_sub(self.read.len());
         if next.len() >= left {
@@ -143,11 +168,21 @@ impl Chat<'_> {
         let mut printer = Printer::new();
         let mut ended = false;
         let mut sampling = self.sampling.clone();
+        let player = self.tone.map(|_| Player::start()).transpose()?;
+        let aloud = self.tone.map(Aloud::WithText);
+        self.said.clear();
         let done = loop {
-            let (mut answer, mut opened) = (Vec::new(), false);
-            let done = generate(self.model, &self.read, &sampling, usize::MAX, &mut |token| {
+            let (mut answer, mut opened) = (Answer::default(), false);
+            let said = &mut self.said;
+            let done = generate(self.model, &self.read, &sampling, aloud, usize::MAX, &mut |token, spoken| {
                 if STOP.load(Ordering::SeqCst) {
                     return Ok(false);
+                }
+                if !spoken.codes.is_empty() {
+                    player.iter().for_each(|player| player.play(&spoken.samples));
+                    said.extend(&spoken.samples);
+                    answer.speak(token, &spoken.codes);
+                    return Ok(true);
                 }
                 for event in parser.push(token) {
                     ended |= event == Event::End;
@@ -155,12 +190,12 @@ impl Chat<'_> {
                 }
                 // the next turn starts with the end of this one
                 if !ended {
-                    answer.push(token);
+                    answer.write(token);
                 }
                 opened = self.effort == Effort::Off && parser.thinking();
                 Ok(!ended && !opened)
             })?;
-            self.read.extend(answer.into());
+            self.read.extend(answer.input());
             let markers = self.format.markers();
             let close = markers.closing(false);
             if !opened || self.read.len() + close.len() >= self.model.context() {
@@ -188,7 +223,14 @@ impl Chat<'_> {
             () if used >= context => "; the context is full, /new starts another conversation",
             () => "; stopped",
         };
-        eprintln!("[{} tokens, {speed:.digits$} tok/s, {used} of {context} used{why}]\n", done.tokens);
+        let heard = match self.said.len() as f64 / f64::from(SPEECH_RATE) {
+            0.0 => String::new(),
+            seconds => format!(", {seconds:.1} s of speech"),
+        };
+        eprintln!("[{} tokens, {speed:.digits$} tok/s, {used} of {context} used{heard}{why}]\n", done.tokens);
+        if let Some(player) = player {
+            player.finish(|| STOP.load(Ordering::SeqCst))?;
+        }
         self.model.remember()
     }
 }

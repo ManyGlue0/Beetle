@@ -13,6 +13,7 @@ use crate::draft::Drafter;
 use crate::load::{Loader, Trunk};
 use crate::pass::{After, Pass};
 use crate::plan::Options;
+use crate::speech::SpeechTokens;
 use crate::state::State;
 
 /// The numbers of a model, from the metadata of its file.
@@ -140,6 +141,9 @@ pub trait Network: Sized + 'static {
 
     /// The same for a part of a sound.
     const SOUND: &[&str] = &[];
+
+    /// How the family speaks, if it does.
+    const SPEECH: Option<SpeechTokens> = None;
 
     /// The first GPU, with every kernel the family uses.
     fn gpu(limits: Limits) -> Result<Gpu> {

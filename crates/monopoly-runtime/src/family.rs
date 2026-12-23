@@ -171,4 +171,10 @@ pub trait ImageEncoder {
 
     /// The embeddings of the tokens of an image or a part of a sound, one after the other.
     fn encode(&self, image: &Prepared) -> Result<Vec<f32>>;
+
+    /// The codes and samples of speech from a model's outputs, for comparisons: the most likely codes, chosen in the
+    /// order of the codebooks turned by one more for each frame.
+    fn speak(&self, _outputs: &[f32]) -> Result<(Vec<u16>, Vec<f32>)> {
+        bail!("there is no voice in this file")
+    }
 }

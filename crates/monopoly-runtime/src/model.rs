@@ -3,7 +3,7 @@
 use anyhow::{Result, bail};
 use monopoly_core::Sampling;
 
-use crate::{Input, Reading, Scores};
+use crate::{Aloud, Input, Reading, Scores, Spoken};
 
 /// A stream that writes, and how its next tokens are chosen.
 #[derive(Clone, Copy, Debug)]
@@ -12,6 +12,9 @@ pub struct Row<'a> {
     pub sampling: &'a Sampling,
     /// The only tokens allowed next, a bit each.
     pub allowed: Option<&'a [u32]>,
+    /// The answer is to be spoken. This counts when the prompt is read; the tokens of moments of speech only say that
+    /// there is something new for `Model::spoken`.
+    pub aloud: Option<Aloud>,
     /// Tokens still wanted, at least 1.
     pub most: usize,
 }
@@ -70,6 +73,11 @@ pub trait Model {
     /// (`ChatFormat::decisions`). The first stream is used for it.
     fn decide(&mut self, _readings: &[Reading]) -> Result<Scores> {
         bail!("this model writes, it does not answer questions by itself")
+    }
+
+    /// What a stream has said since this was last asked.
+    fn spoken(&mut self, _stream: usize) -> Spoken {
+        Spoken::default()
     }
 
     /// How drafting went on a stream since this was last asked.

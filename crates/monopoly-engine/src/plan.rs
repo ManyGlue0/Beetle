@@ -194,11 +194,13 @@ fn plan_with<N: Network>(model: &Header, cfg: &N::Config, options: &Options, fre
     let plan = |taken: usize| footprint.plan(&wishes, Free { vram: vram.saturating_sub(taken), ..free });
     let Some(path) = &options.images else { return plan(0) };
 
-    let Needs { weights, scratch, visiting } = Needs::of_senses(path, !N::IMAGE.is_empty(), !N::SOUND.is_empty())?;
+    let (sight, sound) = (!N::IMAGE.is_empty(), !N::SOUND.is_empty());
+    let Needs { weights, scratch, visiting, voice } = Needs::of_senses(path, sight, sound, N::SPEECH.is_some())?;
     // it takes the room of the scratch for chunks
     let scratch = |weights: usize| (scratch + weights).saturating_sub(Scratch::bytes(cfg, &shape, None, SMALL_CHUNK));
     let with = |taken: usize| plan(taken).map(|plan| Plan { rest: plan.rest + taken, ..plan });
-    let (beside, without) = (with(weights + scratch(0)), with(scratch(visiting)));
+    // the voice always stays in VRAM
+    let (beside, without) = (with(voice + weights + scratch(0)), with(voice + scratch(visiting)));
     let as_good = |a: &Plan, b: &Plan| {
         let kind = |p: &Plan| (p.head, p.chunk, p.count(Place::Cpu));
         // experts from the disk have more use for the VRAM

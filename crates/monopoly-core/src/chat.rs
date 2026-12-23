@@ -49,6 +49,8 @@ pub enum Media {
     Image,
     Sound,
     Video,
+    /// An answer that was spoken, as `monopoly_runtime::Answer` writes it.
+    Speech,
 }
 
 /// What stands for each kind of file in a prompt, with one token that its own take the place of. Nothing for a kind
@@ -58,6 +60,7 @@ pub struct Marks {
     pub image: &'static str,
     pub sound: &'static str,
     pub video: &'static str,
+    pub speech: &'static str,
 }
 
 impl Marks {
@@ -66,6 +69,7 @@ impl Marks {
             Media::Image => self.image,
             Media::Sound => self.sound,
             Media::Video => self.video,
+            Media::Speech => self.speech,
         }
     }
 }
@@ -407,7 +411,7 @@ mod tests {
             let m = m.unwrap();
             assert_eq!(m.media, [MediaFile { at: 0, kind, data: b"abc"[..].into() }]);
             let mut p = Prompt::default();
-            p.content_with(&m, Marks { image: "<image>", sound: "<sound>", video: "<video>" });
+            p.content_with(&m, Marks { image: "<image>", sound: "<sound>", video: "<video>", speech: "" });
             assert_eq!(p.text, if kind == Media::Video { "<video>b" } else { "<sound>b" });
         }
     }

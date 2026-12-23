@@ -294,7 +294,7 @@ fn check(name: &'static str, home: Home, seconds: &[f32]) {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("small-{name}-{home:?}.gguf"));
     tiny::write_hearing(&path, name, WIDTH).unwrap();
     let gpu = Gpu::new(0, monopoly_vision::kernels(), Limits::default()).unwrap();
-    let tokens = Placeholders { image: Some(1), sound: Some(2) };
+    let tokens = Placeholders { image: Some(1), sound: Some(2), speech: None };
     let senses = Senses::load(&gpu, &path, tokens, WIDTH, home).unwrap();
     let reader = senses.readers().sounds.unwrap();
     assert!(senses.vision.is_none() && reader.placeholder() == 2);
@@ -350,7 +350,7 @@ fn parts() {
     ] {
         let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("parts-{name}.gguf"));
         tiny::write_hearing(&path, name, WIDTH).unwrap();
-        let tokens = Placeholders { image: None, sound: Some(2) };
+        let tokens = Placeholders { image: None, sound: Some(2), speech: None };
         let senses = Senses::load(&gpu, &path, tokens, WIDTH, Home::Vram).unwrap();
         let sound = Sound { samples: vec![0.1; seconds * Sound::RATE] };
         let parts = senses.readers().sounds.unwrap().parts(&sound);
@@ -365,7 +365,7 @@ fn pieces() {
     let gpu = Gpu::new(0, monopoly_vision::kernels(), Limits::default()).unwrap();
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("pieces.gguf");
     tiny::write_hearing(&path, "lfm3a", WIDTH).unwrap();
-    let tokens = Placeholders { image: None, sound: Some(2) };
+    let tokens = Placeholders { image: None, sound: Some(2), speech: None };
     let senses = Senses::load(&gpu, &path, tokens, WIDTH, Home::Vram).unwrap();
     let samples = (0..2 * Sound::RATE).map(|i| (i as f32 * 0.03).sin()).collect();
     let whole = Arc::new(senses.readers().sounds.unwrap().parts(&Sound { samples }).remove(0));

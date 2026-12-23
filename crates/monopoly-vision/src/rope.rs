@@ -36,7 +36,8 @@ mod tests {
     #[test]
     fn places_of_images() {
         assert_eq!(rope_places(&[]), [0; 4]);
-        let span = |first, columns, rows| Span { first, columns, rows, breaks: false, sound: false, hash: 0 };
+        let (breaks, sound, spoken, hash) = (false, false, false, 0);
+        let span = |first, columns, rows| Span { first, columns, rows, breaks, sound, spoken, hash };
         // text at 0 and 1, 3 x 2 tokens from 2 on, text at 5, 1 x 2 tokens from 6 on; then text from 8 on
         let places = rope_places(&[span(2, 3, 2), span(9, 1, 2)]);
         assert_eq!(places[..4], [3, 11, 0, 0]);

@@ -33,7 +33,7 @@ pub struct Hears {
 
 impl Hears {
     fn readers(&self) -> Readers<'_> {
-        Readers { images: self.images.as_deref(), sounds: self.sounds.as_deref() }
+        Readers { images: self.images.as_deref(), sounds: self.sounds.as_deref(), speech: None }
     }
 }
 

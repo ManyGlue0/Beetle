@@ -44,7 +44,7 @@ impl<N: Network> Engine<N> {
     fn read_in_order(&mut self, r: &Reading) -> Result<Vec<Vec<f32>>> {
         let one = r.slots.len() == 1 && r.ends.len() == 1 && r.slots[0].at + 1 == r.prompt.len();
         ensure!(one, "this model takes one question at a time and answers at its end");
-        let row = Row { stream: 0, sampling: &Sampling::GREEDY, allowed: None, most: 1 };
+        let row = Row { stream: 0, sampling: &Sampling::GREEDY, allowed: None, aloud: None, most: 1 };
         let mut begin = |prompt: &Input, keep: bool| -> Result<()> {
             self.begin(row, prompt, keep, &mut |_| true)?.context("the prompt was not read")?;
             Ok(())

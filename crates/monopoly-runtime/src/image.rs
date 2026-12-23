@@ -9,7 +9,7 @@ use image::ImageReader as FileReader;
 use monopoly_core::Tokenizer;
 use monopoly_core::chat::{Media, MediaFile, Prompt};
 
-use crate::{Film, Sound, SoundReader};
+use crate::{Answer, Film, Sound, SoundReader};
 
 /// Most pixels of an image that is taken.
 const PIXELS: usize = 64 << 20;
@@ -146,6 +146,8 @@ pub struct Prepared {
     pub breaks: bool,
     /// It is a part of a sound: `width` rows of `height` values that follow each other, which become `columns` tokens.
     pub sound: bool,
+    /// It is speech of the model: the codes of `columns` frames, one after the other. It counts as a sound too.
+    pub codes: Vec<u16>,
     /// The same for images that give the same tokens.
     pub hash: u64,
     /// It is only some of the tokens of another one, which has the pixels.
@@ -208,16 +210,20 @@ pub struct Parts {
 const NO_IMAGES: &str = "for images the model has to be loaded with its image encoder (--images)";
 const NO_SOUNDS: &str = "for sounds a model is needed that can hear, loaded with its encoder (--images)";
 
+const NO_SPEECH: &str = "for speech a model is needed that can speak, loaded with its voice (--images)";
+
 /// How a model takes images and videos, and sounds, if it does.
 #[derive(Clone, Copy, Default)]
 pub struct Readers<'a> {
     pub images: Option<&'a dyn ImageReader>,
     pub sounds: Option<&'a dyn SoundReader>,
+    /// The token that stands for a moment of the model's own speech.
+    pub speech: Option<u32>,
 }
 
 impl<'a, R: ImageReader> From<Option<&'a R>> for Readers<'a> {
     fn from(images: Option<&'a R>) -> Self {
-        Self { images: images.map(|reader| reader as _), sounds: None }
+        Self { images: images.map(|reader| reader as _), ..Self::default() }
     }
 }
 
@@ -238,6 +244,8 @@ pub struct Span {
     pub rows: usize,
     pub breaks: bool,
     pub sound: bool,
+    /// The sound is the model's own speech.
+    pub spoken: bool,
     pub hash: u64,
 }
 
@@ -303,6 +311,9 @@ impl Input {
         }
         let prepare = |file: &MediaFile| -> Result<(u32, Parts)> {
             let mut parts = Parts::default();
+            if file.kind == Media::Speech {
+                return Ok((readers.speech.context(NO_SPEECH)?, Answer::from_bytes(&file.data)?.parts()));
+            }
             if file.kind == Media::Sound {
                 let reader = readers.sounds.context(NO_SOUNDS)?;
                 let sound = reader.parts(&Sound::decode(&file.data)?);
@@ -333,7 +344,8 @@ impl Input {
             for (before, image) in parts.parts {
                 input.tokens.extend(before);
                 let first = input.tokens.len();
-                let token = if image.sound { sounds.unwrap_or(placeholder) } else { placeholder };
+                let heard = image.sound && image.codes.is_empty();
+                let token = if heard { sounds.unwrap_or(placeholder) } else { placeholder };
                 input.tokens.resize(first + image.tokens(), token);
                 input.images.push(Placed { first, image: Arc::new(image) });
             }
@@ -364,6 +376,7 @@ impl Input {
             rows: image.rows,
             breaks: image.breaks,
             sound: image.sound,
+            spoken: !image.codes.is_empty(),
             hash: image.hash,
         })
     }
@@ -379,9 +392,10 @@ impl Input {
     pub fn check_images(&self, readers: Readers) -> Result<()> {
         let mut end = 0;
         for image in self.spans() {
-            let placeholder = match image.sound {
-                true => readers.sounds.context(NO_SOUNDS)?.placeholder(),
-                false => readers.images.context(NO_IMAGES)?.placeholder(),
+            let placeholder = match (image.sound, image.spoken) {
+                (_, true) => readers.speech.context(NO_SPEECH)?,
+                (true, _) => readers.sounds.context(NO_SOUNDS)?.placeholder(),
+                (false, _) => readers.images.context(NO_IMAGES)?.placeholder(),
             };
             let tokens = self.tokens.get(image.first..image.end());
             let placeholders = |tokens: &[u32]| tokens.iter().all(|&t| t == placeholder);

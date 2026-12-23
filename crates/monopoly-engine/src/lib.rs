@@ -13,6 +13,7 @@ mod network;
 mod offload;
 mod pass;
 mod plan;
+mod speech;
 mod state;
 mod stream;
 
@@ -30,6 +31,7 @@ pub use network::{Config, DrafterShape, Memory, Network, Rope, Shape};
 pub use offload::{Later, Offload, expert_names};
 pub use pass::{After, Pass, Tokens};
 pub use plan::{Options, plan};
+pub use speech::SpeechTokens;
 pub use state::{Kept, Rooms, Scratch, Slots, State};
 
 /// Most streams, and the tokens a short pass has room for at least.

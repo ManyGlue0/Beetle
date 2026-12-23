@@ -37,6 +37,7 @@ pub(crate) const MARKS: Marks = Marks {
     image: "<|image_start|><|patch|><|image_end|>",
     sound: "",
     video: "<|vid_start|><|patch|><|vid_end|>",
+    speech: "",
 };
 /// The time of the first one before each pair of frames.
 const FRAMES: Words = Words {

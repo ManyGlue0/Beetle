@@ -1,5 +1,5 @@
-//! An HTTP server with the OpenAI API: `/v1/chat/completions`, `/v1/completions`, `/v1/models` and `/health`, and
-//! for models that answer questions instead of writing the System One API: `/v1/systemone`.
+//! An HTTP server with the OpenAI API: `/v1/chat/completions`, `/v1/completions`, `/v1/audio/speech`, `/v1/models`
+//! and `/health`, and for models that answer questions instead of writing the System One API: `/v1/systemone`.
 //!
 //! It answers this machine without a key and other machines only with one, unless told otherwise.
 
@@ -7,6 +7,7 @@ mod answer;
 mod constraint;
 mod request;
 mod reply;
+mod speech;
 mod worker;
 
 use std::net::{IpAddr, TcpListener};
@@ -75,6 +76,7 @@ struct Service {
     /// Tokens of context per request.
     context: usize,
     grammars: OnceLock<Result<Grammars>>,
+    memory: Arc<speech::Memory>,
     jobs: Sender<Job>,
     places: Arc<Semaphore>,
     bodies: Semaphore,
@@ -94,6 +96,7 @@ impl Service {
             tokenizer,
             context,
             grammars: OnceLock::new(),
+            memory: Arc::default(),
             jobs,
             places: Arc::new(Semaphore::new(REQUESTS)),
             bodies: Semaphore::new(BODIES),
@@ -161,6 +164,7 @@ fn router(service: Arc<Service>) -> Router {
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(|state, headers, body| answer(state, headers, body, true)))
         .route("/v1/completions", post(|state, headers, body| answer(state, headers, body, false)))
+        .route("/v1/audio/speech", post(say))
         .route("/v1/systemone", post(decide))
         .layer(from_fn_with_state(service.clone(), admit))
         .route("/health", get(|| async { Json(json!({"status": "ok"})) }))
@@ -226,14 +230,18 @@ async fn models(State(service): State<Arc<Service>>) -> Json<Value> {
     let films = readers.images.is_some_and(|reader| reader.films());
     let more = [("image", readers.images.is_some()), ("audio", readers.sounds.is_some()), ("video", films)];
     let kinds: Vec<&str> = ["text"].into_iter().chain(more.iter().filter(|m| m.1).map(|m| m.0)).collect();
-    let gives = if service.format.decisions().is_some() { "decisions" } else { "text" };
+    let gives = match () {
+        () if service.format.decisions().is_some() => vec!["decisions"],
+        () if service.format.speaker().is_some() => vec!["text", "audio"],
+        () => vec!["text"],
+    };
     let model = json!({
         "id": service.options.name,
         "object": "model",
         "created": 0,
         "owned_by": "monopoly",
         "context_length": service.context,
-        "architecture": {"input_modalities": kinds, "output_modalities": [gives]},
+        "architecture": {"input_modalities": kinds, "output_modalities": gives},
     });
     Json(json!({"object": "list", "data": [model]}))
 }
@@ -320,6 +328,23 @@ async fn try_decide(service: Arc<Service>, headers: HeaderMap, body: Body) -> Re
     Ok(Json(json!({"model": service.options.name, "answers": answers, "usage": usage})).into_response())
 }
 
+async fn say(State(service): State<Arc<Service>>, headers: HeaderMap, body: Body) -> Response {
+    try_say(service, headers, body).await.unwrap_or_else(|error| error)
+}
+
+async fn try_say(service: Arc<Service>, headers: HeaderMap, body: Body) -> Result<Response, Response> {
+    if service.format.speaker().is_none() {
+        let why = "this model cannot speak, or it was loaded without its voice (--images)";
+        return Err(error(StatusCode::NOT_IMPLEMENTED, why));
+    }
+    let (body, place) = take(&service, &headers, body).await?;
+    let (out, from) = mpsc::unbounded_channel();
+    let shared = service.clone();
+    let (job, form) = prepare(body, move |body| speech::read(&shared, body, out, place)).await?;
+    send(&service, Job::Write(Box::new(job)))?;
+    Ok(speech::send(form, from).await)
+}
+
 async fn try_answer(service: Arc<Service>, headers: HeaderMap, body: Body, chat: bool) -> Result<Response, Response> {
     if service.format.decisions().is_some() {
         return Err(error(StatusCode::NOT_IMPLEMENTED, "this model answers questions, at /v1/systemone"));
@@ -334,6 +359,7 @@ async fn try_answer(service: Arc<Service>, headers: HeaderMap, body: Body, chat:
         id: format!("{}-{:016x}", if chat { "chatcmpl" } else { "cmpl" }, unique()),
         created: SystemTime::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_secs()),
         model: service.options.name.clone(),
+        memory: service.memory.clone(),
     };
     Ok(reply.send(from).await)
 }

@@ -65,7 +65,7 @@ fn read(e: &mut Engine, tokens: &[u32]) {
     assert!(e.prefill(0, tokens, &mut |_| true).unwrap());
 }
 
-const GREEDY: Row = Row { stream: 0, sampling: &Sampling::GREEDY, allowed: None, most: usize::MAX };
+const GREEDY: Row = Row { stream: 0, sampling: &Sampling::GREEDY, allowed: None, aloud: None, most: usize::MAX };
 
 /// `n` tokens after `prompt`, and how many of its tokens did not have to be read.
 fn write(e: &mut Engine, row: Row, prompt: &[u32], n: usize) -> (Vec<u32>, usize) {

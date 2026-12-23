@@ -290,7 +290,7 @@ fn questions_both_ways() {
     let alone = decide(&mut e, &prompt, 1, &ends, &at);
     assert_ne!(alone, scores);
 
-    let row = Row { stream: 0, sampling: &Sampling::GREEDY, allowed: None, most: 1 };
+    let row = Row { stream: 0, sampling: &Sampling::GREEDY, allowed: None, aloud: None, most: 1 };
     assert!(e.begin(row, &input(&prompt), false, &mut |_| true).is_err());
     let slots = vec![Slot { at: 600, labels: [vec![1]].into() }];
     let long = Reading { prompt: input(&text(601, 1, VOCAB)), shared: 1, ends: vec![601], slots };

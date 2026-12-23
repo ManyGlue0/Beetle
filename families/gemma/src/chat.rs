@@ -35,7 +35,7 @@ pub const IMAGE_TOKEN: &str = "<|image|>";
 pub const SOUND_TOKEN: &str = "<|audio|>";
 /// What a video becomes says itself where each image starts and ends.
 const MARKS: Marks =
-    Marks { image: "<|image><|image|><image|>", sound: "<|audio><|audio|><audio|>", video: IMAGE_TOKEN };
+    Marks { image: "<|image><|image|><image|>", sound: "<|audio><|audio|><audio|>", video: IMAGE_TOKEN, speech: "" };
 /// The time in minutes and seconds before each frame.
 const FRAMES: Words = Words { before: |i, [at, _]| before_frame(i, at as usize), after: "<image|>" };
 const THINK: &str = "<|channel>";

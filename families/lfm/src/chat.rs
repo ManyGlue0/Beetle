@@ -27,12 +27,14 @@ use monopoly_core::chat::{Effort, Marks, Message, Prompt, Role, in_call_order, p
 use monopoly_core::{Header, Tokenizer};
 use monopoly_runtime::{
     AnswerParser, CallForm, ChatFormat, Decisions, Film, Image, ImageReader, Markers, Parts, Prepared, SoundReader,
-    TagParser, function_tags, python_calls,
+    Speaker, TagParser, Tone, function_tags, python_calls,
 };
 use monopoly_vision::{Listener, Reader, Tiles, Viewer, Words};
 use serde_json::Value;
 
 use crate::decisions::{self, Hears};
+pub use crate::speech::SPEECH;
+use crate::speech::Voice;
 
 /// What stands for a part of an image: LFM3's token, and the one before, which LFM3 has too.
 pub const IMAGE_TOKENS: [&str; 2] = ["<|image|>", "<image>"];
@@ -104,8 +106,13 @@ impl Style {
         }
     }
 
+    /// What stands for an answer that was spoken.
+    fn speech(self) -> &'static str {
+        SPEECH.moment[usize::from(self.tools != Tools::Tags)]
+    }
+
     fn marks(self) -> Marks {
-        Marks { image: self.image(), sound: self.sound, video: self.image() }
+        Marks { image: self.image(), sound: self.sound, video: self.image(), speech: self.speech() }
     }
 
     /// Whether the prompt opens the reasoning.
@@ -126,6 +133,9 @@ pub struct Chat {
     images: Option<Arc<Images>>,
     sounds: Option<Listener>,
     judge: Option<Box<dyn Decisions>>,
+    voice: Option<Voice>,
+    /// What stands for a moment of speech.
+    moment: Option<u32>,
 }
 
 /// The time in the middle before each pair of frames.
@@ -173,12 +183,14 @@ impl ImageReader for Images {
 }
 
 impl Chat {
-    /// `images` and `sounds`: how the model takes them, if it does.
+    /// `images` and `sounds`: how the model takes them, if it does. `voice`: how its files say it is to sound, if they
+    /// do, for a model that speaks.
     pub fn new(
         model: &Header,
         tokenizer: Arc<Tokenizer>,
         images: Option<Reader>,
         sounds: Option<Listener>,
+        voice: Option<Option<Tone>>,
     ) -> Result<Self> {
         let id = |s: &str| tokenizer.id(s).with_context(|| format!("the tokenizer has no {s}"));
         let style = Style::of(model.str("tokenizer.chat_template").unwrap_or_default(), &tokenizer);
@@ -215,9 +227,11 @@ impl Chat {
         let reader = images.clone().map(|images| images as Arc<dyn ImageReader>);
         let listener = sounds.clone().map(|sounds| Arc::new(sounds) as Arc<dyn SoundReader>);
         let hears = Hears { images: reader, sounds: listener };
-        let bare = Marks { image: IMAGE_TOKENS[1], sound: SOUND_TOKENS[1], video: "" };
+        let bare = Marks { image: IMAGE_TOKENS[1], sound: SOUND_TOKENS[1], video: "", speech: "" };
         let judge = decisions::judge(model, tokenizer.clone(), hears, style.marks(), bare)?;
-        Ok(Self { call_end: id(call_end)?, style, markers, images, sounds, judge, tokenizer })
+        let voice = voice.map(|tone| Voice { style, tone });
+        let moment = SPEECH.moment.iter().find_map(|name| tokenizer.id(name)).filter(|_| voice.is_some());
+        Ok(Self { call_end: id(call_end)?, style, markers, images, sounds, judge, voice, moment, tokenizer })
     }
 }
 
@@ -260,13 +274,21 @@ impl ChatFormat for Chat {
         self.sounds.as_ref().map(|sounds| sounds as _)
     }
 
+    fn speech_token(&self) -> Option<u32> {
+        self.moment
+    }
+
+    fn speaker(&self) -> Option<&dyn Speaker> {
+        self.voice.as_ref().map(|voice| voice as _)
+    }
+
     fn decisions(&self) -> Option<&dyn Decisions> {
         self.judge.as_deref()
     }
 }
 
 /// The prompt for the next answer in a conversation. `tools` are function schemas as the OpenAI API writes them.
-fn prompt(style: Style, messages: &[Message], tools: &[Value], effort: Effort) -> Prompt {
+pub(crate) fn prompt(style: Style, messages: &[Message], tools: &[Value], effort: Effort) -> Prompt {
     let mut p = Prompt::default();
     p.format(START);
     let (system, messages) = match messages {
@@ -282,6 +304,11 @@ fn prompt(style: Style, messages: &[Message], tools: &[Value], effort: Effort) -
     write_messages(&mut p, style, messages);
     start_answer(&mut p, style, effort);
     p
+}
+
+/// Whether an answer starts with a token for what it consists of. LFM3's do.
+pub(crate) fn starts_with_mark(style: Style) -> bool {
+    style.tools == Tools::Tags
 }
 
 /// The prompt that goes on after an answer the model has just written, up to but without its end token. `thinking`: it
@@ -357,7 +384,8 @@ fn write_messages(p: &mut Prompt, style: Style, messages: &[Message]) {
                     p.words(reasoning);
                     p.format(THINK_END);
                 }
-                p.words(&m.text);
+                // text, or an answer that was spoken
+                p.content_with(m, style.marks());
                 write_calls(p, style, m);
             }
         }

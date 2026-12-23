@@ -3,6 +3,7 @@ mod decide;
 mod generate;
 mod models;
 mod npy;
+mod speech;
 mod train;
 
 use std::collections::BTreeMap;
@@ -58,8 +59,30 @@ enum Command {
         /// How long to think before answering: off, low, medium, high or xhigh, as far as the model knows them
         #[arg(long)]
         think: Option<Effort>,
+        /// Hear the answers, from a model that can speak; it can be named whose voice, as for `say`
+        #[arg(long, value_name = "VOICE", num_args = 0..=1, require_equals = true)]
+        voice: Option<Option<String>>,
+        #[command(flatten)]
+        sound: speech::VoiceArgs,
         #[command(flatten)]
         sampling: SamplingArgs,
+    },
+    /// Let a model that can speak read a text aloud
+    Say {
+        #[command(flatten)]
+        load: Load,
+        text: String,
+        /// Write a WAV file instead of playing it
+        #[arg(short, long, value_name = "FILE")]
+        output: Option<PathBuf>,
+        /// Who speaks: female or male; LFM2.5: us-female, us-male, uk-female or uk-male
+        #[arg(long)]
+        voice: Option<String>,
+        #[command(flatten)]
+        sound: speech::VoiceArgs,
+        /// The same seed gives the same speech; random if not given
+        #[arg(long)]
+        seed: Option<u64>,
     },
     /// Ask a model that answers questions instead of writing, such as d1, and get how likely each answer is
     Decide {
@@ -156,7 +179,6 @@ struct SamplingArgs {
 impl SamplingArgs {
     fn get(&self, model: &Header) -> Sampling {
         let recommended = |key: &str| model.f64(&format!("general.sampling.{key}")).ok();
-        let now = || std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_nanos() as u64);
         let temperature = self.temperature.or(recommended("temp").map(|v| v as f32)).unwrap_or(0.0);
         // who asks for the most likely token gets that
         let penalty = recommended("penalty_repeat").filter(|&v| v > 0.0 && temperature > 0.0);
@@ -166,7 +188,7 @@ impl SamplingArgs {
             window: PENALIZED,
             top_p: self.top_p.or(recommended("top_p").map(|v| v as f32)).unwrap_or(1.0),
             top_k: self.top_k.or(recommended("top_k").map(|v| v as u32)).unwrap_or(0),
-            seed: self.seed.unwrap_or_else(now),
+            seed: self.seed.unwrap_or_else(random_seed),
             ..Sampling::GREEDY
         }
     }
@@ -272,7 +294,21 @@ struct Special {
     repeatable: bool,
 }
 
+/// A seed that is another one every time.
+fn random_seed() -> u64 {
+    std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_nanos() as u64)
+}
+
 impl Load {
+    /// The options, with the encoder beside the model if it is `needed` and none is named.
+    fn with_encoder(&self, needed: bool) -> Result<Options> {
+        let mut options = self.options()?;
+        if options.images.is_none() && needed {
+            options.images = Some(encoder_beside(&self.model)?);
+        }
+        Ok(options)
+    }
+
     fn options(&self) -> Result<Options> {
         let special = &self.special;
         let images = match &special.images {
@@ -382,6 +418,14 @@ enum Dev {
         image: PathBuf,
         out: PathBuf,
     },
+    /// Make speech from a model's outputs, a file of floats: the most likely codes, chosen in the order of the
+    /// codebooks turned by one more for each frame. Writes codes.npy and samples.npy
+    Speak {
+        model: PathBuf,
+        encoder: PathBuf,
+        outputs: PathBuf,
+        out: PathBuf,
+    },
     /// Print a text file's token ids as JSON
     Tokenize {
         model: PathBuf,
@@ -400,6 +444,7 @@ impl Command {
         match self {
             Self::Run { load, .. }
             | Self::Chat { load, .. }
+            | Self::Say { load, .. }
             | Self::Decide { load, .. }
             | Self::Serve { load, .. }
             | Self::Bench { load, .. }
@@ -412,6 +457,7 @@ impl Command {
             | Self::Dev(
                 Dev::Render { model, .. }
                 | Dev::Image { model, .. }
+                | Dev::Speak { model, .. }
                 | Dev::Tokenize { model, .. }
                 | Dev::Codecs { model },
             ) => Some(model),
@@ -438,18 +484,29 @@ fn main() -> Result<()> {
             let sampling = sampling.get(engine.file());
             generate::run(&mut *engine, &prompt, n, &sampling)
         }
+        Command::Say { load, text, output, voice, sound, seed } => {
+            let mut engine = generate::load(&load.model, &load.with_encoder(true)?)?;
+            let seed = seed.unwrap_or_else(random_seed);
+            speech::say(&mut *engine, &text, voice.as_deref(), &sound, seed, output.as_deref())
+        }
         Command::Decide { load, questions } => {
-            let mut options = load.options()?;
-            if options.images.is_none() && questions.has_media() {
-                options.images = Some(encoder_beside(&load.model)?);
-            }
+            let options = load.with_encoder(questions.has_media())?;
             decide::decide(&mut *generate::load(&load.model, &options)?, &questions)
         }
-        Command::Chat { load, system, think, sampling } => {
-            let mut engine = generate::load(&load.model, &load.options()?)?;
+        Command::Chat { load, system, think, voice, sound, sampling } => {
+            let mut engine = generate::load(&load.model, &load.with_encoder(voice.is_some())?)?;
             ensure_writes(&*engine)?;
             let (format, tokenizer) = (engine.chat()?, engine.tokenizer().clone());
-            let effort = think.unwrap_or(format.default_effort());
+            let (mut system, mut tone) = (system, None);
+            // it speaks right away
+            let usual = if voice.is_some() { format.closest_effort(Effort::Off) } else { format.default_effort() };
+            let effort = think.unwrap_or(usual);
+            if let Some(voice) = voice {
+                let speaker = speech::speaker(&*format)?;
+                let text = speaker.system(voice.as_deref(), sound.lang.as_deref(), system.as_deref().unwrap_or(""))?;
+                system = Some(text).filter(|text| !text.is_empty());
+                tone = Some(sound.tone(speaker.tones()[1], sampling.seed.unwrap_or_else(random_seed)));
+            }
             let known: Vec<String> = format.efforts().iter().map(Effort::to_string).collect();
             ensure!(format.efforts().contains(&effort), "this model knows no effort but {}", known.join(", "));
             chat::Chat {
@@ -462,6 +519,8 @@ fn main() -> Result<()> {
                 read: Input::default(),
                 media: Vec::new(),
                 open: false,
+                tone,
+                said: Vec::new(),
             }
             .run()
         }
@@ -687,6 +746,18 @@ fn dev(command: Dev) -> Result<()> {
             }
             std::fs::create_dir_all(&out)?;
             npy::write(&out.join("img_embd.npy"), "<f4", &[tokens, values.len() / tokens], &values)?;
+        }
+        Dev::Speak { model, encoder, outputs, out } => {
+            let model = Header::read_part(model)?;
+            let encoder = monopoly_families::of(&model)?.image_encoder(&model, &encoder)?;
+            let values = std::fs::read(outputs)?;
+            let values = values.chunks_exact(4).map(|v| f32::from_le_bytes([v[0], v[1], v[2], v[3]]));
+            let start = Instant::now();
+            let (codes, samples) = encoder.speak(&values.collect::<Vec<_>>())?;
+            println!("{} samples in {:.1} ms", samples.len(), start.elapsed().as_secs_f64() * 1e3);
+            std::fs::create_dir_all(&out)?;
+            npy::write(&out.join("codes.npy"), "<u2", &[codes.len()], &codes)?;
+            npy::write(&out.join("samples.npy"), "<f4", &[samples.len()], &samples)?;
         }
         Dev::Tokenize { model, text, special } => {
             // the first file of a split model is enough

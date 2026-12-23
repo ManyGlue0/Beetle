@@ -5,6 +5,7 @@ pub mod config;
 mod decisions;
 mod family;
 pub mod model;
+mod speech;
 
 pub use family::Lfm;
 pub use monopoly_engine::Options;

@@ -12,6 +12,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::Service;
 use crate::answer::{Answer, LoopGuard, Out, Reader};
 use crate::constraint::{Constraint, Grammars};
+use crate::speech::{self, Format};
 use crate::worker::Writing;
 
 /// How the client wants its answer.
@@ -21,27 +22,29 @@ pub struct Form {
     pub stream: bool,
     /// Tell what it took at the end of a stream too.
     pub usage: bool,
+    /// The answer is spoken too, in this format.
+    pub speech: Option<Format>,
 }
 
 /// Tokens of a completion if the request does not say, as in the OpenAI API.
 const COMPLETION: usize = 16;
 
 /// A field that is there and not null.
-fn field<'a>(body: &'a Value, key: &str) -> Option<&'a Value> {
+pub fn field<'a>(body: &'a Value, key: &str) -> Option<&'a Value> {
     body.get(key).filter(|v| !v.is_null())
 }
 
-fn number(body: &Value, key: &str) -> Result<Option<f32>> {
+pub fn number(body: &Value, key: &str) -> Result<Option<f32>> {
     let value = |v: &Value| v.as_f64().map(|v| v as f32).filter(|v| v.is_finite());
     field(body, key).map(|v| value(v).with_context(|| format!("{key} is not a number"))).transpose()
 }
 
-fn count(body: &Value, key: &str) -> Result<Option<usize>> {
+pub fn count(body: &Value, key: &str) -> Result<Option<usize>> {
     let value = |v: &Value| v.as_u64().map(|v| v as usize);
     field(body, key).map(|v| value(v).with_context(|| format!("{key} is not a whole number"))).transpose()
 }
 
-fn flag(body: &Value, key: &str) -> Result<Option<bool>> {
+pub fn flag(body: &Value, key: &str) -> Result<Option<bool>> {
     field(body, key).map(|v| v.as_bool().with_context(|| format!("{key} is neither true nor false"))).transpose()
 }
 
@@ -179,14 +182,33 @@ pub fn read(
     let (options, format) = (&service.options, &service.format);
     let (markers, n_vocab) = (format.markers(), service.tokenizer.n_vocab());
     let (mut constraint, mut budget, mut guard, mut free) = (None, None, None, false);
+    let (mut aloud, mut record) = (None, None);
+    let wish = if chat { speech::wish(body)? } else { None };
+    let sampling = sampling(body, &options.sampling, options.seed)?;
     let (prompt, reader) = if chat {
-        let messages = list(body, "messages")?.iter().map(Message::from_json).collect::<Result<Vec<_>>>()?;
+        let can_speak = format.speaker().is_some();
+        let read = |json: &Value| {
+            let mut message = Message::from_json(json)?;
+            service.memory.recall(json, &mut message, can_speak)?;
+            Ok(message)
+        };
+        let mut messages = list(body, "messages")?.iter().map(read).collect::<Result<Vec<_>>>()?;
         ensure!(!messages.is_empty(), "no messages");
         let (tools, must_call) = tools(body)?;
-        let effort = effort(body)?.map_or(format.default_effort(), |e| format.closest_effort(e));
+        if let Some(wish) = &wish {
+            wish.tell(service, &mut messages)?;
+        }
+        // a voice does not keep anybody waiting
+        let usual = if wish.is_some() { format.closest_effort(Effort::Off) } else { format.default_effort() };
+        let effort = effort(body)?.map_or(usual, |e| format.closest_effort(e));
         let thinking = effort != Effort::Off;
         let schema = schema(body)?;
-        let text = format.prompt(&messages, &tools, effort)?;
+        let mut text = format.prompt(&messages, &tools, effort)?;
+        if let Some(wish) = &wish {
+            ensure!(schema.is_none() && !must_call, "an answer in a certain form cannot be spoken");
+            let (how, opening) = wish.open(service, &mut text, sampling.seed)?;
+            (aloud, record) = (Some(how), Some(opening));
+        }
         let opened = format.opened(&text);
         let markers = &Markers { may_think: markers.may_think && !opened, ..markers.clone() };
         free = schema.is_some() || !tools.is_empty();
@@ -221,30 +243,17 @@ pub fn read(
     ensure!(most != Some(0), "max_tokens must be at least 1");
     let most = most.unwrap_or(if chat { room } else { COMPLETION }).min(room);
 
-    let answer = Answer {
-        out,
-        reader,
-        constraint,
-        most,
-        tokens: 0,
-        budget,
-        thought: 0,
-        guard,
-        looped: false,
-        closed: false,
-        stop: stop(body)?,
-        held: String::new(),
-        called: false,
-        free,
-        finish: None,
-    };
+    let stop = stop(body)?;
+    let answer = Answer { constraint, budget, guard, stop, free, record, ..Answer::new(out, reader, most) };
     let form = Form {
         chat,
         stream: flag(body, "stream")?.unwrap_or(false),
         usage: flag(&body["stream_options"], "include_usage")?.unwrap_or(false),
+        speech: wish.map(|wish| wish.format),
     };
-    let sampling = sampling(body, &options.sampling, options.seed)?;
-    Ok((Writing { prompt, sampling, answer, _place: place }, form))
+    let flows = form.speech.is_none_or(|format| !form.stream || format.flows());
+    ensure!(flows, "in a stream speech can only be pcm16 or wav");
+    Ok((Writing { prompt, sampling, aloud, answer, _place: place }, form))
 }
 
 #[cfg(test)]

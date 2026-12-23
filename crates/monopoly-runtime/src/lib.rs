@@ -12,6 +12,7 @@ mod pace;
 mod plan;
 mod rarity;
 mod sound;
+mod speech;
 mod tags;
 mod train;
 mod video;
@@ -26,6 +27,9 @@ pub use pace::Pace;
 pub use plan::{Footprint, Free, Place, Plan, SPARE_RAM, Wishes};
 pub use rarity::Rarity;
 pub use sound::{Sound, SoundReader};
+pub use speech::{
+    Aloud, Answer, SPEECH_RATE, Speaker, Spoken, Tone, encode_speech, pcm16, speech_hash, wav_header,
+};
 pub use tags::{CallForm, ParameterTypes, TagParser, parameter_types, parse_value};
 pub use train::{Adapter, Pair, Sequence, Trainer};
 pub use video::Film;

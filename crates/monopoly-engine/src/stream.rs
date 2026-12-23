@@ -13,13 +13,15 @@ use monopoly_core::sampling::sample_allowed;
 use monopoly_core::{Gguf, Tokenizer};
 use monopoly_core::gib;
 use monopoly_cuda::{DevBuf, Gpu};
-use monopoly_runtime::{Begun, ChatFormat, Drafted, Input, Model, Pace, Rarity, Reading, Row, Scores, Span};
+use monopoly_runtime::{Begun, ChatFormat, Drafted, Input, Model, Pace, Rarity, Reading, Row, Scores, Span, Spoken};
 use monopoly_store::Buffered;
+use monopoly_vision::Mouth;
 
 use crate::draft::PassRows;
 use crate::engine::{Engine, Work};
 use crate::network::{Config, Network};
 use crate::pass::Tokens;
+use crate::speech::{Talk, add_moment};
 
 /// How far from the end of a prompt the reasoning can start: what an answer without any begins with is longer.
 const START: usize = 8;
@@ -39,6 +41,10 @@ pub struct Stream {
     /// The copy to come back to, and how many of the tokens it is after; 0: none.
     copy: Option<DevBuf>,
     copied: usize,
+    /// What it speaks with, once it has.
+    pub(crate) mouth: Option<Mouth>,
+    /// The answer is spoken.
+    pub(crate) talk: Option<Talk>,
     pub drafted: Drafted,
     pub rarity: Rarity,
     pub pace: Pace,
@@ -48,6 +54,11 @@ impl Stream {
     pub fn add(&mut self, tokens: &[u32]) {
         self.tokens.extend_from_slice(tokens);
         self.written = self.written.max(self.tokens.len());
+    }
+
+    /// A moment of speech with these codes is read next.
+    pub(crate) fn hear(&mut self, codes: &[u16]) {
+        add_moment(&mut self.images, self.tokens.len(), codes);
     }
 }
 
@@ -67,10 +78,10 @@ impl<N: Network> Engine<N> {
     }
 
     /// The pieces a copy consists of: what later tokens overwrite, and the logits after the last token with the best
-    /// one.
+    /// one and what they are made from.
     fn copied(&self, stream: usize) -> Vec<(u64, usize)> {
         let mut pieces = self.state.overwritten(stream);
-        pieces.extend([&self.logits, &self.next].map(|b| (b.ptr, b.bytes)));
+        pieces.extend([&self.logits, &self.next].into_iter().chain(&self.hidden).map(|b| (b.ptr, b.bytes)));
         pieces
     }
 
@@ -187,7 +198,8 @@ impl<N: Network> Engine<N> {
                 }
             }
         }
-        let token = self.choose(s, row.sampling, row.allowed)?;
+        self.begin_speech(&row)?;
+        let token = self.next_of(&row)?;
         let stream = &mut self.streams[s];
         stream.next = Some(token);
         stream.rarity = Rarity::of(&stream.tokens, self.shape.vocab);
@@ -305,18 +317,27 @@ impl<N: Network> Model for Engine<N> {
             if rows.is_empty() {
                 return Ok(());
             }
+            // those that speak go one after the other
+            let speaks = |i: &usize| self.streams[rows[*i].stream].talk.is_some();
+            let (aloud, others): (Vec<usize>, Vec<usize>) = (0..rows.len()).partition(speaks);
+            if !aloud.is_empty() {
+                for i in aloud {
+                    self.decode(&rows[i..=i], &mut |_, token| each(i, token))?;
+                }
+                let rows: Vec<Row> = others.iter().map(|&i| rows[i]).collect();
+                return self.decode(&rows, &mut |i, token| each(others[i], token));
+            }
             if !self.drafts_pay(rows) {
                 return self.step_together(rows, each);
             }
             let mut rows = rows.iter().enumerate();
             return rows.try_for_each(|(i, row)| self.step_drafted(row, false, &mut |token| each(i, token)));
         };
-        if self.can_draft(row) {
+        if self.streams[row.stream].talk.is_none() && self.can_draft(row) {
             return self.step_drafted(row, true, &mut |token| each(0, token));
         }
-        let next = self.streams[row.stream].next.take().expect("checked above");
-        self.step(row.stream, next)?;
-        let token = self.choose(row.stream, row.sampling, row.allowed)?;
+        self.read_next(row.stream)?;
+        let token = self.next_of(row)?;
         let stream = &mut self.streams[row.stream];
         stream.next = Some(token);
         stream.rarity.add(token);
@@ -326,6 +347,10 @@ impl<N: Network> Model for Engine<N> {
 
     fn decide(&mut self, readings: &[Reading]) -> Result<Scores> {
         self.decide_all(readings)
+    }
+
+    fn spoken(&mut self, stream: usize) -> Spoken {
+        self.take_spoken(stream)
     }
 
     fn drafted(&mut self, stream: usize) -> Drafted {
@@ -357,6 +382,7 @@ impl<N: Network> monopoly_runtime::Engine for Engine<N> {
     fn summary(&self) -> String {
         let adapter = self.adapted_by().map_or(String::new(), |name| format!(", adapted by {name}"));
         let readers = self.readers();
+        let speaks = if self.marks.is_some() { ", speaks" } else { "" };
         let images = match (readers.images.is_some(), readers.sounds.is_some()) {
             (true, true) => ", takes images and sound",
             (true, false) => ", takes images",
@@ -372,7 +398,7 @@ impl<N: Network> monopoly_runtime::Engine for Engine<N> {
             let [vram, ram] = disk.store().capacity().map(|(_, bytes)| gib(bytes));
             format!(", {vram:.1} GiB of the experts in VRAM and {ram:.1} GiB in RAM")
         });
-        format!("{} KV cache{on_cpu}{on_disk}{adapter}{images}", self.state.kv)
+        format!("{} KV cache{on_cpu}{on_disk}{adapter}{images}{speaks}", self.state.kv)
     }
 
     fn report(&mut self) -> Option<String> {

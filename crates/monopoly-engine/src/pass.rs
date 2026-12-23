@@ -36,6 +36,8 @@ pub struct Pass<'a, N> {
     pub rows: Tokens<'a>,
     /// Of the norms.
     pub eps: f32,
+    /// The embedding of the only token, if it is not that in `b.tokens`; or 0.
+    pub row: u64,
     /// The images of the stream; only those among the tokens matter.
     pub images: &'a [ImageRows],
     /// The layers whose feed-forward blocks stay in RAM.
@@ -128,6 +130,9 @@ impl<N: Network> Pass<'_, N> {
     pub fn embed(&self) -> Result<()> {
         let (b, trunk) = (self.b, self.net.trunk());
         let d = trunk.output.k;
+        if self.row != 0 {
+            return self.gpu.copy(b.h.ptr, self.row, d * size_of::<f32>());
+        }
         ops::gather_rows(self.gpu, trunk.embeddings(), b.tokens.ptr, self.t, b.h.ptr)?;
         if let Embed::Scale(scale) = trunk.embed {
             let n = self.t * d;

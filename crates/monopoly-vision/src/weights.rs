@@ -49,6 +49,14 @@ impl<T> Part<T> {
         }
     }
 
+    /// The same address for a part that is in VRAM.
+    pub fn at(&self) -> u64 {
+        match &self.memory {
+            Memory::Vram(buf) => buf.ptr,
+            Memory::Ram(_) => unreachable!("the part takes turns with others"),
+        }
+    }
+
     /// The address on the GPU that the places of its tensors count from, after a copy to `room` if it is in RAM.
     pub fn bring(&self, gpu: &Gpu, room: &DevBuf) -> Result<u64> {
         match &self.memory {
@@ -101,6 +109,15 @@ impl<T> Packed<T> {
     }
 }
 
+/// All values of a tensor.
+pub(crate) fn floats(model: &Gguf, name: &str) -> Result<Vec<f32>> {
+    let t = model.require(name)?;
+    ensure!(codecs::supported(t.ty.id()), "{name}: no decoder for {}", t.ty);
+    let row = t.row_len();
+    let rows = model.data(t).chunks_exact(codecs::row_bytes(t.ty.id(), row));
+    Ok(rows.flat_map(|data| codecs::dequant_row(t.ty.id(), data, row)).collect())
+}
+
 pub(crate) struct Packer<'a> {
     model: &'a Gguf,
     bytes: Vec<u8>,
@@ -115,12 +132,24 @@ impl Packer<'_> {
     }
 
     fn floats(&self, name: &str, n: usize) -> Result<Vec<f32>> {
-        let t = self.model.require(name)?;
-        ensure!(codecs::supported(t.ty.id()), "{name}: no decoder for {}", t.ty);
-        ensure!(t.n_elements() as usize == n, "{name}: {} values where {n} are expected", t.n_elements());
-        let row = t.row_len();
-        let rows = self.model.data(t).chunks_exact(codecs::row_bytes(t.ty.id(), row));
-        Ok(rows.flat_map(|data| codecs::dequant_row(t.ty.id(), data, row)).collect())
+        let values = floats(self.model, name)?;
+        ensure!(values.len() == n, "{name}: {} values where {n} are expected", values.len());
+        Ok(values)
+    }
+
+    /// All values of a tensor.
+    pub fn all(&self, name: &str) -> Result<Vec<f32>> {
+        floats(self.model, name)
+    }
+
+    pub fn values(&mut self, values: &[f32]) -> u64 {
+        self.add(as_bytes(values))
+    }
+
+    pub fn halves(&mut self, values: &[f32]) -> u64 {
+        let mut halves = vec![f16::ZERO; values.len()];
+        halves.convert_from_f32_slice(values);
+        self.add(as_bytes(halves.reinterpret_cast()))
     }
 
     pub fn has(&self, name: &str) -> bool {
@@ -244,6 +273,19 @@ impl Packer<'_> {
         let limits = self.limits(names, full)?;
         let w = self.rows(names, k, n, |_, _| ())?;
         Ok(Linear { w, bias, k: k.next_multiple_of(32), n: names.len() * full, limits })
+    }
+
+    /// The rows of matrices that take the same `k` values, right after each other; each has a number of rows.
+    pub fn joined(&mut self, matrices: &[(String, usize)], k: usize) -> Result<Linear> {
+        let (row, at) = (k.next_multiple_of(32) * size_of::<f16>(), self.bytes.len());
+        let mut n = 0;
+        for (name, rows) in matrices {
+            ensure!(self.bytes.len() == at + n * row, "{name} does not follow the matrix before it");
+            ensure!(!self.has(&format!("{name}.bias")), "{name} has a bias");
+            self.rows(std::slice::from_ref(name), k, *rows, |_, _| ())?;
+            n += rows;
+        }
+        Ok(Linear { w: at as u64, bias: None, k: k.next_multiple_of(32), n, limits: None })
     }
 
     /// The queries, keys and values of `heads` heads that share the `kv` of keys and values, which are repeated for

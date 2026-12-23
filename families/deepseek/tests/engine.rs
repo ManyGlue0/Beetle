@@ -211,7 +211,7 @@ fn input(tokens: &[u32]) -> Input {
     Input { tokens: tokens.to_vec(), images: Vec::new() }
 }
 
-const GREEDY: Row = Row { stream: 0, sampling: &Sampling::GREEDY, allowed: None, most: usize::MAX };
+const GREEDY: Row = Row { stream: 0, sampling: &Sampling::GREEDY, allowed: None, aloud: None, most: usize::MAX };
 
 /// The largest difference between two sets of logits, as a part of the largest logit.
 fn apart(a: &[f32], b: &[f32]) -> f32 {
