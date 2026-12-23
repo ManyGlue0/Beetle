@@ -45,11 +45,12 @@ pub struct Soften {
     pub cap: f32,
 }
 
-/// `down(act(gate x) * up x)`.
+/// `down(act(gate x) * up x)`, or `down(act(up x))` where the function takes no gate.
 pub struct FeedForward {
     /// The layer, if the weights stay in RAM.
     pub(crate) home: Option<usize>,
-    /// The gate's rows and then those of up in one matrix, or two if they have different formats.
+    /// The gate's rows and then those of up in one matrix, or two if they have different formats. Only up without a
+    /// gate.
     pub gate_up: Vec<Matrix>,
     pub down: Matrix,
     pub gating: Gating,
@@ -61,6 +62,8 @@ const OUTPUT: &str = "output.weight";
 const MORE_EMBEDDINGS: &str = "per_layer_token_embd.weight";
 /// The norm before it, with either name.
 const OUTPUT_NORMS: [&str; 2] = ["output_norm.weight", "token_embd_norm.weight"];
+/// Most tensors that become one matrix.
+const TOGETHER: usize = 4;
 const MIB: usize = 1 << 20;
 
 /// Bytes that some tensors take in VRAM. CUDA rounds large buffers up.
@@ -102,7 +105,7 @@ pub struct Loader<'a> {
     pub gpu: &'a Gpu,
     pub model: &'a Gguf,
     /// Memory for what is read.
-    read: RefCell<[Vec<u8>; 2]>,
+    read: RefCell<[Vec<u8>; TOGETHER]>,
     adapter: Option<Adapter>,
     /// The layers that stay in RAM.
     pub(crate) homes: Option<Homes>,
@@ -215,30 +218,33 @@ impl<'a> Loader<'a> {
         Ok(matrix)
     }
 
-    /// Two tensors with `k` values to a row as one matrix, or None if their formats differ.
-    pub fn stacked(&self, names: [&str; 2], rows: [usize; 2], k: usize) -> Result<Option<Matrix>> {
+    /// Up to four tensors with `k` values to a row as one matrix, or None if their formats differ.
+    pub fn stacked<const N: usize>(&self, names: [&str; N], rows: [usize; N], k: usize) -> Result<Option<Matrix>> {
         self.stacked_at(None, names, rows, k)
     }
 
-    fn stacked_at(
+    fn stacked_at<const N: usize>(
         &self,
         home: Option<&mut Packed>,
-        names: [&str; 2],
-        rows: [usize; 2],
+        names: [&str; N],
+        rows: [usize; N],
         k: usize,
     ) -> Result<Option<Matrix>> {
-        let [a, b] = [self.model.require(names[0])?, self.model.require(names[1])?];
-        if a.ty != b.ty {
+        const { assert!(1 <= N && N <= TOGETHER) };
+        let tensors = names.iter().map(|name| self.model.require(name)).collect::<Result<Vec<_>>>()?;
+        let ty = tensors[0].ty;
+        if tensors.iter().any(|t| t.ty != ty) {
             return Ok(None);
         }
-        for ((t, n), name) in [a, b].into_iter().zip(rows).zip(names) {
+        for ((t, n), name) in tensors.iter().zip(rows).zip(names) {
             ensure!(t.n_rows() == n && t.row_len() == k, "{name} has {:?} values, not {k} by {n}", t.dims);
         }
-        let [first, second] = &mut *self.read.borrow_mut();
-        let pieces = [self.model.read(a, first)?, self.model.read(b, second)?];
-        let mut matrix = self.put(home, a.ty.id(), k, &pieces)?;
-        self.change(&mut matrix, names[0], 0)?;
-        self.change(&mut matrix, names[1], rows[0])?;
+        let mut read = self.read.borrow_mut();
+        let pieces = tensors.iter().zip(read.iter_mut()).map(|(t, data)| self.model.read(t, data));
+        let mut matrix = self.put(home, ty.id(), k, &pieces.collect::<Result<Vec<_>>>()?)?;
+        for (i, name) in names.iter().enumerate() {
+            self.change(&mut matrix, name, rows[..i].iter().sum())?;
+        }
         Ok(Some(matrix))
     }
 
@@ -264,7 +270,7 @@ impl<'a> Loader<'a> {
             let fits = t.row_len() == a.row_len() && t.n_rows() % count == 0;
             ensure!(fits, "{name} has {:?} values for {count} experts", t.dims);
         }
-        let [first, second] = &mut *self.read.borrow_mut();
+        let [first, second, ..] = &mut *self.read.borrow_mut();
         let (first, second) = (self.model.read(a, first)?, self.model.read(b, second)?);
         let experts = first.chunks_exact(first.len() / count).zip(second.chunks_exact(second.len() / count));
         let pieces: Vec<&[u8]> = experts.flat_map(|(a, b)| [a, b]).collect();
@@ -349,30 +355,52 @@ impl<'a> Loader<'a> {
 
     /// The feed-forward block of layer `l`, whose tensors have their usual names.
     pub fn feed_forward(&self, l: usize, width: usize, inner: usize, gating: Gating) -> Result<FeedForward> {
-        let [gate, up, down] = ["gate", "up", "down"].map(|s| format!("blk.{l}.ffn_{s}.weight"));
+        self.feed_forward_named(l, "", width, inner, gating)
+    }
+
+    /// The expert of layer `l` that all tokens go to.
+    pub fn shared_expert(&self, l: usize, width: usize, inner: usize, gating: Gating) -> Result<FeedForward> {
+        self.feed_forward_named(l, "_shexp", width, inner, gating)
+    }
+
+    fn feed_forward_named(
+        &self,
+        l: usize,
+        end: &str,
+        width: usize,
+        inner: usize,
+        gating: Gating,
+    ) -> Result<FeedForward> {
+        let [gate, up, down] = ["gate", "up", "down"].map(|s| format!("blk.{l}.ffn_{s}{end}.weight"));
         // of a layer that has experts too only those can stay in RAM
         let mut home = if offload::has_experts(self.model, l) { None } else { self.home(l)? };
-        let gate_up = match self.stacked_at(home.as_mut(), [&gate, &up], [inner; 2], width)? {
-            Some(both) => vec![both],
-            None => {
-                let mut one = |name| self.matrix_at(home.as_mut(), name, inner, width);
-                vec![one(&gate)?, one(&up)?]
+        let gate_up = if gating.is_gated() {
+            match self.stacked_at(home.as_mut(), [&gate, &up], [inner; 2], width)? {
+                Some(both) => vec![both],
+                None => {
+                    let mut one = |name| self.matrix_at(home.as_mut(), name, inner, width);
+                    vec![one(&gate)?, one(&up)?]
+                }
             }
+        } else {
+            vec![self.matrix_at(home.as_mut(), &up, inner, width)?]
         };
         let down_matrix = self.matrix_at(home.as_mut(), &down, width, inner)?;
         let ff = FeedForward { home: home.is_some().then_some(l), gate_up, down: down_matrix, gating };
         if let (Some(homes), Some(home)) = (&self.homes, home) {
-            let [g, u] = match &ff.gate_up[..] {
-                [both] => [(both, 0), (both, inner)],
-                [gate, up] => [(gate, 0), (up, 0)],
+            let (g, u) = match &ff.gate_up[..] {
+                [up] if !gating.is_gated() => (None, (up, 0)),
+                [both] => (Some((both, 0)), (both, inner)),
+                [gate, up] => (Some((gate, 0)), (up, 0)),
                 _ => unreachable!("gate and up are one or two matrices"),
             };
+            let of_gate = if g.is_some() { self.change_on_cpu(&gate)? } else { Vec::new() };
             let dense = Dense {
-                gate: home.rows(g.0, g.1, inner),
+                gate: g.map(|(w, first)| home.rows(w, first, inner)),
                 up: home.rows(u.0, u.1, inner),
                 down: home.rows(&ff.down, 0, width),
                 gating,
-                changes: [self.change_on_cpu(&gate)?, self.change_on_cpu(&up)?, self.change_on_cpu(&down)?],
+                changes: [of_gate, self.change_on_cpu(&up)?, self.change_on_cpu(&down)?],
             };
             homes.left.borrow_mut().insert(l, (home, Block::Dense(dense)));
         }

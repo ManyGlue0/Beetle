@@ -349,20 +349,22 @@ impl<N: Network> Pass<'_, N> {
     }
 
     /// z = act(gate) * up for rows of `n` values, `gate.stride` and `up.stride` apart; also as the input of the next
-    /// products.
+    /// products. A function without a gate only reads up.
     pub fn gated(&self, act: Gating, gate: Rows, up: Rows, z: u64, n: usize, rows: usize) -> Result<()> {
         let q = self.b.q8.q8();
-        let act = match act {
-            Gating::Silu => 0,
-            Gating::Gelu => 1,
+        let (act, limit) = match act {
+            Gating::Silu => (0, 0.0),
+            Gating::Gelu => (1, 0.0),
+            Gating::Square { limit } => (2, limit),
             Gating::Soft { .. } => bail!("there is no kernel for {act:?}"),
         };
         self.gpu.launch("mp_gated", (n.div_ceil(256), rows), 256, args![
-            gate.ptr, gate.stride as i32, up.ptr, up.stride as i32, act, z, q.values, q.scales, n as i32,
+            gate.ptr, gate.stride as i32, up.ptr, up.stride as i32, act, limit, z, q.values, q.scales, n as i32,
         ])
     }
 
-    /// A feed-forward block over `b.x`, with its output in `b.y`. `scratch`: room for [2, 1] times the inner width.
+    /// A feed-forward block over `b.x`, with its output in `b.y`. `scratch`: room for [2, 1] times the inner width, or
+    /// [1, 1] without a gate.
     pub fn feed_forward(&self, w: &FeedForward, scratch: &[u64]) -> Result<()> {
         self.feed_forward_to(w, scratch, self.b.y.ptr)
     }
@@ -381,7 +383,11 @@ impl<N: Network> Pass<'_, N> {
         let (n, step) = (w.down.k, self.step());
         let &[gate, inner] = scratch else { unreachable!("a feed-forward block has two buffers") };
         // in one matrix every row has both
-        let (up, stride) = if w.gate_up.len() == 1 { (n, 2 * n) } else { (self.t * n, n) };
+        let (up, stride) = match w.gate_up.len() {
+            _ if !w.gating.is_gated() => (0, n),
+            1 => (n, 2 * n),
+            _ => (self.t * n, n),
+        };
         let up = gate + (up * 4) as u64;
         let products: Vec<_> = w.gate_up.iter().zip([gate, up]).collect();
         step.products(self.b.x.ptr, &products)?;

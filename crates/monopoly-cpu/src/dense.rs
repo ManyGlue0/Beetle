@@ -7,10 +7,10 @@ use crate::dot::{Activations, Rows};
 use crate::experts::{Gating, Out};
 use crate::pool::Pool;
 
-/// `down(act(gate x) * up x)`.
+/// `down(act(gate x) * up x)`, or `down(act(up x))` without a gate.
 #[derive(Clone, Debug)]
 pub struct Dense {
-    pub gate: Rows,
+    pub gate: Option<Rows>,
     pub up: Rows,
     pub down: Rows,
     pub gating: Gating,
@@ -108,7 +108,7 @@ impl<'a> Product<'a> {
 impl Dense {
     /// Room for up to `most` tokens.
     pub fn exchange(&self, most: usize) -> DenseExchange {
-        DenseExchange::new(most, self.gate.k(), self.gate.is_float() || self.up.is_float())
+        DenseExchange::new(most, self.up.k(), self.gate.iter().chain([&self.up]).any(Rows::is_float))
     }
 
     /// Compute the outputs for the first `t` tokens in `block`.
@@ -116,9 +116,10 @@ impl Dense {
     /// # Safety
     /// `block` must have the `bytes` of `at`, and nobody else may use it meanwhile.
     pub unsafe fn run(&self, pool: &Pool, block: *mut u8, at: &DenseExchange, t: usize) {
-        let (d, hidden) = (self.gate.k(), self.down.k());
+        let (d, hidden) = (self.up.k(), self.down.k());
         assert!((1..=at.most).contains(&t) && self.down.n() == d);
-        assert!(self.gate.n() == hidden && self.up.n() == hidden && self.gate.same_activations(&self.up));
+        assert!(self.up.n() == hidden && self.gate.is_some() == self.gating.is_gated());
+        assert!(self.gate.iter().all(|gate| gate.n() == hidden && gate.same_activations(&self.up)));
         assert_eq!(self.gating.group(), GROUP);
         // SAFETY: the parts of the block do not overlap, and all of it belongs to this call
         let (values, scales, floats, out) = unsafe {
@@ -140,9 +141,9 @@ impl Dense {
             };
             (0..t).map(one).collect()
         };
-        let x = activations(&self.gate, values, scales, floats);
-        let [gate, up] = [(&self.gate, 0), (&self.up, 1)]
-            .map(|(rows, i)| Product::new(pool, rows, &x, &self.changes[i], (values, scales)));
+        let x = activations(&self.up, values, scales, floats);
+        let product = |rows, i: usize| Product::new(pool, rows, &x, &self.changes[i], (values, scales));
+        let (gate, up) = (self.gate.as_ref().map(|gate| product(gate, 0)), product(&self.up, 1));
 
         let (mut h, mut h_scales) = (vec![0i8; t * hidden], vec![0f32; t * hidden / GROUP]);
         let mut h_floats = vec![0f32; if self.down.is_float() { t * hidden } else { 0 }];
@@ -153,7 +154,9 @@ impl Dense {
             let (mut g_row, mut u_row) = (vec![0f32; t], vec![0f32; t]);
             for g in groups {
                 for i in 0..GROUP {
-                    gate.row(g * GROUP + i, &mut g_row);
+                    if let Some(gate) = &gate {
+                        gate.row(g * GROUP + i, &mut g_row);
+                    }
                     up.row(g * GROUP + i, &mut u_row);
                     for ((values, g), u) in values.iter_mut().zip(&g_row).zip(&u_row) {
                         values[i] = self.gating.hidden(*g, *u);
@@ -207,7 +210,7 @@ mod tests {
         let bytes: usize = weights[0].iter().map(Vec::len).sum();
         let of = |data: &[u8], k| unsafe { Rows::new(data.as_ptr(), fmt, k, data.len() / row_bytes(fmt, k)) };
         let blocks = weights.iter().map(|[gate, up, down]| Dense {
-            gate: of(gate, d),
+            gate: Some(of(gate, d)),
             up: of(up, d),
             down: of(down, hidden),
             gating: Gating::Silu,
@@ -278,7 +281,7 @@ mod tests {
                 want.extend((0..d).map(|i| product(&down, Q8_0, &changes[2], i, &h)));
             }
             let (gate, up, down) = (rows(&gate, Q4_K, d), rows(&up, Q4_K, d), rows(&down, Q8_0, hidden));
-            let block = Dense { gate, up, down, gating: Gating::Silu, changes };
+            let block = Dense { gate: Some(gate), up, down, gating: Gating::Silu, changes };
             let at = block.exchange(4);
             for threads in [1, 3] {
                 let mut memory = vec![0f32; at.bytes / 4];

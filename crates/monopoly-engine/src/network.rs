@@ -25,6 +25,12 @@ pub trait Config: Sized {
     /// same time share the room. `chunks` tells how many chunks of cells an attention over so many KV heads has.
     fn scratch(&self, chunks: &dyn Fn(usize) -> usize) -> Vec<Vec<usize>>;
 
+    /// Bytes of room for each position of the context that the layers of a pass share, such as for scores
+    /// (`State::by_position`).
+    fn by_position(&self) -> usize {
+        0
+    }
+
     /// Whether the layers without a window attend to the tokens after each too. Such a model writes nothing. It reads a
     /// prompt as a whole, or not at all.
     fn both_ways(&self) -> bool {

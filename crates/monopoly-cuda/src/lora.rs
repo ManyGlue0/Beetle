@@ -83,10 +83,10 @@ unsafe impl Param for Parts {}
 
 impl Step<'_> {
     /// Add the changes of matrices to their products, which read the same activations.
-    pub(crate) fn change(&self, products: &[(&Matrix, u64)]) -> Result<()> {
+    pub(crate) fn change(&self, products: &[(&Matrix, Rows)]) -> Result<()> {
         let mut changes = Vec::new();
         for &(w, y) in products {
-            changes.extend(w.changes.iter().map(|c| (c, y + (c.first * 4) as u64, w.n)));
+            changes.extend(w.changes.iter().map(|c| (c, y.ptr + (c.first * 4) as u64, y.stride)));
         }
         changes.chunks(TOGETHER).try_for_each(|changes| self.change_some(changes))
     }

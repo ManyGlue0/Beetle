@@ -104,9 +104,12 @@ fn footprint<'a, C: Config>(
     let changing = State::changing_bytes(shape.layers.iter().flatten());
     let logits = shape.vocab * F32;
     let fixed = (streams + short) * logits + RESERVE;
-    let blocks = || (0..shape.layers.len()).map(|l| offload::tensors(model, l));
-    let experts: Vec<usize> = blocks().map(|tensors| room(tensors.into_iter())).collect();
-    let dense = !blocks().flatten().any(|t| t.name.contains("_exps."));
+    let layers = 0..shape.layers.len();
+    let dense = !layers.clone().any(|l| offload::has_experts(model, l));
+    // where some layers have experts the blocks of the others stay: they are small, and all of one is read every time
+    let moves = |l: &usize| dense || offload::has_experts(model, *l);
+    let block = |l| if moves(&l) { room(offload::tensors(model, l).into_iter()) } else { 0 };
+    let experts: Vec<usize> = layers.map(block).collect();
     let all = vram_bytes(model, shape) - experts.iter().sum::<usize>();
     let rest = move |context: usize, chunk: usize, head| {
         let drafter = drafter.filter(|_| head);
@@ -115,7 +118,7 @@ fn footprint<'a, C: Config>(
         let states = streams * State::bytes(shape, memory, Rooms::new(context, chunk.max(short)));
         let scratch: usize = [1, short, chunk].iter().map(|&cap| Scratch::bytes(cfg, shape, drafter, cap)).sum();
         let adapter = adapter.as_ref().map_or(0, |a| adapter_bytes(a, chunk.max(short)));
-        all + adapter + of_drafter + fixed + scratch + states
+        all + adapter + of_drafter + fixed + scratch + states + cfg.by_position() * context
     };
     Ok(Footprint {
         experts,

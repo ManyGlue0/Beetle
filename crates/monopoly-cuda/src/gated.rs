@@ -125,22 +125,29 @@ impl Step<'_> {
 
     /// y = W x of every token for a quantized W, from the activations in `q8`.
     pub fn product(&self, w: &Matrix, y: u64) -> Result<()> {
+        let y = Rows { ptr: y, stride: w.n };
         self.product_of(w, y)?;
         self.change(&[(w, y)])
     }
 
     /// `product` without what adapters add.
-    fn product_of(&self, w: &Weights, y: u64) -> Result<()> {
+    fn product_of(&self, w: &Weights, y: Rows) -> Result<()> {
         if self.single {
-            return ops::matvec(self.gpu, w, 0, self.q8, y, false);
+            return ops::matvec(self.gpu, w, 0, self.q8, y.ptr, false);
         }
-        ops::matmul(self.gpu, w, self.q8, Rows { ptr: y, stride: w.n }, self.t, Some(self.parts))
+        ops::matmul(self.gpu, w, self.q8, y, self.t, Some(self.parts))
     }
 
     /// `product` for matrices that read the same `x`, whose quantized form is in `q8`. Some can be float.
     pub fn products(&self, x: u64, all: &[(&Matrix, u64)]) -> Result<()> {
+        let rows: Vec<_> = all.iter().map(|&(w, ptr)| (w, Rows { ptr, stride: w.n })).collect();
+        self.products_to(x, &rows)
+    }
+
+    /// The same with rows that are further apart than they are long, so that those of several matrices can alternate.
+    pub fn products_to(&self, x: u64, all: &[(&Matrix, Rows)]) -> Result<()> {
         if self.single {
-            let products: Vec<(Weights, u64)> = all.iter().map(|&(w, y)| (**w, y)).collect();
+            let products: Vec<(Weights, u64)> = all.iter().map(|&(w, y)| (**w, y.ptr)).collect();
             ops::matvecs(self.gpu, &products, x, self.q8)?;
             return self.change(all);
         }
@@ -148,8 +155,7 @@ impl Step<'_> {
             if !codecs::is_float(w.fmt) {
                 return self.product_of(w, y);
             }
-            let (x, y) = (Rows { ptr: x, stride: w.k }, Rows { ptr: y, stride: w.n });
-            ops::matmul_float(self.gpu, w, x, y, self.t, Some(self.parts))
+            ops::matmul_float(self.gpu, w, Rows { ptr: x, stride: w.k }, y, self.t, Some(self.parts))
         })?;
         self.change(all)
     }

@@ -141,10 +141,10 @@ impl<N: Network> Engine<N> {
         loader.homes = bytes.map(|bytes| Homes::new(&gpu, places, bytes)).transpose()?;
         let net = N::load(&loader, &cfg, &mut |done| progress(done, shape.layers.len()))?;
         let homes = loader.homes.take();
-        let offload = homes.map(|homes| Offload::new(&gpu, homes, shape.width, short)).transpose()?;
+        let offload = homes.map(|homes| Offload::new(&gpu, homes, short)).transpose()?;
         let most = options.drafts(drafter.as_ref());
         let (head, rooms) = (drafter.as_ref(), Rooms::new(context, chunk.max(short)));
-        let state = State::new(&gpu, &model, &shape, head, options.kv, rooms, options.streams)?;
+        let state = State::new(&gpu, &model, &shape, head, options.kv, rooms, options.streams, cfg.by_position())?;
         let drafting = head.map(|d| {
             let drafter = N::drafter(&loader, &cfg, options)?;
             let (slots, drafts) = (Slots::new(&gpu, &state, most)?, gpu.alloc(short * 4)?);

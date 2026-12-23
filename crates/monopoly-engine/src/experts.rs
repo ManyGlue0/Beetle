@@ -34,18 +34,22 @@ pub struct Mixture {
 pub enum Score {
     Softmax = 0,
     Sigmoid = 1,
+    /// The same, but the bias is added to the router's output before it, to pick by that.
+    SigmoidOfBiased = 2,
 }
 
 pub struct Experts {
     /// The layer, if the experts stay in RAM.
     home: Option<usize>,
     of: Mixture,
-    router: Matrix,
+    /// Its product is the first part of the scratch.
+    pub router: Matrix,
     /// What is added to the scores to pick by, but not to the weights.
     bias: Option<DevBuf>,
     /// What each expert's output is multiplied by.
     shares: Option<DevBuf>,
-    /// For each expert the gate's rows and then those of up, or two matrices if they have different formats.
+    /// For each expert the gate's rows and then those of up, or two matrices if they have different formats. Only up
+    /// without a gate.
     gate_up: Vec<Matrix>,
     down: Matrix,
 }
@@ -66,19 +70,32 @@ impl Mixture {
         };
         let scale = model.f64(&format!("{arch}.expert_weights_scale")).unwrap_or(1.0) as f32;
         let (used, inner) = (int("expert_used_count")?, int("expert_feed_forward_length")?);
+        // 0 is for none
+        let scale = if scale == 0.0 { 1.0 } else { scale };
+        let mixture = Self { count, used, inner, score, scale, gating: Gating::Silu };
+        mixture.check()?;
+        Ok(Some(mixture))
+    }
+
+    /// Whether the kernels are there for it.
+    pub fn check(&self) -> Result<()> {
+        let Self { count, used, inner, scale, .. } = *self;
         ensure!(count <= COUNT && (1..=USED.min(count)).contains(&used), "{used} of {count} experts for each token");
         ensure!(inner > 0 && inner % 64 == 0 && inner <= 1 << 16, "experts of size {inner} (a multiple of 64)");
         ensure!(scale.is_finite(), "weights times {scale}");
-        let gating = Gating::Silu;
-        // 0 is for none
-        Ok(Some(Self { count, used, inner, score, scale: if scale == 0.0 { 1.0 } else { scale }, gating }))
+        Ok(())
     }
 
     /// Values per token of each part of the scratch: the router's output, the experts and their weights, gate and up,
     /// what is between the products, the experts' outputs, and the groups.
     pub fn scratch(&self, width: usize) -> [usize; 7] {
         let (used, inner) = (self.used, self.used * self.inner);
-        [self.count, used, used, 2 * inner, inner, used * width, GroupRoom::values(used)]
+        [self.count, used, used, self.sides() * inner, inner, used * width, GroupRoom::values(used)]
+    }
+
+    /// Products that an expert starts with.
+    fn sides(&self) -> usize {
+        if self.gating.is_gated() { 2 } else { 1 }
     }
 
     /// Values per token of the widest input of a product.
@@ -101,7 +118,9 @@ impl Loader<'_> {
         let vector = |name: String| self.model.tensor(&name).map(|_| self.vector(&name, of.count)).transpose();
         let rows = of.count * of.inner;
         let mut home = self.home(l)?;
-        let both = if self.model.tensor(&gate_up).is_some() {
+        let both = if !of.gating.is_gated() {
+            None
+        } else if self.model.tensor(&gate_up).is_some() {
             Some(self.quantized_at(home.as_mut(), &gate_up, 2 * rows, width)?)
         } else {
             self.interleaved_at(home.as_mut(), [&gate, &up], of.count)?
@@ -113,7 +132,7 @@ impl Loader<'_> {
             }
             None => {
                 let mut one = |name| self.quantized_at(home.as_mut(), name, rows, width);
-                vec![one(&gate)?, one(&up)?]
+                if of.gating.is_gated() { vec![one(&gate)?, one(&up)?] } else { vec![one(&up)?] }
             }
         };
         let experts = Experts {
@@ -125,14 +144,18 @@ impl Loader<'_> {
             gate_up,
             down: self.quantized_at(home.as_mut(), &down, of.count * width, of.inner)?,
         };
+        // every token goes to other experts, and there are no kernels that change their products
+        let changed = experts.gate_up.iter().chain([&experts.down]).any(|w| !w.changes.is_empty());
+        ensure!(!changed, "the adapter changes the routed experts of layer {l}, which is not supported");
         if let (Some(homes), Some(home)) = (&self.homes, home) {
             let whole = |m: &Matrix, step| Projection { rows: home.rows(m, 0, m.n), first: 0, step };
             let (gate, up) = match &experts.gate_up[..] {
+                [up] if !of.gating.is_gated() => (None, whole(up, of.inner)),
                 [both] => {
                     let gate = whole(both, 2 * of.inner);
-                    (gate, Projection { first: of.inner, ..gate })
+                    (Some(gate), Projection { first: of.inner, ..gate })
                 }
-                [gate, up] => (whole(gate, of.inner), whole(up, of.inner)),
+                [gate, up] => (Some(whole(gate, of.inner)), whole(up, of.inner)),
                 _ => unreachable!("gate and up are one or two matrices"),
             };
             let factors = [Vec::new(), Vec::new()];
@@ -155,28 +178,39 @@ impl Loader<'_> {
 impl<N: Network> Pass<'_, N> {
     /// Experts over `b.x`, with their output in `b.y`. `scratch`: room for `Mixture::scratch`.
     pub fn experts(&self, w: &Experts, scratch: &[u64]) -> Result<()> {
-        let (b, gpu, t, step) = (self.b, self.gpu, self.t, self.step());
+        self.step().products(self.b.x.ptr, &[(&w.router, scratch[0])])?;
+        self.pick(w, scratch)?;
+        self.picked(w, scratch, self.b.x.ptr, self.b.y.ptr)
+    }
+
+    /// Pick the experts of each token by the output of `Experts::router`, which is in the first part of the scratch.
+    pub fn pick(&self, w: &Experts, scratch: &[u64]) -> Result<()> {
         let Mixture { count, used, score, scale, .. } = w.of;
         let &[router, ids, weights, ..] = scratch else {
             unreachable!("a block of experts has seven buffers")
         };
-        step.products(b.x.ptr, &[(&w.router, router)])?;
         let [bias, shares] = [&w.bias, &w.shares].map(|v| v.as_ref().map_or(0, |v| v.ptr));
-        gpu.launch("mp_route", t, 32, args![
+        self.gpu.launch("mp_route", self.t, 32, args![
             router, bias, shares, score as i32, scale, count as i32, used as i32, ids, weights,
-        ])?;
-
-        if let (Some(l), Some(offload)) = (w.home, self.offload) {
-            let x = Input { floats: b.x.ptr, q8: b.q8.q8(), route: Some(Route { ids, weights }) };
-            return offload.run(gpu, (l, t), (x, b.y.ptr), || self.routed(w, scratch));
-        }
-        self.routed(w, scratch)
+        ])
     }
 
-    /// The experts that have been chosen, on the GPU.
-    fn routed(&self, w: &Experts, scratch: &[u64]) -> Result<()> {
+    /// What the experts that `pick` chose make of the rows at `x`, whose quantized form is in `b.q8`, with the sum for
+    /// each token at `y`.
+    pub fn picked(&self, w: &Experts, scratch: &[u64], x: u64, y: u64) -> Result<()> {
+        if let (Some(l), Some(offload)) = (w.home, self.offload) {
+            let route = Some(Route { ids: scratch[1], weights: scratch[2] });
+            let x = Input { floats: x, q8: self.b.q8.q8(), route };
+            return offload.run(self.gpu, (l, self.t), (x, y), || self.routed(w, scratch, y));
+        }
+        self.routed(w, scratch, y)
+    }
+
+    /// The same with the weights in VRAM.
+    fn routed(&self, w: &Experts, scratch: &[u64], y: u64) -> Result<()> {
         let (b, gpu, t, step) = (self.b, self.gpu, self.t, self.step());
-        let (Mixture { count, used, inner, gating, .. }, d) = (w.of, self.width);
+        let (Mixture { count, used, inner, gating, .. }, sides) = (w.of, w.of.sides());
+        let d = w.down.n / count;
         let &[_, ids, weights, gate_up, between, outputs, groups] = scratch else {
             unreachable!("a block of experts has seven buffers")
         };
@@ -201,15 +235,16 @@ impl<N: Network> Pass<'_, N> {
                 Some(groups) => ops::matmul_experts(gpu, w, n, q, y, groups, if own { 1 } else { used }),
             }
         };
-        let up = gate_up + (inner * 4) as u64;
+        let stride = sides * inner;
+        let up = gate_up + ((stride - inner) * 4) as u64;
         for (w, ptr) in w.gate_up.iter().zip([gate_up, up]) {
-            product(w, false, Rows { ptr, stride: 2 * inner })?;
+            product(w, false, Rows { ptr, stride })?;
         }
-        let rows = |ptr| Rows { ptr, stride: 2 * inner };
+        let rows = |ptr| Rows { ptr, stride };
         self.gated(gating, rows(gate_up), rows(up), between, inner, slots)?;
         product(&w.down, true, Rows { ptr: outputs, stride: d })?;
         gpu.launch("mp_experts_sum", (d.div_ceil(256), t), 256, args![
-            outputs, weights, used as i32, b.y.ptr, d as i32,
+            outputs, weights, used as i32, y, d as i32,
         ])
     }
 }

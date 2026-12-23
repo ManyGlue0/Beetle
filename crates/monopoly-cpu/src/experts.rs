@@ -17,7 +17,8 @@ pub struct Projection {
 /// The experts of a layer.
 #[derive(Clone, Debug)]
 pub struct Layer {
-    pub gate: Projection,
+    /// Without it the hidden values are a function of up's alone.
+    pub gate: Option<Projection>,
     pub up: Projection,
     pub down: Projection,
     /// What the outputs of each expert's gate and up, and of its down, are multiplied by. Empty: nothing.
@@ -34,12 +35,19 @@ pub enum Gating {
     /// sigmoid(g) * soft(g, `gate`) * soft(u, `up`) with soft(v, m) = m * tanh(v / m), with a scale for every 16
     /// values.
     Soft { gate: f32, up: f32 },
+    /// max(soft(u, `limit`), 0)^2, without a gate, with a scale for every 32 values.
+    Square { limit: f32 },
 }
 
 impl Gating {
+    /// Whether it reads a gate.
+    pub fn is_gated(self) -> bool {
+        !matches!(self, Self::Square { .. })
+    }
+
     pub(crate) fn group(self) -> usize {
         match self {
-            Self::Silu | Self::Gelu => 32,
+            Self::Silu | Self::Gelu | Self::Square { .. } => 32,
             Self::Soft { .. } => 16,
         }
     }
@@ -50,6 +58,7 @@ impl Gating {
             Self::Silu => g / (1.0 + (-g).exp()) * u,
             Self::Gelu => 0.5 * g * (1.0 + (0.797_884_6 * g * (1.0 + 0.044715 * g * g)).tanh()) * u,
             Self::Soft { gate, up } => gate * (g / gate).tanh() / (1.0 + (-g).exp()) * (up * (u / up).tanh()),
+            Self::Square { limit } => (limit * (u / limit).tanh()).max(0.0).powi(2),
         }
     }
 
@@ -60,7 +69,7 @@ impl Gating {
         for (i, v) in values.iter().enumerate() {
             let q = match self {
                 _ if scale == 0.0 => 0.0,
-                Self::Silu | Self::Gelu => (v / scale).round(),
+                Self::Silu | Self::Gelu | Self::Square { .. } => (v / scale).round(),
                 Self::Soft { .. } => (v * (127.0 / most)).round_ties_even(),
             };
             out(i, q as i8);
@@ -161,13 +170,14 @@ impl Experts {
         };
         let ids: Vec<usize> = ids.iter().map(|&e| e as usize).collect();
         assert!(ids.iter().all(|&e| e < self.n_expert), "there is no such expert");
-        assert!(layer.gate.rows.same_activations(&layer.up.rows));
+        assert!(layer.gate.is_none_or(|gate| gate.rows.same_activations(&layer.up.rows)));
+        assert_eq!(layer.gate.is_some(), self.gating.is_gated());
         let activations = |rows: &Rows, values: &[i8], scales: &[f32], k: usize| -> Vec<Activations> {
             let tokens = scales.len() * k / values.len();
             values.chunks_exact(k).zip(scales.chunks_exact(tokens)).map(|(v, s)| rows.activations(v, s)).collect()
         };
         let factor = |i: usize, e: usize| layer.factors[i].get(e).copied().unwrap_or(1.0);
-        let x = activations(&layer.gate.rows, values, scales, d);
+        let x = activations(&layer.up.rows, values, scales, d);
 
         // first the hidden values, a group of one expert at a time
         let size = self.gating.group();
@@ -181,7 +191,7 @@ impl Experts {
                 let (e, x) = (ids[slot], &x[slot / used]);
                 let factor = factor(0, e);
                 for (i, value) in values[..size].iter_mut().enumerate() {
-                    let gate = layer.gate.dot(e, first + i, x) * factor;
+                    let gate = layer.gate.map_or(0.0, |gate| gate.dot(e, first + i, x) * factor);
                     *value = self.gating.hidden(gate, layer.up.dot(e, first + i, x) * factor);
                 }
                 // SAFETY: each group belongs to one piece
@@ -225,6 +235,7 @@ mod tests {
         let gelu = |g: f32| 0.5 * g * (1.0 + ((2.0 / std::f32::consts::PI).sqrt() * (g + 0.044715 * g.powi(3))).tanh());
         outputs(Gating::Gelu, 32, |g, u| gelu(g) * u);
         let soft = |v: f32, most: f32| most * (v / most).tanh();
+        outputs(Gating::Square { limit: 4.0 }, 32, |_, u| soft(u, 4.0).max(0.0).powi(2));
         outputs(Gating::Soft { gate: 3.0, up: 2.0 }, 16, |g, u| soft(g, 3.0) * soft(u, 2.0) / (1.0 + (-g).exp()));
     }
 
@@ -237,7 +248,7 @@ mod tests {
         let rows = |data: &[u8], fmt, k| unsafe { Rows::new(data.as_ptr(), fmt, k, data.len() / row_bytes(fmt, k)) };
         let gate = Projection { rows: rows(&gate_up, Q4_K, d), first: 0, step: 2 * hidden };
         let layer = Layer {
-            gate,
+            gate: gating.is_gated().then_some(gate),
             up: Projection { first: hidden, ..gate },
             down: Projection { rows: rows(&down, Q8_0, hidden), first: 0, step: d },
             factors: [Vec::new(), Vec::new()],

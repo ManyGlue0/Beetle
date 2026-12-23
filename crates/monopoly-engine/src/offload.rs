@@ -153,8 +153,6 @@ pub struct Offload {
     /// Another chunk that uses the buffer follows the current one.
     pub(crate) more: Cell<bool>,
     pool: Arc<Pool>,
-    /// Values of a token.
-    d: usize,
     /// Most tokens for the CPU.
     most: usize,
     block: Arc<HostBuf>,
@@ -164,7 +162,7 @@ pub struct Offload {
 
 impl Offload {
     /// `short`: most tokens of a pass that is recorded, which cannot copy weights.
-    pub(crate) fn new(gpu: &Gpu, homes: Homes, d: usize, short: usize) -> Result<Self> {
+    pub(crate) fn new(gpu: &Gpu, homes: Homes, short: usize) -> Result<Self> {
         let Homes { places, buffer, pool, left } = homes;
         let mut left = left.into_inner();
         let experts = left.values().any(|(_, block)| matches!(block, Block::Experts(..)));
@@ -195,7 +193,6 @@ impl Offload {
             side: gpu.side_copy()?,
             more: Cell::new(false),
             pool,
-            d,
             most,
             block: Arc::new(gpu.alloc_pinned(bytes)?),
             calls: RefCell::default(),
@@ -269,7 +266,11 @@ impl Offload {
     }
 
     fn compute(&self, gpu: &Gpu, key: (usize, usize), x: Input, y: u64) -> Result<()> {
-        let ((layer, t), d, dev) = (key, self.d, self.block.dev);
+        let ((layer, t), dev) = (key, self.block.dev);
+        let d = match &self.layer(layer).block {
+            Block::Dense(dense) => dense.up.k(),
+            Block::Experts(sizes, _) => sizes.d,
+        };
         let at = |offset: usize| dev + offset as u64;
         let mut copies = Vec::new();
         let (values, scales, out) = match (&self.layer(layer).block, self.layer(layer).at) {

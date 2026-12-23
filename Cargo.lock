@@ -1121,6 +1121,7 @@ dependencies = [
  "monopoly-glm",
  "monopoly-inkling",
  "monopoly-lfm",
+ "monopoly-mistral",
  "monopoly-muse",
  "monopoly-qwen35",
  "monopoly-qwen4",
@@ -1190,6 +1191,21 @@ dependencies = [
  "monopoly-core",
  "monopoly-cuda",
  "monopoly-engine",
+ "monopoly-runtime",
+ "monopoly-testing",
+ "monopoly-vision",
+ "serde_json",
+]
+
+[[package]]
+name = "monopoly-mistral"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "monopoly-core",
+ "monopoly-cuda",
+ "monopoly-engine",
+ "monopoly-nvcc",
  "monopoly-runtime",
  "monopoly-testing",
  "monopoly-vision",

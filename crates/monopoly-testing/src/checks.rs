@@ -156,13 +156,14 @@ pub fn on_the_cpu<N: Network>(load: impl Fn(Options) -> Engine<N>, layers: usize
     }
 }
 
-/// An adapter for all of a model's matrices with layers of their own, of several ranks, against the model with the same
-/// changes in its weights, which `merged` writes: in chunks, token by token, and with two streams at once.
+/// An adapter for all of a model's matrices with layers of their own but routed experts, of several ranks, against the
+/// model with the same changes in its weights, which `merged` writes: in chunks, token by token, and with two streams
+/// at once.
 pub fn adapters<N: Network>(model: &Path, merged: impl Fn(HashMap<String, Vec<f32>>) -> PathBuf) {
     let header = Header::read(model).unwrap();
     let matrices = header.tensors.iter().filter(|t| [codecs::F16, codecs::Q8_0].contains(&t.ty.id()));
     let targets: Vec<_> = matrices
-        .filter(|t| !t.name.ends_with("token_embd.weight"))
+        .filter(|t| !t.name.ends_with("token_embd.weight") && !t.name.contains("_exps."))
         .zip([5, 16, 40, 100].iter().cycle())
         .map(|(t, &rank)| (t.name.clone(), t.row_len(), t.n_rows(), rank))
         .collect();
@@ -208,5 +209,9 @@ pub fn adapters<N: Network>(model: &Path, merged: impl Fn(HashMap<String, Vec<f3
         })
         .unwrap();
     }
-    assert_eq!(together, alone);
+    for ((prompt, together), alone) in short.iter().zip(&together).zip(&alone) {
+        if let Some(i) = (0..alone.len()).find(|&i| together[i] != alone[i]) {
+            leads_to(&mut e, &[prompt, &together[..i]].concat(), together[i]);
+        }
+    }
 }

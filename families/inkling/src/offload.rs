@@ -101,7 +101,7 @@ fn on_cpu(e: &Experts) -> Option<OnCpu> {
     let gate = Projection { rows: rows(&e.gate_up), first: 0, step: 2 * EXPERT };
     let factors = [&e.gate_up_scale, &e.down_scale].map(|s| s.as_ref().map_or(Vec::new(), |s| s.values.clone()));
     let down = Projection { rows: rows(&e.down), first: 0, step: WIDTH };
-    Some((memory, monopoly_cpu::Layer { gate, up: Projection { first: EXPERT, ..gate }, down, factors }))
+    Some((memory, monopoly_cpu::Layer { gate: Some(gate), up: Projection { first: EXPERT, ..gate }, down, factors }))
 }
 
 /// Bytes of an expert's values and scales in a table.

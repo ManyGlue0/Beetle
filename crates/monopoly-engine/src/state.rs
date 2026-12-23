@@ -34,6 +34,8 @@ pub struct State {
     pub ropes: Vec<Turns>,
     pub kv: KvFormats,
     pub rooms: Rooms,
+    /// Room of `Config::by_position` bytes for each position, which layers use one after the other.
+    pub by_position: DevBuf,
 }
 
 /// How many positions there is room for.
@@ -103,6 +105,7 @@ impl State {
         kv: KvFormats,
         rooms: Rooms,
         streams: usize,
+        by_position: usize,
     ) -> Result<Self> {
         let keep = |memory: &Memory| {
             let all = PerStream::new(gpu, streams, rooms.bytes(*memory))?;
@@ -130,6 +133,7 @@ impl State {
             ropes: shape.ropes.iter().chain(drafter.iter().flat_map(|d| &d.ropes)).map(rope).collect::<Result<_>>()?,
             kv,
             rooms,
+            by_position: gpu.alloc((by_position * rooms.positions).max(1))?,
         })
     }
 

@@ -173,7 +173,9 @@ fn streams() {
 fn on_the_cpu() {
     let _alone = alone();
     for version in [Lfm2, Moe, Lfm3] {
-        monopoly_testing::on_the_cpu(|options| load(version, options), LAYERS.len(), VOCAB);
+        // the layers before the first with experts stay where they are
+        let layers = LAYERS.len() - if version == Moe { EXPERTS[3] } else { 0 };
+        monopoly_testing::on_the_cpu(|options| load(version, options), layers, VOCAB);
     }
     // questions that are read as a whole, copied to the GPU and not
     for n in [300, 20] {

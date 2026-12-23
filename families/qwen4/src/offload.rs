@@ -117,7 +117,7 @@ impl Offload {
                 _ => unreachable!("gate and up are one or two matrices"),
             };
             let down = projection(&moe.down, cfg.n_embd);
-            let layer = monopoly_cpu::Layer { gate, up, down, factors: [Vec::new(), Vec::new()] };
+            let layer = monopoly_cpu::Layer { gate: Some(gate), up, down, factors: [Vec::new(), Vec::new()] };
             (Arc::new(packed), layer)
         };
         let homes = std::mem::take(&mut weights.homes).into_iter().zip(&weights.layers);

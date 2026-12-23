@@ -69,7 +69,7 @@ impl Heads {
         ensure!((1..=256).contains(&self.queries) && (1..=self.queries).contains(&self.kv), "{self:?}");
         let groups: &[usize] = match self.size {
             WIDEST => &[1, 2, 4, 8, 16],
-            256 => &[1, 2, 4, 6, 8],
+            256 => &[1, 2, 4, 6, 8, 16],
             128 => &[1, 2, 4, 8, 16],
             64 => &[1, 2, 4, 8],
             size => anyhow::bail!("heads of {size} values are not supported"),
@@ -82,7 +82,11 @@ impl Heads {
 
     /// Blocks of threads that share the query heads of a KV head, as in `mp_attn_split_HD_G`.
     fn split(&self) -> usize {
-        if self.size > 256 { self.group().div_ceil(4) } else { 1 }
+        match self.size {
+            WIDEST => self.group().div_ceil(4),
+            256 => self.group().div_ceil(8),
+            _ => 1,
+        }
     }
 
     /// Bytes of shared memory that `mp_attn_prefix_HD_G` has to ask for: room for 64 rows of queries, 16 of keys and 16

@@ -64,6 +64,17 @@ const PRE_TOKENIZERS: &[PreTokenizer] = &[
         ],
         whole_tokens: false,
     },
+    PreTokenizer {
+        // digits in groups of three, counted from the last one
+        names: &[TEKKEN],
+        splits: &[concat!(
+            r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+",
+            r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*",
+            r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}",
+            r"| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+        )],
+        whole_tokens: true,
+    },
     PreTokenizer { names: &[GEMMA], splits: &[r"\n+"], whole_tokens: false },
 ];
 
@@ -72,8 +83,11 @@ const GEMMA: &str = "gemma4";
 /// What such a vocabulary has for a space.
 const SPACE: &str = "\u{2581}";
 
+/// Mistral 5's.
+const TEKKEN: &str = "tekken-num3";
+
 /// Pre-tokenizers of models that expect every text to start with their first token.
-const STARTED: [&str; 2] = ["lfm2", GEMMA];
+const STARTED: [&str; 3] = ["lfm2", GEMMA, TEKKEN];
 
 const TYPE_CONTROL: u64 = 3;
 const TYPE_USER_DEFINED: u64 = 4;

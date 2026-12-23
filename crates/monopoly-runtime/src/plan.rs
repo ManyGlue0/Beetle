@@ -92,13 +92,18 @@ pub struct Plan {
 type Choice = (usize, usize, bool, Vec<Place>);
 
 impl Footprint<'_> {
+    /// The layers that have something to move, in the order in which they go to the CPU if there is one.
+    fn movable(&self) -> Vec<usize> {
+        let layers = self.order.clone().unwrap_or_else(|| (0..self.experts.len()).collect());
+        layers.into_iter().filter(|&l| self.experts[l] > 0).collect()
+    }
+
     /// `n` layers for the CPU.
     fn on_cpu(&self, n: usize) -> Vec<Place> {
-        let layers = self.experts.len();
-        let mut places = vec![Place::Gpu; layers];
-        match &self.order {
-            Some(order) => order[..n].iter().for_each(|&l| places[l] = Place::Cpu),
-            None => (0..n).for_each(|i| places[(2 * i + 1) * layers / (2 * n)] = Place::Cpu),
+        let (mut places, movable) = (vec![Place::Gpu; self.experts.len()], self.movable());
+        match self.order {
+            Some(_) => movable[..n].iter().for_each(|&l| places[l] = Place::Cpu),
+            None => (0..n).for_each(|i| places[movable[(2 * i + 1) * movable.len() / (2 * n)]] = Place::Cpu),
         }
         places
     }
@@ -133,8 +138,9 @@ impl Footprint<'_> {
         let context = wishes.context.unwrap_or(CONTEXT.min(self.longest));
         let chunks = wishes.chunk.map_or(self.chunks.clone(), |chunk| vec![chunk]);
         let (head, last_head) = (wishes.head.unwrap_or(true), wishes.head.unwrap_or(false));
+        let movable = self.movable().len();
         if let Some(n) = wishes.cpu_layers {
-            ensure!(n <= layers, "{n} layers on the CPU: the model has {layers}");
+            ensure!(n <= movable, "{n} layers on the CPU: the model has {movable}");
         }
         let on_cpu = |n: &usize| wishes.cpu_layers.is_none_or(|wanted| *n == wanted);
 
@@ -147,7 +153,7 @@ impl Footprint<'_> {
         }
         if known(Place::Cpu) {
             let chunk = chunks[0];
-            let with = |head| (1..=layers).filter(on_cpu).map(move |n| (context, chunk, head, self.on_cpu(n)));
+            let with = |head| (1..=movable).filter(on_cpu).map(move |n| (context, chunk, head, self.on_cpu(n)));
             plans.extend(with(head).filter(|_| self.keep_head));
             plans.extend(with(last_head));
         }
@@ -254,6 +260,13 @@ mod tests {
         assert_eq!(chosen(&model, 4), [5, 15, 25, 35]);
         model.order = Some((0..40).rev().collect());
         assert_eq!(chosen(&model, 3), [37, 38, 39]);
+        // layers without a feed-forward block have nothing to move
+        model.experts[38] = 0;
+        assert_eq!(chosen(&model, 3), [36, 37, 39]);
+        model.order = None;
+        assert!((0..=39).all(|n| chosen(&model, n).len() == n && !chosen(&model, n).contains(&38)));
+        model.experts[38] = 20;
+        model.order = Some((0..40).rev().collect());
         // a buffer for a part of a layer
         model.buffer = Box::new(|_, bytes| bytes / 4);
         assert_eq!(model.in_vram(&model.on_cpu(3)), 37 * 20 + 5);

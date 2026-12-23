@@ -15,6 +15,7 @@ monopoly-glm.workspace = true
 monopoly-inkling.workspace = true
 monopoly-gemma.workspace = true
 monopoly-lfm.workspace = true
+monopoly-mistral.workspace = true
 monopoly-muse.workspace = true
 monopoly-qwen35.workspace = true
 monopoly-qwen4.workspace = true

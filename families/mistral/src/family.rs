@@ -1,0 +1,64 @@
+//! The family as the programs see it.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use anyhow::Result;
+use monopoly_core::{Gguf, Header, Tokenizer};
+use monopoly_engine::{Config as _, Network};
+use monopoly_runtime::{ChatFormat, Family, Free, ImageEncoder, Options, Plan};
+
+use crate::config::{ARCHITECTURE, Config};
+use crate::Engine;
+use crate::model::Model;
+
+pub struct Mistral;
+
+impl Family for Mistral {
+    fn name(&self) -> &str {
+        "Mistral"
+    }
+
+    fn architectures(&self) -> &[&str] {
+        &[ARCHITECTURE]
+    }
+
+    fn options(&self) -> &[&str] {
+        &["cpu-layers", "drafter", "images", "kv", "lora", "no-record"]
+    }
+
+    fn plan(&self, model: &Header, options: &Options, free: Free) -> Result<Plan> {
+        monopoly_engine::plan::<Model>(model, &Config::from_gguf(model)?, &from(options, model)?, free)
+    }
+
+    fn load(
+        &self,
+        model: Gguf,
+        options: &Options,
+        progress: &mut dyn FnMut(&str, usize, usize),
+    ) -> Result<Box<dyn monopoly_runtime::Engine>> {
+        let options = from(options, &model)?;
+        Ok(Box::new(Engine::load(model, &options, &mut |done, all| progress("layers", done, all))?))
+    }
+
+    fn chat(&self, model: &Header, tokenizer: Arc<Tokenizer>) -> Result<Arc<dyn ChatFormat>> {
+        Model::chat(model, tokenizer, None)
+    }
+
+    fn image_encoder(&self, model: &Header, encoder: &Path) -> Result<Box<dyn ImageEncoder>> {
+        monopoly_engine::image_encoder::<Model>(model, encoder)
+    }
+}
+
+/// The options in the engine's terms, with the drafting layer beside the model unless one is named or none is wanted.
+/// Keys and values are in 8 bits if nothing is said: only every fifth layer has some, of a single head.
+fn from(options: &Options, model: &Header) -> Result<monopoly_engine::Options> {
+    let mut own: monopoly_engine::Options = options.try_into()?;
+    if options.kv.is_none() {
+        own.kv = "q8".parse()?;
+    }
+    if own.drafter.is_some() || own.drafts == Some(0) {
+        return Ok(own);
+    }
+    Ok(monopoly_engine::Options { drafter: crate::model::beside(&model.paths[0], model), ..own })
+}

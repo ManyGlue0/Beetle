@@ -170,13 +170,21 @@ MP_KERNEL void mp_head_input(const float* __restrict__ e, const float* __restric
 }
 
 // Between the products of a feed-forward block, grid (N / 256, T): z = act(gate) * up, [T][N], also quantized; act 0: silu,
-// 1: gelu. The rows of gate are `gate_row` values apart, and those of up `up_row`. N: a multiple of 32.
+// 1: gelu, 2: without a gate, z = max(limit tanh(up / limit), 0)^2. The rows of gate are `gate_row` values apart, and those of up `up_row`. N: a multiple of 32.
 MP_KERNEL void mp_gated(const float* __restrict__ gate, int gate_row, const float* __restrict__ up, int up_row, int act,
-                         float* __restrict__ z, int8_t* __restrict__ zq, float* __restrict__ zd, int N) {
+                         float limit, float* __restrict__ z, int8_t* __restrict__ zq, float* __restrict__ zd, int N) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= N) return;
     const size_t t = blockIdx.y, out = t * N + i;
-    const float g = gate[t * gate_row + i], v = (act == 0 ? siluf(g) : geluf(g)) * up[t * up_row + i];
+    const float u = up[t * up_row + i];
+    float v;
+    if (act == 2) {
+        const float s = fmaxf(limit * tanhf(u / limit), 0.0f);
+        v = s * s;
+    } else {
+        const float g = gate[t * gate_row + i];
+        v = (act == 0 ? siluf(g) : geluf(g)) * u;
+    }
     const float amax = warp_max(fabsf(v));
     const float d = amax / 127.0f;
     z[out] = v;

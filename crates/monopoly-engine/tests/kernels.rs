@@ -123,13 +123,15 @@ fn norms_and_activations() {
     let rows = gate.chunks(n).zip(up.chunks(n)).flat_map(|(g, u)| [g, u]).collect::<Vec<_>>().concat();
     for (both, stride, second) in [([&gate[..], &up].concat(), n, t * n), (rows, 2 * n, n)] {
         let both = gpu.upload(&both).unwrap();
-        let silu = |g: f32| g / (1.0 + (-g).exp());
-        let gelu = |g: f32| 0.5 * g * (1.0 + (0.7978846 * (g + 0.044715 * g.powi(3))).tanh());
-        for (act, f) in [(0i32, &silu as &dyn Fn(f32) -> f32), (1, &gelu)] {
-            let want: Vec<f32> = gate.iter().zip(&up).map(|(&g, u)| f(g) * u).collect();
+        let silu = |g: f32, u: f32| g / (1.0 + (-g).exp()) * u;
+        let gelu = |g: f32, u: f32| 0.5 * g * (1.0 + (0.7978846 * (g + 0.044715 * g.powi(3))).tanh()) * u;
+        let limit = 1.5f32;
+        let square = |_: f32, u: f32| (limit * (u / limit).tanh()).max(0.0).powi(2);
+        for (act, f) in [(0i32, &silu as &dyn Fn(f32, f32) -> f32), (1, &gelu), (2, &square)] {
+            let want: Vec<f32> = gate.iter().zip(&up).map(|(&g, &u)| f(g, u)).collect();
             gpu.launch("mp_gated", (n.div_ceil(256), t), 256, args![
-                both.ptr, stride as i32, both.at(second * 4), stride as i32, act, out.ptr, q.q8().values,
-                q.q8().scales, n as i32,
+                both.ptr, stride as i32, both.at(second * 4), stride as i32, act, limit, out.ptr,
+                q.q8().values, q.q8().scales, n as i32,
             ])
             .unwrap();
             let values: Vec<i8> = gpu.read(q.q8().values, t * n).unwrap();
