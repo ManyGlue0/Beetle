@@ -31,9 +31,6 @@
         if ([BitConverter]::ToString($hash).Replace('-', '') -ne $wanted) { throw 'The download is damaged, try again.' }
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         [IO.Compression.ZipFile]::ExtractToDirectory((Join-Path $new $file), $new)
-        $program = Join-Path $new 'beetle\beetle.exe'
-        & $program --version | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw 'The program does not run on this system.' }
 
         # only a folder with nothing but a release in it is replaced
         if (Test-Path $folder) {
@@ -43,19 +40,27 @@
             if ($other) { throw "$folder has something else in it: $($other[0].Name)" }
             # Move-Item would move file by file if this does not work, and leave the folder half empty
             try { [IO.Directory]::Move($folder, (Join-Path $new 'old')) }
-            catch { throw "Beetle is running. Close it and try again. ($_)" }
+            catch { throw "Beetle is running, or Windows is still checking it. Close it, wait a moment and try again. ($_)" }
         }
-        try { [IO.Directory]::Move((Join-Path $new 'beetle'), $folder) }
+        # it runs only where it stays: Windows may hold a program for a moment after its first start
+        try {
+            [IO.Directory]::Move((Join-Path $new 'beetle'), $folder)
+            $program = Join-Path $folder 'beetle.exe'
+            $version = & $program --version
+            if ($LASTEXITCODE -ne 0) { throw 'The program does not run on this system.' }
+        }
         catch {
-            if (Test-Path (Join-Path $new 'old')) { [IO.Directory]::Move((Join-Path $new 'old'), $folder) }
+            if (Test-Path (Join-Path $new 'old')) {
+                if (Test-Path $folder) { [IO.Directory]::Move($folder, (Join-Path $new 'failed')) }
+                [IO.Directory]::Move((Join-Path $new 'old'), $folder)
+            }
             throw
         }
     }
     finally {
         Remove-Item $new -Recurse -Force -ErrorAction SilentlyContinue
     }
-    $program = Join-Path $folder 'beetle.exe'
-    Write-Host "Installed $(& $program --version) in $folder"
+    Write-Host "Installed $version in $folder"
 
     if ($folder -eq $own) {
         # as it is stored, with the variables in it
