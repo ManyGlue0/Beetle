@@ -21,7 +21,7 @@ guesses ahead and the large one checks the guesses:
 | LFM3-1.7B, Q8_0 | 2 GB | 251 / 329 | **328 / 541** |
 | Mistral 5 Nano, UD-IQ3_XXS | 41 GB | 31 | **52** |
 | DeepSeek V4 Flash, IQ2_XXS | 87 GB | | 7.5 |
-| GLM-5.3-Flash, UD-IQ2_XXS | 95 GB | | 5.2 |
+| GLM-5.3-Flash, UD-IQ2_XXS | 102 GB | | 5.2 |
 
 The experts of the last three do not fit in VRAM, and llama.cpp was not measured with the last two.
 [docs/PERFORMANCE.md](docs/PERFORMANCE.md) has all models, prompts, long contexts, and how it was measured.
