@@ -48,7 +48,7 @@ and start by hand.
 monopoly chat gemma-4-12b                      # asks whether to download it, then talks with you
 monopoly serve qwen4-35b --images              # an OpenAI API at http://127.0.0.1:8080/v1
 monopoly say lfm3-audio-2b "Good morning!"     # speaks
-monopoly plan mistral-5-nano                   # what would go to VRAM, RAM and the SSD
+monopoly plan qwen4-35b                        # what of it goes to VRAM, RAM and the SSD
 ```
 
 Nothing has to be set up: Monopoly picks the largest file that suits your card, and works out what goes where. GGUF files
