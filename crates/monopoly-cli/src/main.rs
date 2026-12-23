@@ -327,6 +327,25 @@ enum Dev {
         /// Process the tokens one by one instead of as a batch
         #[arg(long)]
         steps: bool,
+        /// Only the logits after the last LAST tokens, which come one by one after all others as one prompt
+        #[arg(long)]
+        last: Option<usize>,
+        /// Turn special-token strings in the text into their tokens
+        #[arg(long)]
+        special: bool,
+    },
+    /// How well a model foresees each next token of a text: the mean loss and how often its best guess was right, for
+    /// every BLOCK tokens
+    Loss {
+        #[command(flatten)]
+        load: Load,
+        text: PathBuf,
+        /// Tokens of the text to take
+        #[arg(short, default_value_t = 2048)]
+        n: usize,
+        /// Tokens to report together
+        #[arg(long, default_value_t = 256)]
+        block: usize,
         /// Turn special-token strings in the text into their tokens
         #[arg(long)]
         special: bool,
@@ -384,7 +403,9 @@ impl Command {
             | Self::Serve { load, .. }
             | Self::Bench { load, .. }
             | Self::Plan { load, .. }
-            | Self::Dev(Dev::Logits { load, .. } | Dev::Replay { load, .. }) => Some(&mut load.model),
+            | Self::Dev(Dev::Logits { load, .. } | Dev::Loss { load, .. } | Dev::Replay { load, .. }) => {
+                Some(&mut load.model)
+            }
             Self::Pack { model, .. }
             | Self::Train(train::TrainArgs { model, .. })
             | Self::Dev(
@@ -598,15 +619,26 @@ fn model_name(path: &Path) -> String {
 
 fn dev(command: Dev) -> Result<()> {
     match command {
-        Dev::Logits { load, text, out, n, steps, special } => {
+        Dev::Logits { load, text, out, n, steps, last, special } => {
             let mut engine = generate::load(&load.model, &load.options()?)?;
             let (text, tokenizer) = (std::fs::read_to_string(text)?, engine.tokenizer());
             let mut tokens = if special { tokenizer.encode_start(&text)? } else { tokenizer.encode_text(&text)? };
             tokens.truncate(n);
-            let logits = engine.all_logits(&tokens, steps)?;
+            let logits = match last {
+                Some(last) => generate::last_logits(engine.as_mut(), &tokens, last)?,
+                None => engine.all_logits(&tokens, steps)?,
+            };
             std::fs::create_dir_all(&out)?;
             npy::write(&out.join("tokens.npy"), "<i4", &[tokens.len()], &tokens)?;
-            npy::write(&out.join("logits.npy"), "<f4", &[tokens.len(), logits.len() / tokens.len()], &logits)?;
+            let rows = last.map_or(tokens.len(), |last| last.clamp(1, tokens.len()));
+            npy::write(&out.join("logits.npy"), "<f4", &[rows, logits.len() / rows], &logits)?;
+        }
+        Dev::Loss { load, text, n, block, special } => {
+            let mut engine = generate::load(&load.model, &load.options()?)?;
+            let (text, tokenizer) = (std::fs::read_to_string(text)?, engine.tokenizer());
+            let mut tokens = if special { tokenizer.encode_start(&text)? } else { tokenizer.encode_text(&text)? };
+            tokens.truncate(n);
+            generate::loss(engine.as_mut(), &tokens, block.max(1))?;
         }
         Dev::Replay { load, recordings } => {
             let mut engine = generate::load(&load.model, &load.options()?)?;

@@ -240,6 +240,44 @@ impl Recording {
     }
 }
 
+/// The logits after each of the `last` tokens, of which all but the first are read one by one.
+pub fn last_logits(engine: &mut dyn Engine, tokens: &[u32], last: usize) -> Result<Vec<f32>> {
+    ensure!(!tokens.is_empty(), "there are no tokens to read");
+    engine.wait_ready()?;
+    let mut logits = Vec::new();
+    for end in tokens.len() - last.clamp(1, tokens.len())..tokens.len() {
+        engine.begin(ONE, &tokens[..=end].to_vec().into(), false, &mut |_| true)?.context("not read")?;
+        logits.extend(engine.last_logits()?);
+    }
+    Ok(logits)
+}
+
+/// Print the mean loss of the next tokens and how many of them were the best guess, for every `block` tokens.
+pub fn loss(engine: &mut dyn Engine, tokens: &[u32], block: usize) -> Result<()> {
+    ensure!(tokens.len() > 1, "the text has to have two tokens or more");
+    engine.wait_ready()?;
+    let logits = engine.all_logits(tokens, false)?;
+    let rows: Vec<(f64, bool)> = logits
+        .chunks_exact(logits.len() / tokens.len())
+        .zip(&tokens[1..])
+        .map(|(row, &next)| {
+            let most = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let sum: f64 = row.iter().map(|&v| f64::from(v - most).exp()).sum();
+            (sum.ln() - f64::from(row[next as usize] - most), row[next as usize] == most)
+        })
+        .collect();
+    let line = |rows: &[(f64, bool)]| {
+        let n = rows.len() as f64;
+        let right = rows.iter().filter(|r| r.1).count() as f64;
+        format!("loss {:.3}, right {:.1}%", rows.iter().map(|r| r.0).sum::<f64>() / n, 100.0 * right / n)
+    };
+    for (i, rows) in rows.chunks(block).enumerate() {
+        println!("tokens {:>6} to {:>6}: {}", i * block + 1, i * block + rows.len(), line(rows));
+    }
+    println!("all: {}", line(&rows));
+    Ok(())
+}
+
 /// Follow a recording and tell where this engine would have gone on with another token.
 pub fn replay(engine: &mut dyn Engine, recording: &Recording) -> Result<()> {
     let Recording { prompt, output, logits } = recording;

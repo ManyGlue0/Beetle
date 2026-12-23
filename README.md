@@ -10,8 +10,8 @@ GLM-5.3-Flash, with 89 GiB of experts streamed from an SSD, is as fast as in GLM
 2 has everything InklingEngine has: both of its drafters, images, LoRA adapters and [training them](docs/TRAINING.md),
 and experts in RAM if VRAM is short. DeepSeek V4 Flash, 81 GiB and streamed from an SSD too, gives the same tokens as
 DeepSeek-SSD, reads prompts faster and writes about as fast or a little faster. The dense models from Qwen3.5 to 3.8,
-Muse Glimmer, LFM from 2 to 3 and Gemma 4 are new here, with images, parallel requests and LoRA adapters, and all but
-LFM with drafts. Layers that do not fit in VRAM run on the CPU. So is d1 new, which answers questions with probabilities
+Muse Glimmer, LFM from 2 to 3, Gemma 4 and Mistral 5 Nano are new here, with images, parallel requests and LoRA
+adapters, and all but LFM with drafts. Layers that do not fit in VRAM run on the CPU. So is d1 new, which answers questions with probabilities
 instead of writing.
 The plan is in [docs/DESIGN.md](docs/DESIGN.md), and [docs/ADDING-A-FAMILY.md](docs/ADDING-A-FAMILY.md) tells how to
 add a family.
@@ -27,6 +27,7 @@ Monopoly brings four engines together, and adds to them:
 | Qwen3.5 to 3.8, the dense ones (tried: 3.5 with 0.8B and 3.8 with 27B) | written for Monopoly |
 | Muse Glimmer 1.0 and 1.5 | written for Monopoly |
 | Gemma 4: E2B, E4B, 12B, 26B-A4B and 31B | written for Monopoly |
+| Mistral 5 Nano | written for Monopoly |
 | LFM 2, 2.5 and 3, dense, with experts and with images; the decision models d1-2B and d1-3B | written for Monopoly |
 
 ## Building
@@ -65,16 +66,20 @@ noted in `hot-experts.txt` beside the model, so that the next run starts with th
 three. It takes as much room as the experts do in the model, 89 GiB for GLM-5.3-Flash.
 
 The other families but Inkling do the same when their experts fit neither in VRAM nor in the free RAM, or need more RAM
-than `--ram` allows. Qwen4 then reads prompts twice as fast with its experts packed, and `--chunk 4096` makes long prompts
-faster still, but takes VRAM from the experts.
+than `--ram` allows. Packing helps them too: Qwen4 then reads prompts twice as fast, and Mistral 5 Nano up to one and a
+half times. For Qwen4, `--chunk 4096` makes long prompts faster still, but takes VRAM from the experts.
+
+Of Mistral 5 Nano, `mistral-5-nano:UD-IQ2_XXS` (27 GB) writes fastest. The usual `UD-IQ3_XXS` (41 GB) foresees texts almost
+as well as `UD-Q4_K_XL` (53 GB) and is much faster than that: [the numbers](docs/PORTS.md#mistral-5-nano-against-llamacpp).
 
 `--images` loads the image encoder, an `mmproj-*.gguf` in the model's folder or the one above, or the file named with
 `--images=FILE`. In `chat`, `/image FILE` then shows the model a picture.
 
 Inkling, Muse and Gemma write faster with a second, small model that guesses their next tokens. For Inkling that is a
 DSpark file (`dspark-*.gguf`) or the folder of a DFlash2, for Muse a DFlash or DFlash2 file (`dflash-*.gguf`), and for
-Gemma the assistant of its size (`mtp-*.gguf`). One in the model's
-folder or the one above is used without asking; `--drafter` names another, and `--draft 0` does without.
+Gemma the assistant of its size (`mtp-*.gguf`). One in the model's folder or the one above is used without asking;
+`--drafter` names another, and `--draft 0` does without. Mistral 5 Nano has one too (`mtp-*.gguf`), but on a card with 24 GB
+its experts need the room more, and it writes faster without.
 
 `--lora FILE` loads an adapter, in llama.cpp's format, that changes how Qwen3.5 to 3.8, Muse, LFM, Gemma or Inkling write.
 `monopoly train` makes one for Inkling from your own examples or from a dataset on Hugging Face: see [docs/TRAINING.md](docs/TRAINING.md).

@@ -380,6 +380,37 @@ gives.
 On a card with 24 GB that also runs the desktop, the 31B gets a context of 16384 tokens with its drafter, and the image
 encoder visits the GPU from RAM.
 
+## Mistral 5 Nano, against llama.cpp
+
+Compared in December 2026 with Unsloth's files of NemoChonk Nano 95B A7B. None fits in 24 GB of VRAM. llama.cpp has as
+many layers in VRAM as fit (`-ncmoe`) and the other experts in RAM, which it reads from the file again when RAM is short;
+Monopoly keeps the experts of 6 layers in RAM for the CPU with the smallest file, and streams those of the other two from
+the SSD. About 20 GB of RAM were free. The prompt has 6000 tokens, and llama.cpp reads it with `-ub 2048`. Writing is the
+mean of three chat prompts with 200 tokens each, through the servers, after both have written before.
+
+| | Prompt, llama.cpp | Monopoly | Writing, llama.cpp | Monopoly | Loss |
+|---|---|---|---|---|---|
+| UD-IQ2_XXS, 27 GB | 1,700 tok/s | 2,250 tok/s | 61 tok/s | 97 tok/s | 2.10 |
+| UD-IQ3_XXS, 41 GB | 870 tok/s | 1,070 tok/s | 31 tok/s | 52 tok/s | 2.00 |
+| UD-Q4_K_XL, 53 GB | about 55 tok/s | 870 tok/s | 24 tok/s | 32 tok/s | 1.99 |
+
+The loss is that of `monopoly dev loss` over 4000 tokens of this project's texts and code; lower is better. With the 53 GB
+file packed (45 GB more on the SSD), prompts of 2048 and 8192 tokens go from 630 and 910 to 930 and 1,100 tok/s, and
+writing gets 7 to 10% faster. Drafts do not pay: with 27 GB it writes 60 to 73 tok/s with them.
+
+- **Logits:** after 6000 tokens of plain text, where the attention picks 2048 of the positions, the most likely token is the
+  same 24 times out of 24 with 27 GB, with a KL divergence of 0.0007 on average; llama.cpp differs from itself by 0.0005
+  when it reads in other chunks. With 41 GB it is the same 40 times out of 40 over a short chat (0.021), and with 53 GB 12
+  out of 12 after 500 tokens (0.005).
+- **What to compare on:** the model foresees the words of a user badly, with a loss above 6 where the same text outside of a
+  message has 2.2. There both engines differ a lot from each other and from themselves, by 0.4 on average.
+- **Images:** the encoder's output is 3 to 5% away from llama.cpp's on the CPU, and llama.cpp's on the GPU 7 to 21%. With the
+  same effort the answers about a picture are the same. A picture of 747 tokens takes 0.25 s.
+- **Tools:** calls, forced calls, JSON of a schema, three requests at once, also with pictures, and a call from a picture were
+  tried through the server with 27 GB.
+- **Reasoning:** `reasoning_effort` `none` is `low` here, the least the model knows; its own template takes it for
+  `high`.
+
 ## The image encoder
 
 The families' encoders are one now. It computes in half precision on the tensor cores, as Inkling's did before. Times on

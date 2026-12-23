@@ -249,7 +249,7 @@ Before the first release, each family with text, images, drafts and LoRA adapter
 12. **Gemma 4**, all sizes: dense or with experts, embeddings per layer in the small ones, and drafters in files of their
     own. Done, except for hearing: that comes with milestone 14.
 13. **Mistral 5 Nano**: DeltaNets, sparse attention, hyper-connections and 512 experts in a small space, in VRAM, in RAM and
-    on the SSD.
+    on the SSD. Done.
 14. **Audio input**, in the server and in `chat`.
 15. **Video input**, as a series of pictures.
 16. **Spoken answers**, for the models that can speak.

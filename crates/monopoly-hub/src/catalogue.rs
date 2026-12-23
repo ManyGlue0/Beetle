@@ -83,6 +83,15 @@ pub const CATALOGUE: &[Line] = &[
         drafter: "mtp-gemma-4-31B-it.gguf",
         ..line("gemma-4-31b", "unsloth/gemma-4-31B-it-GGUF", "gemma-4-31B-it-", "UD-Q4_K_XL")
     },
+    Line {
+        encoder: "mmproj-F16.gguf",
+        ..line(
+            "mistral-5-nano",
+            "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+            "NemoChonk-Nano-95B-A7B-Preview-",
+            "UD-IQ3_XXS",
+        )
+    },
     line("lfm3-1.7b", "LiquidAI/LFM3-1.7B-GGUF", "LFM3-1.7B-", "Q8_0"),
     Line {
         encoder: "mmproj-LFM3-VL-2B-F16.gguf",

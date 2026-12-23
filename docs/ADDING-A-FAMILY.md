@@ -97,7 +97,9 @@ Then:
 - **Adapters:** nothing, as long as matrices are loaded by the `Loader` and multiplied by `Step::product` or `products`.
 - **Layers in RAM:** what `Loader::feed_forward` and `Loader::experts` load can stay in RAM for the CPU, and
   `Pass::feed_forward` and `Pass::experts` see to it. The family only lists `cpu-layers` among its options.
-- **Tests:** `monopoly-testing` writes small models with `Build` and has what all families check, such as `adapters`.
+- **Experts on the SSD:** `Family::streamed` names them; see step 4.
+- **Tests:** `monopoly-testing` writes small models with `Build` and has what all families check, such as `adapters`,
+  `on_the_disk` and `on_the_cpu`.
 
 `families/muse/src/model.rs` shows all of it. Steps 1, 2 and 6 to 9 are the same as for any family.
 
@@ -195,6 +197,8 @@ What has cost time before:
   has to name its tensors with experts in `Family::streamed`, with `monopoly_engine::expert_names`.
 - `keep_head`: whether drafting still pays when layers are on the CPU, as for dense models.
 - `chunks`: how many tokens of a prompt to process at once, and a smaller number for when room is short.
+- `long_chunks`: larger numbers for experts on the SSD, where a prompt reads faster the more of it shares a read. One is
+  taken if it leaves most of the VRAM for experts.
 - `longest`: the most tokens a context can have.
 
 The plan says how long a context there is room for, what chunk to take, and where each layer's experts go.
@@ -278,7 +282,10 @@ In the order in which they help:
    with a positive `ssm_a` a DeltaNet's state grows without end.
 3. **The real model against the reference**: `monopoly dev logits model.gguf text.txt out` writes the logits after each
    token as `.npy`, with `--steps` token by token. Compare the top token, and the largest and the mean difference. A
-   long prompt finds what a short one does not, such as windows and positions beyond the first chunk.
+   long prompt finds what a short one does not, such as windows and positions beyond the first chunk;
+   `--last 24` writes only the last 24, since all of them take a lot of room. Take plain text or the model's own answers:
+   many models foresee a user's words badly, and there every rounding shows. `monopoly dev loss` tells how well a model
+   foresees a text, which also finds a mistake that both engines make.
 4. **Greedy text** of a few hundred tokens: `monopoly run model.gguf "..." -n 300 --temperature 0`. Where it leaves the
    reference's, the two best logits have to be close.
 5. **The programs**: `chat` over several turns, `serve` with tools, JSON output and `--parallel`.
