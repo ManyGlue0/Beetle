@@ -1,10 +1,12 @@
 # Beetle
 
+![Beetle: big AI models on one small card](docs/images/banner.png)
+
 **One fast inference engine for many model families, on a single NVIDIA GPU.** It chats in the terminal and serves an
 OpenAI-compatible API, with pictures, sounds, videos, speech, tools and structured output. Models that are larger than your
 VRAM run too: part of them on the CPU, or their experts straight from the SSD.
 
-![A chat with Gemma 4 26B in the terminal, at the speed of an RTX 3090](https://raw.githubusercontent.com/ManyGlue0/Beetle/main/docs/images/chat.gif)
+![A chat with Gemma 4 26B in the terminal, at the speed of an RTX 3090](docs/images/chat.gif)
 
 How fast it writes, in tokens per second on an RTX 3090 (24 GB). The second number is with drafts, for which a small model
 guesses ahead and the large one checks the guesses:

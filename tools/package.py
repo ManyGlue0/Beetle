@@ -1,5 +1,5 @@
 """Pack a release: beetle-<platform>.zip, or .tar.gz for Linux, with the program, README.md, the licenses
-and docs/*.md in a folder beetle/, and a .sha256 file next to it, as sha256sum writes it.
+and docs in a folder beetle/, and a .sha256 file next to it, as sha256sum writes it.
 
 Usage: python tools/package.py PROGRAM PLATFORM [FOLDER]
   e.g. python tools/package.py target/portable/dist/beetle.exe windows-x64
@@ -26,6 +26,8 @@ files = [(program, "beetle.exe" if platform.startswith("windows") else "beetle",
 files += [(os.path.join(root, name), name, 0o644) for name in ("README.md", "LICENSE", "NOTICE")]
 files += [(os.path.join(root, "target", "THIRD_PARTY_LICENSES.txt"), "THIRD_PARTY_LICENSES.txt", 0o644)]
 files += [(os.path.join(root, "docs", name), f"docs/{name}", 0o644) for name in docs]
+images = sorted(os.listdir(os.path.join(root, "docs", "images")))
+files += [(os.path.join(root, "docs", "images", name), f"docs/images/{name}", 0o644) for name in images]
 if missing := [path for path, _, _ in files if not os.path.isfile(path)]:
     sys.exit("missing: " + ", ".join(missing))
 
