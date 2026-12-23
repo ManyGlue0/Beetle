@@ -170,6 +170,12 @@ fn streams() {
 }
 
 #[test]
+fn on_the_disk() {
+    let _alone = alone();
+    monopoly_testing::on_the_disk(|options| load(Moe, options), VOCAB);
+}
+
+#[test]
 fn on_the_cpu() {
     let _alone = alone();
     for version in [Lfm2, Moe, Lfm3] {

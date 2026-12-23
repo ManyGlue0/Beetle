@@ -14,6 +14,7 @@ use monopoly_cuda::ops::{self, Matrix, Rows};
 use monopoly_cuda::shortconv::{self, ShortConv};
 use monopoly_cuda::{DevBuf, Gpu, args, attention};
 use monopoly_runtime::ImageRows;
+use monopoly_store::Buffered;
 
 use crate::load::{Embed, FeedForward, Soften};
 use crate::network::{Memory, Network};
@@ -39,6 +40,8 @@ pub struct Pass<'a, N> {
     pub images: &'a [ImageRows],
     /// The layers whose feed-forward blocks stay in RAM.
     pub offload: Option<&'a Offload>,
+    /// The experts that stay on the disk.
+    pub disk: Option<&'a Buffered>,
     /// Which tokens see each other, if they do not only see those before them.
     pub sets: Option<&'a Seen>,
     /// Where there is a window: how far each token sees (`Prefix::ends`), if not only up to itself; or 0.

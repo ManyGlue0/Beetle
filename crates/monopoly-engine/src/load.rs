@@ -107,7 +107,7 @@ pub struct Loader<'a> {
     /// Memory for what is read.
     read: RefCell<[Vec<u8>; TOGETHER]>,
     adapter: Option<Adapter>,
-    /// The layers that stay in RAM.
+    /// The layers that stay in RAM or on the disk.
     pub(crate) homes: Option<Homes>,
 }
 

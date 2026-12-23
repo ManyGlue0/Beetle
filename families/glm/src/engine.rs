@@ -113,7 +113,7 @@ pub(crate) fn plan(model: &Header, cfg: &Config, options: &Options, free: Free) 
     let longest = cfg.context_length;
     let context_ok = options.context.is_none_or(|n| (1..=longest).contains(&n));
     ensure!(context_ok, "the model's context has {longest} tokens");
-    let layers = monopoly_store::layers(model, EXPERTS)?;
+    let layers = monopoly_store::layers(model, &EXPERTS)?;
     let layers = layers.iter().filter(|l| l.index < cfg.n_layer + drafts);
     let rest = |context: usize, chunk, head| {
         let positions = context.next_multiple_of(cfg.idx_pool);
@@ -155,7 +155,7 @@ impl Engine {
         let head = drafts > 0;
 
         let tokenizer = Arc::new(Tokenizer::from_gguf(&model)?);
-        let layers = monopoly_store::layers(&model, EXPERTS)?;
+        let layers = monopoly_store::layers(&model, &EXPERTS)?;
         let layers: Vec<_> = layers.into_iter().filter(|l| l.index < cfg.n_layer + drafts).collect();
         let packed = monopoly_store::find(&model, &layers)?;
         let profile = options.profile.as_deref().map(Profile::load).transpose()?.unwrap_or_default();

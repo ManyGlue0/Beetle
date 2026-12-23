@@ -1,4 +1,4 @@
-//! A file with every expert in one piece, so that loading one takes a single large read. In a GGUF its three matrices
+//! A file with every expert in one piece, so that loading one takes a single large read. In a GGUF its matrices
 //! are far apart.
 //!
 //! The format is GLM-SSD's: a header, then every layer's experts as the store lays them out. The header is filled up to
@@ -208,7 +208,7 @@ pub fn pack(model: &Header, layers: &[Layer], path: &Path, mut progress: impl Fn
     std::fs::rename(&unfinished, path).with_context(|| format!("naming {}", path.display()))
 }
 
-/// Lay out `n` experts of a layer from its three tensors.
+/// Lay out `n` experts of a layer from its tensors.
 fn gather(files: &[File], l: &Layer, first: usize, n: usize, source: &mut Pages, out: &mut [u8]) -> Result<()> {
     out.fill(0);
     for ((t, bytes), start) in l.tensors.iter().zip(l.shape.parts).zip(l.shape.starts()) {

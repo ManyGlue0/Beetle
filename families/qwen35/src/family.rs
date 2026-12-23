@@ -24,7 +24,11 @@ impl Family for Qwen35 {
     }
 
     fn options(&self) -> &[&str] {
-        &["cpu-layers", "images", "kv", "lora", "no-record"]
+        &["cpu-layers", "forget", "images", "kv", "lora", "no-record", "ram"]
+    }
+
+    fn streamed<'a>(&self, model: &'a Header) -> Option<Vec<&'a str>> {
+        monopoly_engine::expert_names(model)
     }
 
     fn plan(&self, model: &Header, options: &monopoly_runtime::Options, free: Free) -> Result<Plan> {

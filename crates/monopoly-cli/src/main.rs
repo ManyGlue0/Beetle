@@ -250,8 +250,8 @@ struct Special {
     /// Qwen3.5, Muse, LFM, Inkling: a LoRA adapter in llama.cpp's GGUF format, which changes how the model writes
     #[arg(long, value_name = "FILE")]
     lora: Option<PathBuf>,
-    /// GLM, DeepSeek: RAM for experts, in GiB; most of what is free if not given. Qwen4: the same, and if the CPU would
-    /// need more for its layers, all experts are read from the disk instead
+    /// Models with experts but Inkling: RAM for them, in GiB; most of what is free if not given. If they fit neither in
+    /// VRAM nor there, they are read from the disk
     #[arg(long)]
     ram: Option<f64>,
     /// GLM: tokens of a prompt that go through all layers before the next ones do; each time all experts are read
@@ -261,7 +261,7 @@ struct Special {
     /// faster, but not quite what the model would do
     #[arg(long)]
     margin: Option<f32>,
-    /// GLM, DeepSeek, Qwen4 from the disk: do not note in hot-experts.txt beside the model which experts were used
+    /// Experts from the disk: do not note in hot-experts.txt beside the model which experts were used
     #[arg(long)]
     forget: bool,
     /// Launch every kernel on its own instead of replaying a recorded step
@@ -523,8 +523,8 @@ fn plan(load: &Load, parallel: usize) -> Result<()> {
     let [gpu, cpu, disk] = [Place::Gpu, Place::Cpu, Place::Disk].map(|place| plan.count(place));
     let kind = if model.tensors.iter().any(|t| t.name.contains("_exps.")) { "experts" } else { "feed-forward weights" };
     if disk > 0 {
-        let names = family.streamed().context("a family that streams has experts")?;
-        let layers = monopoly_store::layers(&model, names)?;
+        let names = family.streamed(&model).context("a family that streams has experts")?;
+        let layers = monopoly_store::layers(&model, &names)?;
         let packed = monopoly_store::find(&model, &layers)?;
         let file = packed.as_ref().map_or(&model.paths[0], |p| &p.path);
         let speed = monopoly_store::disk::speed(file)?;
@@ -558,10 +558,10 @@ fn plan(load: &Load, parallel: usize) -> Result<()> {
 fn pack(model: &Path, output: Option<PathBuf>) -> Result<()> {
     let model = Header::read(model)?;
     let family = monopoly_families::of(&model)?;
-    let Some(names) = family.streamed() else {
-        bail!("{} models are loaded whole, so packing their experts gains nothing", family.name())
+    let Some(names) = family.streamed(&model) else {
+        bail!("this {} model is loaded whole, so packing its experts gains nothing", family.name())
     };
-    let layers = monopoly_store::layers(&model, names)?;
+    let layers = monopoly_store::layers(&model, &names)?;
     if output.is_none()
         && let Some(packed) = monopoly_store::find(&model, &layers)?
     {

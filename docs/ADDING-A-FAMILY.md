@@ -191,7 +191,8 @@ What has cost time before:
 
 - `rest(context, chunk, head)`: the bytes of VRAM of everything but the routed experts: weights, state, buffers.
 - `experts`: the bytes of the routed experts of each layer, or of the feed-forward block for a dense model.
-- `places`: where the family can have them: `Gpu`, `Cpu`, `Disk`.
+- `places`: where the family can have them: `Gpu`, `Cpu`, `Disk`. The shared engine knows all three; a family on it only
+  has to name its tensors with experts in `Family::streamed`, with `monopoly_engine::expert_names`.
 - `keep_head`: whether drafting still pays when layers are on the CPU, as for dense models.
 - `chunks`: how many tokens of a prompt to process at once, and a smaller number for when room is short.
 - `longest`: the most tokens a context can have.

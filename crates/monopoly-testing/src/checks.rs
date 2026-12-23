@@ -156,6 +156,26 @@ pub fn on_the_cpu<N: Network>(load: impl Fn(Options) -> Engine<N>, layers: usize
     }
 }
 
+/// Experts from the disk, with room in VRAM and RAM for the fewest that work, do not change a bit.
+pub fn on_the_disk<N: Network>(load: impl Fn(Options) -> Engine<N>, vocabulary: usize) {
+    let mut whole = load(Options { cpu_layers: Some(0), chunk: Some(64), ..Options::default() });
+    let names = monopoly_engine::expert_names(whole.model()).unwrap();
+    let layers = monopoly_store::layers(whole.model(), &names).unwrap();
+    // the store's buffers are rounded up and have a page at their end
+    let bytes = 24 * layers.iter().map(|l| l.shape.slot()).max().unwrap();
+    let vram = 2 * whole.gpu().vram().charge(1).unwrap() + (1 << 16) + bytes;
+    let mut some = load(Options { stream: Some(vram), ram: Some(bytes), chunk: Some(64), ..Options::default() });
+    for n in [3, 200] {
+        let prompt = text(n, 7, vocabulary);
+        assert_eq!(begin(&mut whole, 0, &prompt), begin(&mut some, 0, &prompt), "{n} tokens");
+        for token in text(20, 8, vocabulary) {
+            whole.step(0, token).unwrap();
+            some.step(0, token).unwrap();
+            assert!(some.logits().unwrap() == whole.logits().unwrap(), "a step after {n} tokens");
+        }
+    }
+}
+
 /// An adapter for all of a model's matrices with layers of their own but routed experts, of several ranks, against the
 /// model with the same changes in its weights, which `merged` writes: in chunks, token by token, and with two streams
 /// at once.

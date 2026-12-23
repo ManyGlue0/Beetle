@@ -27,7 +27,7 @@ pub use experts::{Experts, Mixture, Score};
 pub use monopoly_cpu::Gating;
 pub use load::{Embed, FeedForward, Loader, Soften, Trunk, check, room};
 pub use network::{Config, DrafterShape, Memory, Network, Rope, Shape};
-pub use offload::{Later, Offload};
+pub use offload::{Later, Offload, expert_names};
 pub use pass::{After, Pass, Tokens};
 pub use plan::{Options, plan};
 pub use state::{Kept, Rooms, Scratch, Slots, State};

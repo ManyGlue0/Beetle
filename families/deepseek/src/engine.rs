@@ -119,7 +119,7 @@ pub(crate) fn plan(model: &Header, cfg: &Config, options: &Options, free: Free, 
             + SHORT * cfg.n_vocab * F32
     };
     let footprint = Footprint {
-        experts: monopoly_store::layers(model, EXPERTS)?.iter().map(|l| l.shape.slot() * l.experts).collect(),
+        experts: monopoly_store::layers(model, &EXPERTS)?.iter().map(|l| l.shape.slot() * l.experts).collect(),
         rest: Box::new(rest),
         ram: options.copies * State::copy_bytes(cfg),
         chunks: vec![chunk],
@@ -148,7 +148,7 @@ impl Engine {
         ensure!((1..=SHORT).contains(&streams), "{streams} streams (1 to {SHORT} are supported)");
 
         let tokenizer = Arc::new(Tokenizer::from_gguf(&model)?);
-        let layers = monopoly_store::layers(&model, EXPERTS)?;
+        let layers = monopoly_store::layers(&model, &EXPERTS)?;
         let packed = monopoly_store::find(&model, &layers)?;
         let profile = options.profile.as_deref().map(Profile::load).transpose()?.unwrap_or_default();
 

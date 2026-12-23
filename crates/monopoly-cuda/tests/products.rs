@@ -91,11 +91,9 @@ fn dense_batches_match_single_products() {
             ops::matmul(&b.gpu, &w, b.q.q8(), b.y(), t, Some(&b.scratch)).unwrap();
             check("split along K", t);
         }
-        if fmt != 10 {
-            for width in [8, 16, 32, 64, 128] {
-                ops::matmul_with(&b.gpu, &w, b.q.q8(), b.y(), t, None, width).unwrap();
-                check(&format!("tiles of {width}"), t);
-            }
+        for width in [8, 16, 32, 64, 128] {
+            ops::matmul_with(&b.gpu, &w, b.q.q8(), b.y(), t, None, width).unwrap();
+            check(&format!("tiles of {width}"), t);
         }
     }
 }
@@ -187,7 +185,7 @@ fn grouped_experts_match_single_products() {
     let most = 60;
     let b = Bench::new(most * (USED + 1));
     let groups = GroupBuf::new(&b.gpu, most * USED).unwrap();
-    for &fmt in QUANTIZED.iter().filter(|&&f| f != 10) {
+    for &fmt in QUANTIZED {
         let w = b.matrix(fmt, EXPERTS * N);
         for (t, width) in [(1, 8), (3, 8), (8, 8), (most, 8), (most, 16), (most, 32), (most, 64)] {
             // expert 1 is used by most tokens, 3 by few

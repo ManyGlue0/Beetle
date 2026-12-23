@@ -24,7 +24,11 @@ impl Family for Mistral {
     }
 
     fn options(&self) -> &[&str] {
-        &["cpu-layers", "drafter", "images", "kv", "lora", "no-record"]
+        &["cpu-layers", "drafter", "forget", "images", "kv", "lora", "no-record", "ram"]
+    }
+
+    fn streamed<'a>(&self, model: &'a Header) -> Option<Vec<&'a str>> {
+        monopoly_engine::expert_names(model)
     }
 
     fn plan(&self, model: &Header, options: &Options, free: Free) -> Result<Plan> {

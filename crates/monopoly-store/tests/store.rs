@@ -51,7 +51,7 @@ impl Model {
         let paths: Vec<_> = (1..3).map(|i| dir.join(format!("model-0000{i}-of-00002.gguf"))).collect();
         files.iter().zip(&paths).for_each(|(file, path)| std::fs::write(path, file).unwrap());
         let header = Header::new(Default::default(), tensors, paths).unwrap();
-        let layers = layers(&header, NAMES).unwrap();
+        let layers = layers(&header, &NAMES).unwrap();
         assert_eq!(layers.iter().map(|l| l.index).collect::<Vec<_>>(), [2, 3, 4, 5]);
         Self { header, layers, dir }
     }
@@ -228,7 +228,7 @@ fn damaged_files_are_reported() {
 #[ignore = "needs a model"]
 fn a_real_packed_file() {
     let header = Header::read(std::env::var_os("MONOPOLY_MODEL").unwrap()).unwrap();
-    let layers = layers(&header, NAMES).unwrap();
+    let layers = layers(&header, &NAMES).unwrap();
     let packed = find(&header, &layers).unwrap().expect("a packed file");
     println!("{}: {} layers, {} experts", packed.path.display(), layers.len(), layers[0].experts);
 }

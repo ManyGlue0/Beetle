@@ -15,6 +15,7 @@ use crate::offload;
 use crate::state::{Rooms, Scratch, State};
 
 const F32: usize = size_of::<f32>();
+const PLACES: &[Place] = &[Place::Gpu, Place::Cpu, Place::Disk];
 /// Context that is worth more than an image encoder that is always in VRAM. From RAM it takes a moment longer.
 const ROOMY: usize = 131_072;
 const MIB: usize = 1 << 20;
@@ -46,6 +47,16 @@ pub struct Options {
     pub vram: Option<usize>,
     /// Layers whose feed-forward blocks stay in RAM, for the CPU to compute; as few as needed if not given.
     pub cpu_layers: Option<usize>,
+    /// The most RAM for experts, in bytes. If they need more, they stay on the disk, and the ones used most are kept in
+    /// VRAM and RAM.
+    pub ram: Option<usize>,
+    /// Read the experts from the disk even if there is room for them, with so many bytes of VRAM for the ones used
+    /// most.
+    pub stream: Option<usize>,
+    /// Threads that read experts from the disk.
+    pub readers: usize,
+    /// Keep note, in a file beside the model, of the experts that were used, if they are read from the disk.
+    pub learn: bool,
     /// Record the passes that are repeated and replay them. Without, every kernel is launched on its own.
     pub record: bool,
 }
@@ -63,6 +74,10 @@ impl Default for Options {
             images: None,
             vram: None,
             cpu_layers: None,
+            ram: None,
+            stream: None,
+            readers: 8,
+            learn: false,
             record: true,
         }
     }
@@ -75,10 +90,14 @@ impl Options {
     }
 }
 
-/// Bytes of the largest layer that stays in RAM, if any does.
-pub(crate) fn largest_in_ram(model: &Header, places: &[Place]) -> Option<usize> {
-    let in_ram = (0..places.len()).filter(|&l| places[l] == Place::Cpu);
-    in_ram.map(|l| offload::tensors(model, l).iter().map(|t| t.n_bytes as usize).sum()).max()
+/// Bytes of the largest layer that is not all in VRAM, if there is one.
+pub(crate) fn largest_outside(model: &Header, places: &[Place]) -> Option<usize> {
+    let outside = |l: &usize| match places[*l] {
+        Place::Gpu => false,
+        Place::Cpu => true,
+        Place::Disk => offload::has_experts(model, *l),
+    };
+    (0..places.len()).filter(outside).map(|l| offload::tensors(model, l).iter().map(|t| t.n_bytes as usize).sum()).max()
 }
 
 /// What a model takes, or what is wrong with the options.
@@ -126,7 +145,11 @@ fn footprint<'a, C: Config>(
         ram: ram_bytes(model),
         chunks: vec![CHUNK, SMALL_CHUNK, SMALL_CHUNK / 2],
         longest: shape.context,
-        places: &[Place::Gpu, Place::Cpu],
+        places: match options.stream {
+            _ if dense => &PLACES[..2],
+            None => PLACES,
+            Some(_) => &PLACES[2..],
+        },
         order: None,
         // a row of dense weights is read once for all tokens of a pass
         keep_head: dense,
@@ -162,8 +185,8 @@ fn plan_with<N: Network>(model: &Header, cfg: &N::Config, options: &Options, fre
     let vram = free.vram.min(options.vram.unwrap_or(usize::MAX));
     let decided = options.drafts.is_some() || drafter.is_none();
     let head = decided.then_some(options.drafts(drafter.as_ref()) > 0);
-    let &Options { context, chunk, cpu_layers, .. } = options;
-    let wishes = Wishes { context, chunk, head, cpu_layers, ..Wishes::default() };
+    let &Options { context, chunk, cpu_layers, ram, .. } = options;
+    let wishes = Wishes { context, chunk, head, cpu_layers, ram };
     let footprint = footprint(model, cfg, &shape, drafter.as_ref(), options)?;
     let plan = |taken: usize| footprint.plan(&wishes, Free { vram: vram.saturating_sub(taken), ..free });
     let Some(path) = &options.images else { return plan(0) };
@@ -181,7 +204,9 @@ fn plan_with<N: Network>(model: &Header, cfg: &N::Config, options: &Options, fre
     match (beside, without) {
         (Ok(beside), Ok(without)) if as_good(&beside, &without) => Ok(beside),
         (_, Ok(without)) if fits_in_ram(without.in_ram) => {
-            Ok(Plan { encoder_in_ram: weights, ..without })
+            // experts from the disk would take all the RAM there is
+            let [vram, ram] = without.cache;
+            Ok(Plan { encoder_in_ram: weights, cache: [vram, ram.saturating_sub(weights)], ..without })
         }
         (beside, _) => beside,
     }
@@ -202,7 +227,10 @@ impl TryFrom<&monopoly_runtime::Options> for Options {
             images: o.images.clone(),
             vram: o.vram,
             cpu_layers: o.cpu_layers,
+            ram: o.ram,
+            learn: !o.forget,
             record: !o.no_record,
+            ..Self::default()
         })
     }
 }

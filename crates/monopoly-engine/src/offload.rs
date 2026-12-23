@@ -6,7 +6,7 @@
 //! last one, the resident layer, are in the buffer after every prompt, so writing does not need the CPU for that one.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
@@ -15,6 +15,7 @@ use monopoly_cpu::{Dense, DenseExchange, Exchange, Pool, Rows};
 use monopoly_cuda::ops::{Matrix, PAD, Q8, Weights};
 use monopoly_cuda::{DevBuf, Gpu, HostBuf, HostFn, SideCopy};
 use monopoly_runtime::Place;
+use monopoly_store::Stacked;
 
 /// Most tokens the CPU computes experts for: copying all of a layer's to the GPU takes as long as for this many. All of
 /// a dense block is needed for every token, so there the copy pays from about 6 tokens on (Ryzen 9 5950X, RTX 3090). A
@@ -34,6 +35,13 @@ pub(crate) fn tensors(model: &Header, l: usize) -> Vec<&TensorInfo> {
     };
     let experts = of("_exps");
     if experts.is_empty() { of("") } else { experts }
+}
+
+/// What the names of the tensors with experts have after the number of the layer.
+pub fn expert_names(model: &Header) -> Option<Vec<&str>> {
+    let layers = model.tensors.iter().filter_map(|t| t.name.strip_prefix("blk.")?.split('.').next()?.parse().ok());
+    let first = layers.filter(|&l| has_experts(model, l)).min()?;
+    Some(tensors(model, first).iter().filter_map(|t| t.name.splitn(3, '.').nth(2)).collect())
 }
 
 pub(crate) fn has_experts(model: &Header, l: usize) -> bool {
@@ -86,20 +94,50 @@ pub(crate) enum Block {
     Experts(monopoly_cpu::Experts, monopoly_cpu::Layer),
 }
 
-/// The layers that stay in RAM while a model is loaded.
+/// The layers that stay in RAM or on the disk while a model is loaded.
 pub(crate) struct Homes {
     /// By layer of the model.
     pub places: Vec<Place>,
     pub buffer: DevBuf,
     pub pool: Arc<Pool>,
     pub left: RefCell<HashMap<usize, (Packed, Block)>>,
+    /// Where the experts of the layers on the disk go in the buffer, by layer.
+    pub on_disk: RefCell<BTreeMap<usize, Vec<Stacked>>>,
 }
 
 impl Homes {
-    /// `bytes`: of the largest layer that stays in RAM.
+    /// `bytes`: of the largest layer that is not in VRAM.
     pub fn new(gpu: &Gpu, places: Vec<Place>, bytes: usize) -> Result<Self> {
-        let pool = Arc::new(Pool::new(monopoly_cpu::threads()));
-        Ok(Self { places, buffer: gpu.alloc(room(bytes))?, pool, left: RefCell::default() })
+        let threads = if places.contains(&Place::Cpu) { monopoly_cpu::threads() } else { 1 };
+        let (left, on_disk) = (RefCell::default(), RefCell::default());
+        Ok(Self { places, buffer: gpu.alloc(room(bytes))?, pool: Arc::new(Pool::new(threads)), left, on_disk })
+    }
+
+    /// The experts of layer `l`, which stay on the disk, as they will be in the buffer: the matrices that a pass starts
+    /// with, gate and up in turns if they have the same format, and down.
+    pub fn views(&self, model: &Header, l: usize, count: usize) -> Result<(Vec<Matrix>, Matrix)> {
+        let (mut next, mut stacked) = (self.buffer.ptr, Vec::new());
+        let mut view = |t: &TensorInfo, times: usize| {
+            let weights = Weights { ptr: next, fmt: t.ty.id(), n: times * t.n_rows(), k: t.row_len() };
+            let bytes = t.n_bytes as usize / count;
+            match times {
+                1 => stacked.push(Stacked::new(next, bytes)),
+                _ => stacked.extend(Stacked::in_turns(next, bytes)),
+            }
+            next = (next + times as u64 * t.n_bytes).next_multiple_of(ALIGN as u64);
+            Matrix::view(weights)
+        };
+        let tensors = tensors(model, l);
+        let float = tensors.iter().find(|t| codecs::is_float(t.ty.id()));
+        ensure!(float.is_none(), "{} is not quantized: use a quantized model", float.unwrap().name);
+        let (down, sides) = tensors.split_last().context("a layer without experts")?;
+        let sides = match sides {
+            [gate, up] if gate.ty == up.ty && gate.dims == up.dims => vec![view(gate, 2)],
+            sides => sides.iter().map(|side| view(side, 1)).collect(),
+        };
+        let down = view(down, 1);
+        self.on_disk.borrow_mut().insert(l, stacked);
+        Ok((sides, down))
     }
 
     /// Memory for the weights of layer `l`, if they stay in RAM.
@@ -179,7 +217,7 @@ pub struct Offload {
 impl Offload {
     /// `short`: most tokens of a pass that is recorded, which cannot copy weights.
     pub(crate) fn new(gpu: &Gpu, homes: Homes, short: usize) -> Result<Self> {
-        let Homes { places, buffer, pool, left } = homes;
+        let Homes { places, buffer, pool, left, .. } = homes;
         let mut left = left.into_inner();
         let experts = left.values().any(|(_, block)| matches!(block, Block::Experts(..)));
         let most = if experts { EXPERTS_TOKENS.max(short) } else { short };

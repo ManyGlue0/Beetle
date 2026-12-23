@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
@@ -12,20 +12,23 @@ use monopoly_core::{Gguf, Header, Lora, Tokenizer};
 use monopoly_cuda::kv::KvFormats;
 use monopoly_cuda::sampler::Sampler;
 use monopoly_cuda::{DevBuf, Gpu, Graph, Limits};
-use monopoly_runtime::{ChatFormat, Free, ImageEncoder, ImageReader, ImageRows, Placed, Plan};
+use monopoly_runtime::{ChatFormat, Free, ImageEncoder, ImageReader, ImageRows, Place, Placed, Plan};
+use monopoly_store::{Buffered, Profile};
 use monopoly_vision::{Encoder, Home, Vision};
 
 use crate::SHORT;
 use crate::draft::{Drafting, PassRows};
 use crate::load::Loader;
-use crate::offload::{Homes, Offload};
+use crate::offload::{Homes, Offload, expert_names};
 use crate::network::{Config, DrafterShape, Network, Shape};
 use crate::pass::{Pass, Tokens};
-use crate::plan::{Options, largest_in_ram, plan};
+use crate::plan::{Options, largest_outside, plan};
 use crate::state::{Rooms, Scratch, Slots, State};
 use crate::stream::Stream;
 
 const F32: usize = size_of::<f32>();
+/// The file beside a model with the experts that were used, if they are read from the disk.
+const HOT: &str = "hot-experts.txt";
 /// Tokens whose logits are computed at once when all are wanted.
 const ALL_LOGITS: usize = 64;
 
@@ -72,6 +75,10 @@ pub struct Engine<N: Network> {
     pub(crate) sampler: Sampler,
     /// The layers whose feed-forward blocks stay in RAM.
     pub(crate) offload: Option<Offload>,
+    /// The experts, if they stay on the disk.
+    pub(crate) disk: Option<Buffered>,
+    /// The file for which of them were used, if that is to be kept.
+    learned: Option<PathBuf>,
     /// The logits of the last prompt or step, and the token chosen from them.
     pub(crate) logits: DevBuf,
     pub(crate) next: DevBuf,
@@ -124,7 +131,7 @@ impl<N: Network> Engine<N> {
         let tokenizer = Arc::new(Tokenizer::from_gguf(&model)?);
         let gpu = N::gpu(Limits { vram: options.vram.unwrap_or(usize::MAX), ..Limits::default() })?;
         let free = Free { vram: gpu.free_vram()?, ram: monopoly_core::free_ram() };
-        let Plan { context, chunk, head, encoder_in_ram, places, .. } = plan::<N>(&model, &cfg, options, free)?;
+        let Plan { context, chunk, head, encoder_in_ram, places, cache, .. } = plan::<N>(&model, &cfg, options, free)?;
         let drafter = N::drafter_shape(&model, &cfg, options)?.filter(|_| head);
 
         let home = if encoder_in_ram > 0 { Home::Ram } else { Home::Vram };
@@ -137,11 +144,13 @@ impl<N: Network> Engine<N> {
         if let Some(adapter) = adapter {
             loader.adapt(adapter, chunk.max(short))?;
         }
-        let bytes = largest_in_ram(&model, &places);
+        let bytes = largest_outside(&model, &places);
         loader.homes = bytes.map(|bytes| Homes::new(&gpu, places, bytes)).transpose()?;
         let net = N::load(&loader, &cfg, &mut |done| progress(done, shape.layers.len()))?;
-        let homes = loader.homes.take();
-        let offload = homes.map(|homes| Offload::new(&gpu, homes, short)).transpose()?;
+        let (offload, on_disk) = match loader.homes.take() {
+            Some(homes) if homes.places.contains(&Place::Disk) => (None, Some(homes)),
+            homes => (homes.map(|homes| Offload::new(&gpu, homes, short)).transpose()?, None),
+        };
         let most = options.drafts(drafter.as_ref());
         let (head, rooms) = (drafter.as_ref(), Rooms::new(context, chunk.max(short)));
         let state = State::new(&gpu, &model, &shape, head, options.kv, rooms, options.streams, cfg.by_position())?;
@@ -163,14 +172,28 @@ impl<N: Network> Engine<N> {
             logits: gpu.alloc(short * shape.vocab * F32)?,
             next: gpu.alloc(short * 4)?,
         };
+        let single = Scratch::new(&gpu, &cfg, &shape, head, 1)?;
+        let hot = model.paths[0].with_file_name(HOT);
+        let disk = on_disk.map(|homes| {
+            let profile = Profile::load(&hot)?;
+            let [vram, ram] = [cache[0].min(options.stream.unwrap_or(usize::MAX)), cache[1]];
+            let config = monopoly_store::Config { vram, ram, readers: options.readers, profile };
+            let names = expert_names(&model).context("experts on the disk of a model without any")?;
+            Buffered::new(&gpu, &model, &names, homes.on_disk.into_inner(), homes.buffer, config)
+        });
+        let disk = disk.transpose()?;
         Ok(Self {
             graphs: RefCell::default(),
             batch: None,
             short,
-            single: Scratch::new(&gpu, &cfg, &shape, head, 1)?,
+            single,
             drafting,
             sampler: Sampler::new(&gpu)?,
             offload,
+            // the choices are read back during a pass, which a recorded one cannot do
+            record: options.record && disk.is_none(),
+            learned: Some(hot).filter(|_| options.learn && disk.is_some()),
+            disk,
             logits: gpu.alloc(shape.vocab * F32)?,
             next: gpu.alloc(4)?,
             logits_of: None,
@@ -186,7 +209,6 @@ impl<N: Network> Engine<N> {
             think: tokenizer.id("<think>"),
             tokenizer,
             chunk,
-            record: options.record,
             streams: (0..options.streams).map(|_| Stream::default()).collect(),
             stepped: None,
             staged: None,
@@ -196,6 +218,14 @@ impl<N: Network> Engine<N> {
     /// How many layers have their feed-forward blocks in RAM.
     pub fn cpu_layers(&self) -> usize {
         self.offload.as_ref().map_or(0, Offload::layers)
+    }
+
+    /// Keep which experts were used, so that the next run starts with the right ones in memory.
+    pub(crate) fn remember(&self) -> Result<()> {
+        match (&self.learned, &self.disk) {
+            (Some(path), Some(disk)) => disk.store().profile().save(path),
+            _ => Ok(()),
+        }
     }
 
     pub fn config(&self) -> &N::Config {
@@ -487,9 +517,9 @@ impl<N: Network> Engine<N> {
 
     pub fn pass<'a>(&'a self, b: &'a Scratch, t: usize, rows: Tokens<'a>) -> Pass<'a, N> {
         let eps = self.net.trunk().eps;
-        let (gpu, net, state, offload) = (&self.gpu, &self.net, &self.state, self.offload.as_ref());
-        let width = self.shape.width;
-        Pass { gpu, net, state, b, t, width, rows, eps, images: &[], offload, sets: None, ends: 0, from: 0 }
+        let (gpu, net, state, width) = (&self.gpu, &self.net, &self.state, self.shape.width);
+        let (offload, disk) = (self.offload.as_ref(), self.disk.as_ref());
+        Pass { gpu, net, state, b, t, width, rows, eps, images: &[], offload, disk, sets: None, ends: 0, from: 0 }
     }
 
     /// Something else than a step is about to run.

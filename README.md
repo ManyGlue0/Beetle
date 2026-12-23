@@ -5,7 +5,7 @@ layers or their experts on the CPU, or stream the experts from an SSD.
 
 **Status: early development.** Qwen4 is complete and [as fast as in FlashQwen](docs/PORTS.md): in the terminal and as a
 server, with images, parallel requests and speculative decoding by its drafting head. If a model does not fit in VRAM,
-the experts of some layers stay in RAM, where the CPU computes them, and Qwen4 can stream them from an SSD.
+the experts of some layers stay in RAM, where the CPU computes them, and most families can stream them from an SSD.
 GLM-5.3-Flash, with 89 GiB of experts streamed from an SSD, is as fast as in GLM-SSD and gives the same tokens. Inkling
 2 has everything InklingEngine has: both of its drafters, images, LoRA adapters and [training them](docs/TRAINING.md),
 and experts in RAM if VRAM is short. DeepSeek V4 Flash, 81 GiB and streamed from an SSD too, gives the same tokens as
@@ -64,9 +64,9 @@ noted in `hot-experts.txt` beside the model, so that the next run starts with th
 `monopoly pack glm-5.3-flash` copies all experts into one file beside the model, once: each then takes one read instead of
 three. It takes as much room as the experts do in the model, 89 GiB for GLM-5.3-Flash.
 
-Qwen4 does the same when its experts fit neither in VRAM nor in the free RAM, or need more RAM than `--ram` allows. With
-its experts packed it then reads prompts twice as fast, and `--chunk 4096` makes long prompts faster still, but takes
-VRAM from the experts.
+The other families but Inkling do the same when their experts fit neither in VRAM nor in the free RAM, or need more RAM
+than `--ram` allows. Qwen4 then reads prompts twice as fast with its experts packed, and `--chunk 4096` makes long prompts
+faster still, but takes VRAM from the experts.
 
 `--images` loads the image encoder, an `mmproj-*.gguf` in the model's folder or the one above, or the file named with
 `--images=FILE`. In `chat`, `/image FILE` then shows the model a picture.

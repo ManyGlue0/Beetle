@@ -509,12 +509,13 @@ impl Store {
         Ok(to)
     }
 
-    /// Where the gate, up and down matrices of an expert in a VRAM slot are.
+    /// Where the matrices of an expert in a VRAM slot are; the last is of no use if there are two.
     fn matrices(&self, at: usize, expert: u16, slot: usize) -> [u64; 3] {
         let l = &self.layers[at];
         let base = self.classes[self.class[at]].vram_at(slot);
         [0, 1, 2].map(|i| {
-            let offset = l.tensors[i].offset + (usize::from(expert) * l.shape.parts[i]) as u64;
+            let first = l.tensors.get(i).map_or(0, |t| t.offset);
+            let offset = first + (usize::from(expert) * l.shape.parts[i]) as u64;
             let skip = if self.packed.is_some() { 0 } else { offset % PAGE as u64 };
             base + l.shape.starts()[i] as u64 + skip
         })
@@ -576,7 +577,7 @@ impl Store {
         Ok(())
     }
 
-    /// Up to `most` experts of a fetch, with their gate, up and down matrices, for launches from now on. It waits only
+    /// Up to `most` experts of a fetch, with their matrices, for launches from now on. It waits only
     /// if there is none yet; none at all means that the fetch is done. Call `done` when their launches are queued.
     pub fn next(&mut self, gpu: &Gpu, f: &mut Fetch, most: usize) -> Result<Vec<(u16, [u64; 3])>> {
         let mut out = Vec::new();

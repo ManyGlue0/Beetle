@@ -1107,6 +1107,7 @@ dependencies = [
  "monopoly-cuda",
  "monopoly-nvcc",
  "monopoly-runtime",
+ "monopoly-store",
  "monopoly-vision",
 ]
 
@@ -1308,6 +1309,7 @@ dependencies = [
  "monopoly-core",
  "monopoly-engine",
  "monopoly-runtime",
+ "monopoly-store",
 ]
 
 [[package]]

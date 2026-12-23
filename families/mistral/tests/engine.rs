@@ -213,6 +213,12 @@ fn streams() {
 }
 
 #[test]
+fn on_the_disk() {
+    let _alone = alone();
+    monopoly_testing::on_the_disk(load, VOCAB);
+}
+
+#[test]
 fn on_the_cpu() {
     let _alone = alone();
     let experts = LAYERS[..LAYERS.len() - 1].iter().filter(|(_, what)| *what == Inner::Experts).count();

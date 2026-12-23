@@ -11,8 +11,10 @@ use std::sync::Arc;
 use anyhow::{Context, Result, ensure};
 use monopoly_core::sampling::sample_allowed;
 use monopoly_core::{Gguf, Tokenizer};
+use monopoly_core::gib;
 use monopoly_cuda::{DevBuf, Gpu};
 use monopoly_runtime::{Begun, ChatFormat, Drafted, Input, Model, Pace, Rarity, Reading, Row, Scores, Span};
+use monopoly_store::Buffered;
 
 use crate::draft::PassRows;
 use crate::engine::{Engine, Work};
@@ -246,7 +248,7 @@ impl<N: Network> Engine<N> {
 
 impl<N: Network> Model for Engine<N> {
     fn warm(&mut self) -> Result<bool> {
-        Ok(false)
+        self.disk.as_ref().map_or(Ok(false), Buffered::warm)
     }
 
     fn streams(&self) -> usize {
@@ -360,7 +362,19 @@ impl<N: Network> monopoly_runtime::Engine for Engine<N> {
             1 => ", 1 layer on the CPU".to_owned(),
             n => format!(", {n} layers on the CPU"),
         };
-        format!("{} KV cache{on_cpu}{adapter}{images}", self.state.kv)
+        let on_disk = self.disk.as_ref().map_or(String::new(), |disk| {
+            let [vram, ram] = disk.store().capacity().map(|(_, bytes)| gib(bytes));
+            format!(", {vram:.1} GiB of the experts in VRAM and {ram:.1} GiB in RAM")
+        });
+        format!("{} KV cache{on_cpu}{on_disk}{adapter}{images}", self.state.kv)
+    }
+
+    fn report(&mut self) -> Option<String> {
+        self.disk.as_ref()?.store().report()
+    }
+
+    fn remember(&self) -> Result<()> {
+        self.remember()
     }
 
     fn reset(&mut self, stream: usize) -> Result<()> {

@@ -5,6 +5,7 @@ use monopoly_core::Header;
 use monopoly_cpu::{Gating, Projection};
 use monopoly_cuda::ops::{self, GroupRoom, Matrix, Routed, Rows};
 use monopoly_cuda::{DevBuf, args};
+use monopoly_runtime::Place;
 
 use crate::load::{Loader, check};
 use crate::network::Network;
@@ -39,7 +40,7 @@ pub enum Score {
 }
 
 pub struct Experts {
-    /// The layer, if the experts stay in RAM.
+    /// The layer, if the experts stay in RAM or on the disk.
     home: Option<usize>,
     of: Mixture,
     /// Its product is the first part of the scratch.
@@ -113,9 +114,22 @@ impl Loader<'_> {
 
     /// The same with this router.
     pub fn experts_after(&self, router: Matrix, l: usize, width: usize, of: Mixture) -> Result<Experts> {
+        let vector = |name: String| self.model.tensor(&name).map(|_| self.vector(&name, of.count)).transpose();
+        let bias = vector(format!("blk.{l}.exp_probs_b.bias"))?;
+        let shares = vector(format!("blk.{l}.ffn_down_exps.scale"))?;
+        if let Some(homes) = self.homes.as_ref().filter(|homes| homes.places.get(l) == Some(&Place::Disk)) {
+            let (gate_up, down) = homes.views(self.model, l, of.count)?;
+            let (rows, name) = (of.count * of.inner, format!("blk.{l}.ffn_down_exps.weight"));
+            check(&down, of.count * width, of.inner, &name)?;
+            let sides = gate_up.iter().map(|m| m.n).sum::<usize>();
+            ensure!(sides == of.sides() * rows, "layer {l}: {sides} rows of experts");
+            for side in &gate_up {
+                check(side, side.n, width, &name)?;
+            }
+            return Ok(Experts { home: Some(l), of, router, bias, shares, gate_up, down });
+        }
         let [gate, up, gate_up, down] =
             ["gate_exps", "up_exps", "gate_up_exps", "down_exps"].map(|s| format!("blk.{l}.ffn_{s}.weight"));
-        let vector = |name: String| self.model.tensor(&name).map(|_| self.vector(&name, of.count)).transpose();
         let rows = of.count * of.inner;
         let mut home = self.home(l)?;
         let both = if !of.gating.is_gated() {
@@ -139,8 +153,8 @@ impl Loader<'_> {
             home: home.is_some().then_some(l),
             of,
             router,
-            bias: vector(format!("blk.{l}.exp_probs_b.bias"))?,
-            shares: vector(format!("blk.{l}.ffn_down_exps.scale"))?,
+            bias,
+            shares,
             gate_up,
             down: self.quantized_at(home.as_mut(), &down, of.count * width, of.inner)?,
         };
@@ -207,6 +221,9 @@ impl<N: Network> Pass<'_, N> {
             let route = Some(Route { ids: scratch[1], weights: scratch[2] });
             let x = Input { floats: x, q8: self.b.q8.q8(), route };
             return offload.run(self.gpu, (l, self.t), (x, y), || self.routed(w, scratch, y));
+        }
+        if let (Some(l), Some(disk)) = (w.home, self.disk) {
+            disk.fetch(self.gpu, l, self.t, &self.gpu.read(scratch[1], self.t * w.of.used)?)?;
         }
         self.routed(w, scratch, y)?;
         Ok(Later::THERE)

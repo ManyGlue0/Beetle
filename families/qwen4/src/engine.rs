@@ -13,12 +13,11 @@ use monopoly_cuda::kv::KvFormats;
 use monopoly_cuda::sampler::Sampler;
 use monopoly_cuda::{DevBuf, Gpu, Graph, Limits};
 use monopoly_runtime::{Footprint, Free, ImageRows, Place, Placed, Plan, Wishes};
-use monopoly_store::Profile;
+use monopoly_store::{Buffered, Profile};
 use monopoly_vision::{Home, Needs, Reader, Vision};
 
 use crate::chat::Chat;
 use crate::config::Config;
-use crate::disk::Disk;
 use crate::draft::Drafting;
 use crate::offload::{self, CPU_TOKENS, Offload};
 use crate::pass::{Pass, Tokens};
@@ -137,7 +136,7 @@ pub struct Engine {
     pub(crate) logits_of: Option<(usize, usize)>,
     pub(crate) state: State,
     pub(crate) offload: Option<Offload>,
-    pub(crate) disk: Option<Disk>,
+    pub(crate) disk: Option<Buffered>,
     vision: Option<Vision>,
     pub(crate) weights: Weights,
     engram: Option<EngramTable>,
@@ -313,7 +312,7 @@ impl Engine {
                 let profile = options.profile.as_deref().map(Profile::load).transpose()?.unwrap_or_default();
                 let (vram, ram) = (for_experts.min(options.stream.unwrap_or(usize::MAX)), plan.cache[1]);
                 let config = monopoly_store::Config { vram, ram, readers: options.readers, profile };
-                Some(Disk::new(&gpu, &model, &weights, buffer, config)?)
+                Some(crate::disk::new(&gpu, &model, (&weights, cfg.n_expert), buffer, config)?)
             }
             None => None,
         };
@@ -385,10 +384,7 @@ impl Engine {
 
     /// Go on with loading the experts that earlier runs used most. Returns whether some are left.
     pub fn warm(&mut self) -> Result<bool> {
-        let Some(disk) = &self.disk else { return Ok(false) };
-        let mut store = disk.store();
-        store.fill(true)?;
-        Ok(store.missing() > 0)
+        self.disk.as_ref().map_or(Ok(false), Buffered::warm)
     }
 
     /// Keep which experts were used, so that the next run starts with the right ones in memory.

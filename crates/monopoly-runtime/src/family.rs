@@ -19,9 +19,9 @@ pub trait Family: Sync {
     /// The options below that it knows, of those that not every family does.
     fn options(&self) -> &[&str];
 
-    /// The names of the tensors with the gate, up and down matrices of all experts of a layer, if the family reads
-    /// single experts from the disk.
-    fn streamed(&self) -> Option<[&str; 3]> {
+    /// What the names of a model's tensors with experts have after the number of the layer, if the family reads single
+    /// experts from the disk: usually the gate, up and down matrices.
+    fn streamed<'a>(&self, _model: &'a Header) -> Option<Vec<&'a str>> {
         None
     }
 

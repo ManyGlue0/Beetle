@@ -17,9 +17,11 @@
 namespace mmq {
 
 // formats whose two halves of a group have their own scale (s0 != s1)
-__host__ __device__ constexpr bool two_sc(int f) { return f == 11 || f == 14 || f == 17 || f == 22 || f == 29; }
+__host__ __device__ constexpr bool two_sc(int f) { return f == 10 || f == 11 || f == 14 || f == 17 || f == 22 || f == 29; }
 // formats with an offset (m != 0)
-__host__ __device__ constexpr bool has_min(int f) { return f == 7 || f == 12 || f == 13 || f == 19; }
+__host__ __device__ constexpr bool has_min(int f) { return f == 7 || f == 10 || f == 12 || f == 13 || f == 19; }
+// formats with an offset per half (m0 != m1)
+__host__ __device__ constexpr bool two_min(int f) { return f == 10; }
 
 __device__ __forceinline__ void mma_k32(int (&c)[4], int a0, int a1, int a2, int a3, int b0, int b1) {
 #if __CUDA_ARCH__ >= 800
@@ -138,28 +140,31 @@ struct Pair<23> {
 // A stage in shared memory: GK groups of BM rows of weights and of BN tokens' activations.
 template <int FM, int BM, int BN, int GK>
 struct Stage {
-    static constexpr bool TWO = two_sc(FM), MIN = has_min(FM);
+    static constexpr bool TWO = two_sc(FM), MIN = has_min(FM), MIN2 = two_min(FM);
     int w[GK][BM][8];
     int x[GK][BN][8];
     float xd[GK][BN];
-    float xs[GK][MIN ? BN : 2];  // xd times the sum of the group's int8 values
-    float s0[GK][BM], s1[GK][TWO ? BM : 1], m[GK][MIN ? BM : 1];
+    float xs[GK][MIN ? BN : 2];    // xd times the sum of the group's int8 values, or of its first half's
+    float xs1[GK][MIN2 ? BN : 2];  // the same for the second half
+    float s0[GK][BM], s1[GK][TWO ? BM : 1], m[GK][MIN ? BM : 1], m1[GK][MIN2 ? BM : 1];
 
     __device__ __forceinline__ void put_weights(int gk, int r, const cdc::G32& g) {
         st_group(w[gk][r], g.q);
         s0[gk][r] = g.s0;
         if (TWO) s1[gk][r] = g.s1;
         if (MIN) m[gk][r] = g.m0;
+        if (MIN2) m1[gk][r] = g.m1;
     }
     __device__ __forceinline__ void put_tokens(int gk, int c, int4 u, int4 v, float d) {
         const int x8[8] = {u.x, u.y, u.z, u.w, v.x, v.y, v.z, v.w};
         st_group(x[gk][c], x8);
         xd[gk][c] = d;
         if (MIN) {
-            int s = 0;
+            int s = 0, s1 = 0;
 #pragma unroll
-            for (int i = 0; i < 8; ++i) s = __dp4a(0x01010101, x8[i], s);
-            xs[gk][c] = d * (float)s;
+            for (int i = 0; i < 4; ++i) s = __dp4a(0x01010101, x8[i], s), s1 = __dp4a(0x01010101, x8[i + 4], s1);
+            xs[gk][c] = d * (float)(MIN2 ? s : s + s1);
+            if (MIN2) xs1[gk][c] = d * (float)s1;
         }
     }
 };
@@ -168,7 +173,7 @@ struct Stage {
 template <class S>
 struct RowPart {
     int2 lo, hi;
-    float s0a, s0b, s1a, s1b, ma, mb;
+    float s0a, s0b, s1a, s1b, ma, mb, m1a, m1b;
     const int *wa, *wb;
     __device__ __forceinline__ void load(const S& s, int gk, int r) {
         const int a = r + ((threadIdx.x & 31) >> 2), t = threadIdx.x & 3;
@@ -177,19 +182,21 @@ struct RowPart {
         s0a = s.s0[gk][a], s0b = s.s0[gk][a + 8];
         s1a = S::TWO ? s.s1[gk][a] : s0a, s1b = S::TWO ? s.s1[gk][a + 8] : s0b;
         ma = S::MIN ? s.m[gk][a] : 0.0f, mb = S::MIN ? s.m[gk][a + 8] : 0.0f;
+        m1a = S::MIN2 ? s.m1[gk][a] : 0.0f, m1b = S::MIN2 ? s.m1[gk][a + 8] : 0.0f;
     }
 };
 
 template <class S>
 struct TokenPart {
     int2 b;
-    float2 d, m;
+    float2 d, m, m1;
     const int *x0, *x1;
     __device__ __forceinline__ void load(const S& s, int gk, int c) {
         const int g = (threadIdx.x & 31) >> 2, t = threadIdx.x & 3;
         b = *reinterpret_cast<const int2*>(&s.x[gk][c + g][2 * t]);
         d = *reinterpret_cast<const float2*>(&s.xd[gk][c + 2 * t]);
         m = S::MIN ? *reinterpret_cast<const float2*>(&s.xs[gk][c + 2 * t]) : make_float2(0.0f, 0.0f);
+        m1 = S::MIN2 ? *reinterpret_cast<const float2*>(&s.xs1[gk][c + 2 * t]) : make_float2(0.0f, 0.0f);
         x0 = s.x[gk][c + 2 * t], x1 = s.x[gk][c + 2 * t + 1];
     }
 };
@@ -221,6 +228,12 @@ __device__ __forceinline__ void add_product(float (&a)[4], const RowPart<S>& w, 
         a[2] = fmaf(-w.mb, x.m.x, a[2]);
         a[3] = fmaf(-w.mb, x.m.y, a[3]);
     }
+    if (S::MIN2) {
+        a[0] = fmaf(-w.m1a, x.m1.x, a[0]);
+        a[1] = fmaf(-w.m1a, x.m1.y, a[1]);
+        a[2] = fmaf(-w.m1b, x.m1.x, a[2]);
+        a[3] = fmaf(-w.m1b, x.m1.y, a[3]);
+    }
 #else
     // no int8 MMA (before sm_80): the same four sums with dp4a straight from shared memory
     int l[4] = {0, 0, 0, 0}, h[4] = {0, 0, 0, 0};
@@ -231,10 +244,10 @@ __device__ __forceinline__ void add_product(float (&a)[4], const RowPart<S>& w, 
         l[2] = __dp4a(w.wb[2 * i], x.x0[2 * i], l[2]), h[2] = __dp4a(w.wb[2 * i + 1], x.x0[2 * i + 1], h[2]);
         l[3] = __dp4a(w.wb[2 * i], x.x1[2 * i], l[3]), h[3] = __dp4a(w.wb[2 * i + 1], x.x1[2 * i + 1], h[3]);
     }
-    a[0] += x.d.x * (w.s0a * (float)l[0] + w.s1a * (float)h[0]) - w.ma * x.m.x;
-    a[1] += x.d.y * (w.s0a * (float)l[1] + w.s1a * (float)h[1]) - w.ma * x.m.y;
-    a[2] += x.d.x * (w.s0b * (float)l[2] + w.s1b * (float)h[2]) - w.mb * x.m.x;
-    a[3] += x.d.y * (w.s0b * (float)l[3] + w.s1b * (float)h[3]) - w.mb * x.m.y;
+    a[0] += x.d.x * (w.s0a * (float)l[0] + w.s1a * (float)h[0]) - w.ma * x.m.x - w.m1a * x.m1.x;
+    a[1] += x.d.y * (w.s0a * (float)l[1] + w.s1a * (float)h[1]) - w.ma * x.m.y - w.m1a * x.m1.y;
+    a[2] += x.d.x * (w.s0b * (float)l[2] + w.s1b * (float)h[2]) - w.mb * x.m.x - w.m1b * x.m1.x;
+    a[3] += x.d.y * (w.s0b * (float)l[3] + w.s1b * (float)h[3]) - w.mb * x.m.y - w.m1b * x.m1.y;
 #endif
 }
 

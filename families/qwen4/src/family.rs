@@ -31,8 +31,8 @@ impl Family for Qwen4 {
         &["kv", "draft-window", "cpu-layers", "images", "no-record", "ram", "forget"]
     }
 
-    fn streamed(&self) -> Option<[&str; 3]> {
-        Some(EXPERTS)
+    fn streamed<'a>(&self, _: &'a Header) -> Option<Vec<&'a str>> {
+        Some(EXPERTS.to_vec())
     }
 
     fn plan(&self, model: &Header, options: &monopoly_runtime::Options, free: Free) -> Result<Plan> {

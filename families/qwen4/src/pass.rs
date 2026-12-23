@@ -14,9 +14,9 @@ use monopoly_cuda::gated::{self, Conv, DeltaState, Step};
 use monopoly_cuda::ops::{self, Matrix, Q8, Routed, Rows, SharedExpert};
 use monopoly_cuda::{DevBuf, Gpu, PerStream, args};
 use monopoly_runtime::ImageRows;
+use monopoly_store::Buffered;
 
 use crate::config::Config;
-use crate::disk::Disk;
 use crate::offload::{CPU_TOKENS, Offload};
 use crate::state::{HeadScratch, LayerState, SCORE_ROWS, Scratch, Slots, State, max_cells};
 use crate::weights::{Attention, EngramWeights, Head, Layer, Mix, Mixer, Moe, Weights};
@@ -41,7 +41,7 @@ pub struct Pass<'a> {
     pub weights: &'a Weights,
     pub state: &'a State,
     pub offload: Option<&'a Offload>,
-    pub disk: Option<&'a Disk>,
+    pub disk: Option<&'a Buffered>,
     pub b: &'a Scratch,
     /// Tokens.
     pub t: usize,

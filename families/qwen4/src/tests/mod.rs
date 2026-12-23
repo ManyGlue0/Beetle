@@ -173,7 +173,7 @@ fn experts_on_the_cpu() {
 /// Experts from the disk, with room in VRAM and RAM for fewer than there are.
 fn streamed(file: &TinyFile, options: Options) -> Options {
     let e = engine(file, 64);
-    let layers = monopoly_store::layers(e.model(), EXPERTS).unwrap();
+    let layers = monopoly_store::layers(e.model(), &EXPERTS).unwrap();
     let bytes = 24 * layers[0].shape.slot();
     // the store's buffer is rounded up and has a page at its end
     let rounding = e.gpu().vram().charge(1).unwrap() + 4096;
