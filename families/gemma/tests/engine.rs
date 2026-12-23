@@ -6,10 +6,16 @@ use std::sync::OnceLock;
 
 use monopoly_core::{Gguf, Value};
 use monopoly_gemma::{Engine, Options};
-use monopoly_testing::{Build, adapters, alone, begin, go_on, going_back, leads_to, text};
+use monopoly_runtime::{Image, Model};
+use monopoly_testing::{
+    Build, ROUNDING, adapters, alone, apart, around, ask, begin, go_on, going_back, leads_to, picture, text,
+};
+use monopoly_vision::tiny;
 
 const D: usize = 384;
 const VOCAB: usize = 288;
+/// The token for a part of an image.
+const IMAGE: usize = 280;
 const WINDOW: usize = 40;
 /// Values about a token for each layer.
 const ABOUT: usize = 64;
@@ -100,7 +106,7 @@ fn write(version: Version, merged: HashMap<String, Vec<f32>>) -> PathBuf {
             b.number(&format!("gemma4.expert_{key}"), v);
         }
     }
-    b.vocabulary("lfm2", VOCAB, &[]);
+    b.vocabulary("lfm2", VOCAB, &[(IMAGE, "<|image|>")]);
 
     b.matrix("token_embd.weight", D, VOCAB, false);
     b.values("output_norm.weight", &[D], 1.0, 0.1);
@@ -273,6 +279,44 @@ fn drafts() {
         begin(&mut e, 0, &prompt);
         e.check_these(0, &next).unwrap();
         assert_eq!(go_on(&mut e, 0, 3), next);
+    }
+}
+
+/// Images in several streams, and in chunks, which split them only in the small version: in the others all tokens of an
+/// image see each other.
+#[test]
+fn images() {
+    let _alone = alone();
+    for version in [Small, Dense, Moe] {
+        let encoder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("small-gemma-{version:?}-vision.gguf"));
+        tiny::write(&encoder, if version == Dense { &tiny::GEMMA_12B } else { &tiny::GEMMA }, D).unwrap();
+        let load = |chunk, streams, drafter| {
+            let images = Some(encoder.clone());
+            load(version, Options { images, chunk: Some(chunk), streams, drafter, ..Options::default() })
+        };
+        let mut e = load(64, 2, None);
+        let words: Vec<u32> = text(36, 13, VOCAB).into_iter().filter(|&t| t != IMAGE as u32).collect();
+        let noise = picture(48 * 5, 48 * 7, 1);
+        let white = Image { rgb: vec![255; noise.rgb.len()], ..noise.clone() };
+        let [one, other] =
+            [noise, white].map(|image| around(e.images().unwrap(), &words[..30], &image, &words[30..]));
+        assert_eq!(one.len(), words.len() + 5 * 7);
+
+        let (_, first, want) = ask(&mut e, 0, &one);
+        let (_, _, differs) = ask(&mut e, 1, &other);
+        let differs = apart(&want, &differs);
+        assert!(differs > 2.0 * ROUNDING, "{version:?}: another image makes a difference of {differs}");
+        let written = [vec![first], go_on(&mut e, 0, 5)].concat();
+        // of the 30 tokens before the image and the 35 in it, a chunk ends among the ones or the others
+        for chunk in [36, 50, 128] {
+            let off = apart(&want, &ask(&mut load(chunk, 1, None), 0, &one).2);
+            assert!(off < ROUNDING, "{version:?} in chunks of {chunk}: {off}");
+        }
+        // the same again is known
+        assert_eq!(e.reusable(1, &other), other.len());
+        let mut drafting = load(64, 1, Some(drafter(version)));
+        assert_eq!(ask(&mut drafting, 0, &one).1, first);
+        assert_eq!(go_on(&mut drafting, 0, 5), written[1..]);
     }
 }
 

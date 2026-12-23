@@ -37,13 +37,20 @@ pub const LFM2: Tiny = Tiny { name: "lfm2", d: 128, heads: 2, hidden: 200, layer
 /// With a convolution, and two heads that share keys and values.
 pub const LFM3: Tiny = Tiny { name: "lfm3vl", d: 128, heads: 2, hidden: 256, layers: 2, grid: 0, patch: 16 };
 
+/// With norms after everything, limits, and nine patches for a token.
+pub const GEMMA: Tiny = Tiny { name: "gemma4v", d: 288, heads: 4, hidden: 200, layers: 2, grid: 30, patch: 16 };
+/// Without blocks.
+pub const GEMMA_12B: Tiny = Tiny { name: "gemma4uv", layers: 0, heads: 1, hidden: 0, ..GEMMA };
+
 /// Write an encoder for a text model with embeddings of `width` values.
 pub fn write(path: &Path, tiny: &Tiny, width: usize) -> Result<()> {
     let mut file = Writer::default();
     let &Tiny { name, d, heads, hidden, layers, grid, patch } = tiny;
     let [muse, qwen, inkling, lfm2, lfm3] = [MUSE, QWEN3, INKLING, LFM2, LFM3].map(|t| t.name == name);
     let muse = muse || name == MUSE_1.name;
-    let area = 4 * patch * patch;
+    let gemma = [GEMMA, GEMMA_12B].iter().any(|t| t.name == name);
+    let side = if gemma { 3 } else { 2 };
+    let area = side * side * patch * patch;
     file.kv("general.architecture", Value::Str("clip".into()));
     file.kv("clip.projector_type", Value::Str(name.into()));
     let numbers = [
@@ -52,7 +59,7 @@ pub fn write(path: &Path, tiny: &Tiny, width: usize) -> Result<()> {
         ("feed_forward_length", hidden),
         ("block_count", layers),
         ("patch_size", patch),
-        ("spatial_merge_size", 2),
+        ("spatial_merge_size", side),
         ("image_min_pixels", 4 * area),
         ("image_max_pixels", 64 * area),
     ];
@@ -67,6 +74,10 @@ pub fn write(path: &Path, tiny: &Tiny, width: usize) -> Result<()> {
         file.kv(format!("clip.vision.{key}"), Value::Arr(values.map(Value::F32).to_vec()));
     }
 
+    if gemma {
+        write_gemma(&mut file, tiny, width);
+        return file.write(path);
+    }
     let mut rng = Rng::new(1);
     let mut vector = |file: &mut Writer, name: String, n: usize, mean: f32| {
         let data = (0..n).flat_map(|_| (mean + 0.6 * (rng.uniform() - 0.5) as f32).to_le_bytes()).collect();
@@ -176,4 +187,59 @@ pub fn write(path: &Path, tiny: &Tiny, width: usize) -> Result<()> {
         vector(&mut file, "mm.input_norm.bias".to_owned(), 4 * d, 0.0);
     }
     file.write(path)
+}
+
+fn write_gemma(file: &mut Writer, tiny: &Tiny, width: usize) {
+    let &Tiny { d, heads, hidden, layers, grid, patch, .. } = tiny;
+    let mut rng = Rng::new(1);
+    let mut vector = |file: &mut Writer, name: String, n: usize, mean: f32| {
+        let data = (0..n).flat_map(|_| (mean + 0.6 * (rng.uniform() - 0.5) as f32).to_le_bytes()).collect();
+        file.tensor(name, &[n], F32, data);
+    };
+    let mut seed = 0;
+    let mut matrix = |file: &mut Writer, name: &str, fmt: u32, k: usize, n: usize| {
+        seed += 1;
+        file.tensor(name, &[k, n], fmt, random_rows(fmt, k, n, seed));
+    };
+    matrix(file, "v.position_embd.weight", F32, d, 2 * grid);
+    matrix(file, "mm.input_projection.weight", BF16, d, width);
+    if layers == 0 {
+        let pixels = 27 * patch * patch;
+        matrix(file, "v.patch_embd.weight", F32, pixels, d);
+        vector(file, "v.patch_embd.bias".to_owned(), d, 0.0);
+        for (i, n) in [(1, pixels), (2, d), (3, d)] {
+            vector(file, format!("v.patch_norm.{i}.weight"), n, 1.0);
+            vector(file, format!("v.patch_norm.{i}.bias"), n, 0.0);
+        }
+        return;
+    }
+    matrix(file, "v.patch_embd.weight", F32, 3 * patch * patch, d);
+    vector(file, "v.std_bias".to_owned(), d, 0.0);
+    vector(file, "v.std_scale".to_owned(), d, 1.0);
+    for l in 0..layers {
+        let name = |s: &str| format!("v.blk.{l}.{s}");
+        for norm in ["ln1", "ln2", "attn_post_norm", "ffn_post_norm"] {
+            vector(file, name(&format!("{norm}.weight")), d, 1.0);
+        }
+        for norm in ["attn_q_norm", "attn_k_norm"] {
+            vector(file, name(&format!("{norm}.weight")), d / heads, 0.4);
+        }
+        let matrices = [
+            ("attn_q", d, d, 1.5, 0.9),
+            ("attn_k", d, d, 1.5, 0.8),
+            ("attn_v", d, d, 1.5, 0.7),
+            ("attn_out", d, d, 0.6, 0.6),
+            ("ffn_gate", d, hidden, 1.4, 1.1),
+            ("ffn_up", d, hidden, 1.4, 1.0),
+            ("ffn_down", hidden, d, 0.5, 0.4),
+        ];
+        for (s, k, n, input, output) in matrices {
+            matrix(file, &name(&format!("{s}.weight")), BF16, k, n);
+            for (end, most) in [("input", input), ("output", output)] {
+                for (which, value) in [("min", -1.1 * most), ("max", most)] {
+                    file.tensor(name(&format!("{s}.{end}_{which}")), &[1], F32, f32::to_le_bytes(value).to_vec());
+                }
+            }
+        }
+    }
 }

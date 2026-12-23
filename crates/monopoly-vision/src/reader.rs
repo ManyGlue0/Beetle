@@ -25,8 +25,9 @@ pub struct Reader {
 /// How the size is chosen to which an image is resized.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Size {
-    /// Each side to the next whole number of tokens, then both by the same factor if there are too few or too many.
-    Sides,
+    /// Each side to the next whole number of tokens, or from half way to the `even` one or else upwards, then both by
+    /// the same factor if there are too few or too many.
+    Sides { even: bool },
     /// The whole numbers of tokens next to its own size, or to the largest one there is, that keep its shape best.
     Shape,
     /// Its own, filled up to whole tokens, unless it has too many of them.
@@ -55,7 +56,7 @@ impl ImageReader for Reader {
             return self.prepare(&self.resize(image, width, height));
         }
         let (width, height) = match self.size {
-            Size::Sides => self.by_sides(image.width, image.height),
+            Size::Sides { even } => self.by_sides(image.width, image.height, even),
             Size::Shape => self.by_shape(image.width, image.height),
             Size::Own => self.its_own(image.width, image.height),
         };
@@ -98,8 +99,8 @@ impl Reader {
     }
 
     /// The arithmetic is in f64, as in the models' own code and in llama.cpp.
-    fn by_sides(&self, width: usize, height: usize) -> (usize, usize) {
-        let (w, h) = self.near_sides(width as f64, height as f64);
+    fn by_sides(&self, width: usize, height: usize, even: bool) -> (usize, usize) {
+        let (w, h) = self.near_sides(width as f64, height as f64, even);
         // one side was already as short as it can be
         let limited = |short: usize| (self.tokens.1 / (short / self.side)).max(1) * self.side;
         match w * h > self.tokens.1 * self.side * self.side {
@@ -109,11 +110,12 @@ impl Reader {
         }
     }
 
-    fn near_sides(&self, w: f64, h: f64) -> (usize, usize) {
+    fn near_sides(&self, w: f64, h: f64, even: bool) -> (usize, usize) {
         let side = self.side as f64;
         let area = self.side * self.side;
         let (least, most) = (self.tokens.0 * area, self.tokens.1 * area);
-        let near = |v: f64| ((v / side).round_ties_even() as usize).max(1) * self.side;
+        let round = if even { f64::round_ties_even } else { f64::round };
+        let near = |v: f64| (round(v / side) as usize).max(1) * self.side;
         let size = (near(w), near(h));
         if size.0 * size.1 > most {
             let scale = (h * w / most as f64).sqrt();
@@ -207,7 +209,7 @@ mod tests {
     const READER: Reader = Reader {
         placeholder: 1,
         side: 32,
-        size: Size::Sides,
+        size: Size::Sides { even: true },
         tokens: (8, 2116),
         resize: Resize::Smooth(Filter::Cubic),
         mean: [0.5; 3],
@@ -219,12 +221,13 @@ mod tests {
     #[test]
     fn sizes() {
         let reader = READER;
-        assert_eq!(reader.by_sides(640, 480), (640, 480));
-        assert_eq!(reader.by_sides(650, 470), (640, 480));
+        assert_eq!(reader.by_sides(640, 480, true), (640, 480));
+        assert_eq!(reader.by_sides(650, 470, true), (640, 480));
         // half way: to the even number of tokens
-        assert_eq!(reader.by_sides(80, 1008), (64, 1024));
+        assert_eq!(reader.by_sides(80, 1008, true), (64, 1024));
+        assert_eq!(reader.by_sides(80, 1008, false), (96, 1024));
         for size in [(4000, 3000), (10000, 100), (10, 10), (33, 3), (1, 5000), (200_000, 10), (10, 200_000)] {
-            let (w, h) = reader.by_sides(size.0, size.1);
+            let (w, h) = reader.by_sides(size.0, size.1, true);
             let tokens = w / 32 * (h / 32);
             assert!(w % 32 == 0 && h % 32 == 0 && (8..=2116).contains(&tokens), "{size:?}: {w} x {h}");
         }

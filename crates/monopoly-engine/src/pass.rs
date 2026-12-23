@@ -140,8 +140,13 @@ impl<N: Network> Pass<'_, N> {
 
     fn soften(&self, logits: u64, rows: usize) -> Result<()> {
         let trunk = self.net.trunk();
-        let (Some(Soften { scale, cap }), n) = (trunk.logits, rows * trunk.output.n) else { return Ok(()) };
-        self.gpu.launch("mp_soften", n.div_ceil(256), 256, args![logits, n as i64, scale, cap])
+        if let Some(Soften { scale, cap }) = trunk.logits {
+            let n = rows * trunk.output.n;
+            self.gpu.launch("mp_soften", n.div_ceil(256), 256, args![logits, n as i64, scale, cap])?;
+        }
+        let Some(never) = &trunk.never else { return Ok(()) };
+        let count = never.bytes / size_of::<i32>();
+        self.gpu.launch("mp_never", rows, 32, args![logits, trunk.output.n as i32, never.ptr, count as i32])
     }
 
     /// The tokens in `b.tokens` through all layers. The last output is then pending.

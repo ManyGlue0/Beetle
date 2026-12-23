@@ -18,7 +18,7 @@ fn known(arch: &str) -> bool {
 
 /// What is free on this machine.
 pub fn free() -> Result<Free> {
-    Ok(Free { vram: Gpu::new(0, &[], Limits::default())?.free_vram()?, ram: monopoly_cpu::free_ram() })
+    Ok(Free { vram: Gpu::new(0, &[], Limits::default())?.free_vram()?, ram: monopoly_core::free_ram() })
 }
 
 /// The file of a model given by path or by name. A person can have it downloaded if it is not here yet.

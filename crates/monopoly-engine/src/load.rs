@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use anyhow::{Result, ensure};
-use monopoly_core::{Gguf, Header, Lora, TensorInfo, codecs};
+use monopoly_core::{Gguf, Header, Lora, TensorInfo, Value, codecs};
 use monopoly_cpu::{Dense, Gating};
 use monopoly_cuda::attention::{Attention, Gate, Heads};
 use monopoly_cuda::lora::{self, Change};
@@ -24,6 +24,8 @@ pub struct Trunk {
     pub eps: f32,
     pub embed: Embed,
     pub logits: Option<Soften>,
+    /// Tokens that must not be written, such as those that stand for parts of images.
+    pub never: Option<DevBuf>,
 }
 
 /// What happens to the embeddings before the first layer.
@@ -175,7 +177,10 @@ impl<'a> Loader<'a> {
         let output = self.quantized(if tied { EMBEDDINGS } else { OUTPUT }, vocab, width)?;
         let norm = OUTPUT_NORMS.iter().find(|name| self.model.tensor(name).is_some()).unwrap_or(&OUTPUT_NORMS[0]);
         let norm = self.vector(norm, width)?;
-        Ok(Trunk { embeddings, norm, output, eps, embed: Embed::Nothing, logits: None })
+        let never = self.model.arr("tokenizer.ggml.suppress_tokens").unwrap_or(&[]).iter().filter_map(Value::as_u64);
+        let never: Vec<i32> = never.filter(|&id| id < vocab as u64).map(|id| id as i32).collect();
+        let never = (!never.is_empty()).then(|| self.gpu.upload(&never)).transpose()?;
+        Ok(Trunk { embeddings, norm, output, eps, embed: Embed::Nothing, logits: None, never })
     }
 
     /// `n` rows of `k` values.

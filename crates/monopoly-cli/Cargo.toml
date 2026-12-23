@@ -17,7 +17,6 @@ base64.workspace = true
 clap.workspace = true
 ctrlc.workspace = true
 monopoly-core.workspace = true
-monopoly-cpu.workspace = true
 monopoly-cuda.workspace = true
 monopoly-families.workspace = true
 monopoly-hub.workspace = true

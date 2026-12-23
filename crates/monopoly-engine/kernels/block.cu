@@ -142,6 +142,11 @@ MP_KERNEL void mp_soften(float* __restrict__ x, int64_t n, float scale, float ca
     if (i < n) x[i] = cap * tanhf(x[i] * scale / cap);
 }
 
+// The logits of some tokens in rows of V become so low that they are never chosen. Grid rows, 32 threads.
+MP_KERNEL void mp_never(float* __restrict__ logits, int V, const int* __restrict__ ids, int count) {
+    for (int i = threadIdx.x; i < count; i += blockDim.x) logits[(size_t)blockIdx.x * V + ids[i]] = -INFINITY;
+}
+
 // The input of the drafting head, grid (2, T), 1024 threads: row t is [rms(e[t]) * we ; rms(s) * ws], quantized, e the
 // token's embedding and s the trunk's normed output at the token before it: `before` for the first token, and then the
 // rows of `states`. D: a multiple of 32.

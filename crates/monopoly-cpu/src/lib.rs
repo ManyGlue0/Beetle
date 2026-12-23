@@ -5,13 +5,11 @@ mod dense;
 mod dot;
 mod experts;
 mod pool;
-mod ram;
 
 pub use dense::{Change, Dense, DenseExchange};
 pub use dot::{Activations, Layout, Rows};
 pub use experts::{Exchange, Experts, Gating, Layer, Projection};
 pub use pool::Pool;
-pub use ram::free_ram;
 
 /// Threads for a pool: one for every physical core, up to 16. More have nothing to do but wait for the RAM.
 pub fn threads() -> usize {

@@ -123,7 +123,7 @@ impl<N: Network> Engine<N> {
         let shape = cfg.shape(options.kv);
         let tokenizer = Arc::new(Tokenizer::from_gguf(&model)?);
         let gpu = N::gpu(Limits { vram: options.vram.unwrap_or(usize::MAX), ..Limits::default() })?;
-        let free = Free { vram: gpu.free_vram()?, ram: monopoly_cpu::free_ram() };
+        let free = Free { vram: gpu.free_vram()?, ram: monopoly_core::free_ram() };
         let Plan { context, chunk, head, encoder_in_ram, places, .. } = plan::<N>(&model, &cfg, options, free)?;
         let drafter = N::drafter_shape(&model, &cfg, options)?.filter(|_| head);
 

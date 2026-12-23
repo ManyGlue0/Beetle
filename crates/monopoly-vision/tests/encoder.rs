@@ -7,7 +7,7 @@ use monopoly_core::codecs::dequant_row;
 use monopoly_core::sampling::Rng;
 use monopoly_cuda::{Gpu, Limits};
 use monopoly_runtime::{Image, ImageReader, Prepared};
-use monopoly_vision::tiny::{self, INKLING, LFM2, LFM3, MUSE, MUSE_1, QWEN3, Tiny};
+use monopoly_vision::tiny::{self, GEMMA, GEMMA_12B, INKLING, LFM2, LFM3, MUSE, MUSE_1, QWEN3, Tiny};
 use monopoly_vision::{Home, Vision};
 
 /// Values of an embedding of the text model.
@@ -252,6 +252,112 @@ fn encode(m: &Cpu, tiny: &Tiny, image: &Prepared) -> Vec<f32> {
     m.linear("mm.2", &x, 2 * d)
 }
 
+/// The encoders of Gemma 4.
+fn encode_gemma(m: &Cpu, tiny: &Tiny, image: &Prepared) -> Vec<f32> {
+    let &Tiny { d, heads, hidden, layers, grid, .. } = tiny;
+    // patches of a token along a side, and pixels of a patch
+    let (merge, patch) = if layers > 0 { (3, tiny.patch) } else { (1, 3 * tiny.patch) };
+    let places: Vec<(usize, usize)> = (0..image.rows * image.columns)
+        .flat_map(|t| {
+            let (row, column) = (t / image.columns * merge, t % image.columns * merge);
+            (0..merge * merge).map(move |i| (row + i / merge, column + i % merge))
+        })
+        .collect();
+    let pixels = 3 * patch * patch;
+    let mut patches = Vec::new();
+    for &(row, column) in &places {
+        for i in 0..pixels {
+            let (channel, y, x) = (i / (patch * patch), i / patch % patch, i % patch);
+            let pixel = (row * patch + y) * image.width + column * patch + x;
+            patches.push(image.pixels[channel * image.width * image.height + pixel]);
+        }
+    }
+    // the epsilon makes no difference
+    if layers == 0 {
+        patches = m.norm("v.patch_norm.1", &patches);
+    }
+    let mut x = m.linear("v.patch_embd", &patches, pixels);
+    if layers == 0 {
+        x = m.norm("v.patch_norm.2", &x);
+    }
+    let table = m.values("v.position_embd.weight");
+    for (x, &(row, column)) in x.chunks_mut(d).zip(&places) {
+        (0..d).for_each(|i| x[i] += table[column * d + i] + table[(grid + row) * d + i]);
+    }
+    if layers == 0 {
+        x = m.norm("v.patch_norm.3", &x);
+    }
+    let limited = |name: &str, x: &[f32], k: usize| {
+        let limit = |x: &[f32], end: &str| -> Vec<f32> {
+            let [least, most] = ["min", "max"].map(|which| m.values(&format!("{name}.{end}_{which}"))[0]);
+            assert!(x.iter().any(|v| *v > most) && x.iter().any(|v| *v < least), "{name}: nothing to limit");
+            x.iter().map(|v| v.clamp(least, most)).collect()
+        };
+        limit(&m.linear(name, &limit(x, "input"), k), "output")
+    };
+    let rms = |x: &[f32], n: usize| -> Vec<f32> {
+        let row = |x: &[f32]| {
+            let root = (x.iter().map(|v| v * v).sum::<f32>() / n as f32).sqrt();
+            x.iter().map(|v| v / root).collect::<Vec<_>>()
+        };
+        x.chunks(n).flat_map(row).collect()
+    };
+    let gelu = |v: f32| 0.5 * v * (1.0 + ((2.0 / std::f32::consts::PI).sqrt() * (v + 0.044715 * v.powi(3))).tanh());
+    let (head, n) = (d / heads, places.len());
+    for l in 0..layers {
+        let name = |s: &str| format!("v.blk.{l}.{s}");
+        let normed = m.norm(&name("ln1"), &x);
+        let [q, k, v] = ["attn_q", "attn_k", "attn_v"].map(|s| limited(&name(s), &normed, d));
+        let [mut q, mut k] = [("attn_q_norm", q), ("attn_k_norm", k)].map(|(s, x)| m.norm(&name(s), &x));
+        let v = rms(&v, head);
+        for values in [&mut q, &mut k] {
+            for (row, &(y, c)) in values.chunks_mut(d).zip(&places) {
+                // the first half of a head for the column, the other for the row
+                for (half, place) in row.chunks_mut(head / 2).zip([c, y].into_iter().cycle()) {
+                    let pairs = head / 4;
+                    for i in 0..pairs {
+                        let angle = place as f32 * 100f32.powf(-(i as f32) / pairs as f32);
+                        let (a, b) = (half[i], half[i + pairs]);
+                        half[i] = a * angle.cos() - b * angle.sin();
+                        half[i + pairs] = a * angle.sin() + b * angle.cos();
+                    }
+                }
+            }
+        }
+        let mut out = vec![0f32; x.len()];
+        for t in 0..n {
+            for h in 0..heads {
+                let part = |values: &[f32], t: usize| values[t * d + h * head..][..head].to_vec();
+                let query = part(&q, t);
+                let score = |s| query.iter().zip(part(&k, s)).map(|(q, k)| q * k).sum::<f32>();
+                let scores: Vec<f32> = (0..n).map(score).collect();
+                let most = scores.iter().copied().fold(f32::MIN, f32::max);
+                let sum: f32 = scores.iter().map(|s| (s - most).exp()).sum();
+                for (s, score) in scores.iter().enumerate() {
+                    let weight = (score - most).exp() / sum;
+                    out[t * d + h * head..][..head].iter_mut().zip(part(&v, s)).for_each(|(o, v)| *o += weight * v);
+                }
+            }
+        }
+        let more = m.norm(&name("attn_post_norm"), &limited(&name("attn_out"), &out, d));
+        x.iter_mut().zip(more).for_each(|(x, v)| *x += v);
+        let normed = m.norm(&name("ln2"), &x);
+        let [gate, up] = ["ffn_gate", "ffn_up"].map(|s| limited(&name(s), &normed, d));
+        let inner: Vec<f32> = gate.iter().zip(up).map(|(g, u)| gelu(*g) * u).collect();
+        let more = m.norm(&name("ffn_post_norm"), &limited(&name("ffn_down"), &inner, hidden));
+        x.iter_mut().zip(more).for_each(|(x, v)| *x += v);
+    }
+    if layers > 0 {
+        let (less, scale) = (m.values("v.std_bias"), m.values("v.std_scale"));
+        let token = |rows: &[f32]| -> Vec<f32> {
+            let mean = |i: usize| rows.iter().skip(i).step_by(d).sum::<f32>() / 9.0;
+            (0..d).map(|i| (mean(i) * (d as f32).sqrt() - less[i]) * scale[i]).collect()
+        };
+        x = x.chunks(9 * d).flat_map(token).collect();
+    }
+    m.linear("mm.input_projection", &rms(&x, d), d)
+}
+
 fn check(name: &str, tiny: &Tiny, home: Home, limit: f32) {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
     tiny::write(&path, tiny, WIDTH).unwrap();
@@ -262,7 +368,9 @@ fn check(name: &str, tiny: &Tiny, home: Home, limit: f32) {
     for (width, height) in [(64, 64), (160, 96), (32, 256), (300, 170)] {
         let rgb = (0..3 * width * height).map(|_| (rng.uniform() * 256.0) as u8).collect();
         let image = vision.reader.prepare(&Image { width, height, rgb });
-        let (got, want) = (vision.encode(&gpu, &image).unwrap(), encode(&cpu, tiny, &image));
+        let gemma = [GEMMA.name, GEMMA_12B.name].contains(&tiny.name);
+        let want = if gemma { encode_gemma(&cpu, tiny, &image) } else { encode(&cpu, tiny, &image) };
+        let got = vision.encode(&gpu, &image).unwrap();
         assert_eq!((got.len(), want.len()), (image.tokens() * WIDTH, image.tokens() * WIDTH));
         let size = want.iter().map(|v| v * v).sum::<f32>().sqrt();
         let apart = got.iter().zip(&want).map(|(a, b)| (a - b).powi(2)).sum::<f32>().sqrt() / size;
@@ -300,6 +408,17 @@ fn lfm2() {
 #[test]
 fn lfm3() {
     check("small-lfm3-vision.gguf", &LFM3, Home::Vram, 1e-2);
+}
+
+#[test]
+fn gemma() {
+    check("small-gemma-vision.gguf", &GEMMA, Home::Vram, 1e-2);
+    check("small-gemma-ram-vision.gguf", &GEMMA, Home::Ram, 1e-2);
+}
+
+#[test]
+fn gemma_12b() {
+    check("small-gemma-12b-vision.gguf", &GEMMA_12B, Home::Vram, 1e-2);
 }
 
 #[test]

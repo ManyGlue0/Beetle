@@ -153,7 +153,7 @@ impl Engine {
         let profile = options.profile.as_deref().map(Profile::load).transpose()?.unwrap_or_default();
 
         let gpu = crate::gpu(Limits { vram: options.vram.unwrap_or(usize::MAX), ..Limits::default() })?;
-        let free = Free { vram: gpu.free_vram()?, ram: monopoly_cpu::free_ram() };
+        let free = Free { vram: gpu.free_vram()?, ram: monopoly_core::free_ram() };
         let Plan { context, chunk, cache: [_, ram], .. } = plan(&model, &cfg, options, free, gpu.info.shared)?;
         let positions = context.next_multiple_of(cfg.step());
 

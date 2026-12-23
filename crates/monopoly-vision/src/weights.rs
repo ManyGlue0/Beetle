@@ -71,6 +71,15 @@ pub(crate) struct Linear {
     pub bias: Option<u64>,
     pub k: usize,
     pub n: usize,
+    pub limits: Option<Limits>,
+}
+
+/// What the values that go into a matrix, and its products, are limited to: pairs of the least and the most, first for
+/// what goes in and then for every `per` of the products.
+#[derive(Clone, Copy)]
+pub(crate) struct Limits {
+    pub at: u64,
+    pub per: usize,
 }
 
 /// The factors of a norm and what it adds, from the start of the part.
@@ -119,7 +128,13 @@ impl Packer<'_> {
     }
 
     pub fn vector(&mut self, name: &str, n: usize) -> Result<u64> {
-        let values = self.floats(name, n)?;
+        self.times(name, n, 1.0)
+    }
+
+    /// `vector`, times a number.
+    pub fn times(&mut self, name: &str, n: usize, factor: f32) -> Result<u64> {
+        let mut values = self.floats(name, n)?;
+        values.iter_mut().for_each(|v| *v *= factor);
         Ok(self.add(as_bytes(&values)))
     }
 
@@ -142,10 +157,12 @@ impl Packer<'_> {
     }
 
     /// The rows of some tensors, `k` values each, one tensor after the other. `change` can alter a row, given its
-    /// number. They are filled up with zeros to steps of 32.
+    /// number. They are filled up with zeros to steps of 32, and so are the tensors with rows of zeros if they are more
+    /// than one.
     fn rows(&mut self, names: &[String], k: usize, n: usize, mut change: impl FnMut(usize, &mut Vec<f32>)) -> Result<u64> {
         let (row, at) = (k.next_multiple_of(32), self.bytes.len());
-        self.bytes.reserve(names.len() * n * row * size_of::<f16>() + ALIGN);
+        let step = row * size_of::<f16>() * if names.len() > 1 { 32 } else { 1 };
+        self.bytes.reserve(names.len() * (n * row * size_of::<f16>()).next_multiple_of(step) + ALIGN);
         let (mut values, mut halves) = (Vec::with_capacity(row), vec![f16::ZERO; row]);
         for name in names {
             let t = self.model.require(&format!("{name}.weight"))?;
@@ -161,6 +178,7 @@ impl Packer<'_> {
                 halves[..k].convert_from_f32_slice(&values);
                 self.bytes.extend(as_bytes(halves.reinterpret_cast()));
             }
+            self.bytes.resize(at + (self.bytes.len() - at).next_multiple_of(step), 0);
         }
         self.add(&[]);
         Ok(at as u64)
@@ -171,23 +189,44 @@ impl Packer<'_> {
         self.has(&name).then(|| self.vector(&name, n)).transpose()
     }
 
-    /// `n` rows of `k` values.
-    pub fn linear(&mut self, name: &str, k: usize, n: usize) -> Result<Linear> {
-        let bias = self.bias(name, n)?;
-        Ok(Linear { w: self.rows(&[name.to_owned()], k, n, |_, _| ())?, bias, k: k.next_multiple_of(32), n })
+    /// The limits of matrices that take the same values and have `n` rows each.
+    fn limits(&mut self, names: &[String], n: usize) -> Result<Option<Limits>> {
+        if !names.iter().any(|name| self.has(&format!("{name}.input_max"))) {
+            return Ok(None);
+        }
+        let pair = |name: &str, of: &str| -> Result<[f32; 2]> {
+            let one = |end: &str| Ok::<_, anyhow::Error>(self.floats(&format!("{name}.{of}_{end}"), 1)?[0]);
+            Ok([one("min")?, one("max")?])
+        };
+        let mut all = vec![pair(&names[0], "input")?];
+        for name in names {
+            ensure!(pair(name, "input")? == all[0], "{names:?} limit the same values in different ways");
+            all.push(pair(name, "output")?);
+        }
+        Ok(Some(Limits { at: self.add(as_bytes(all.as_flattened())), per: n }))
     }
 
-    /// The rows of several matrices, one after the other, and their biases, if they have some.
+    /// `n` rows of `k` values.
+    pub fn linear(&mut self, name: &str, k: usize, n: usize) -> Result<Linear> {
+        self.stack(&[name.to_owned()], k, n)
+    }
+
+    /// The rows of several matrices, one after the other, and their biases, if they have some. Each matrix has zeros up
+    /// to a number of rows that is a multiple of 32.
     pub fn stack(&mut self, names: &[String], k: usize, n: usize) -> Result<Linear> {
+        let full = if names.len() > 1 { n.next_multiple_of(32) } else { n };
         let mut biases = Vec::new();
         for name in names.iter().map(|name| format!("{name}.bias")) {
             if self.has(&name) {
                 biases.extend(self.floats(&name, n)?);
+                biases.resize(biases.len() + full - n, 0.0);
             }
         }
-        ensure!(biases.is_empty() || biases.len() == names.len() * n, "only some of {names:?} have biases");
+        ensure!(biases.is_empty() || biases.len() == names.len() * full, "only some of {names:?} have biases");
         let bias = (!biases.is_empty()).then(|| self.add(as_bytes(&biases)));
-        Ok(Linear { w: self.rows(names, k, n, |_, _| ())?, bias, k: k.next_multiple_of(32), n: names.len() * n })
+        let limits = self.limits(names, full)?;
+        let w = self.rows(names, k, n, |_, _| ())?;
+        Ok(Linear { w, bias, k: k.next_multiple_of(32), n: names.len() * full, limits })
     }
 
     /// The queries, keys and values of `heads` heads that share the `kv` of keys and values, which are repeated for
@@ -207,7 +246,7 @@ impl Packer<'_> {
             });
         }
         self.add(&[]);
-        Ok(Linear { w: at as u64, bias: None, k: row, n: 3 * k })
+        Ok(Linear { w: at as u64, bias: None, k: row, n: 3 * k, limits: None })
     }
 
     /// A matrix for `parts` rows of `k` values joined to one, in a file where the parts take turns value by value.
@@ -217,7 +256,8 @@ impl Packer<'_> {
             *row = (0..parts).flat_map(|p| row.iter().skip(p).step_by(parts)).copied().collect();
         };
         let k = parts * k;
-        Ok(Linear { w: self.rows(&[name.to_owned()], k, n, sort)?, bias, k: k.next_multiple_of(32), n })
+        let w = self.rows(&[name.to_owned()], k, n, sort)?;
+        Ok(Linear { w, bias, k: k.next_multiple_of(32), n, limits: None })
     }
 
     /// What makes `n` values from the `k` of a patch. The encoders that are for videos too have a matrix for each of
@@ -229,6 +269,7 @@ impl Packer<'_> {
         let add = |i: usize, row: &mut Vec<f32>| {
             row.iter_mut().zip(&second[i * k..]).for_each(|(v, more)| *v += more);
         };
-        Ok(Linear { w: self.rows(&[name.to_owned()], k, n, add)?, bias, k: k.next_multiple_of(32), n })
+        let w = self.rows(&[name.to_owned()], k, n, add)?;
+        Ok(Linear { w, bias, k: k.next_multiple_of(32), n, limits: None })
     }
 }

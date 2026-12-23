@@ -251,7 +251,7 @@ impl Engine {
         let vision = options.images.as_ref().map(|path| encoder(&gpu, path, &cfg)).transpose()?;
         gpu.sync()?;
         let footprint = footprint(&model, &cfg, options)?;
-        let free_now = Free { vram: free()?, ram: monopoly_cpu::free_ram() };
+        let free_now = Free { vram: free()?, ram: monopoly_core::free_ram() };
         let plan = footprint.plan(&options.wishes(&cfg), free_now)?;
         let Plan { chunk, head, ref places, .. } = plan;
         let elsewhere = footprint.experts.iter().zip(places).filter(|(_, place)| **place != Place::Gpu);

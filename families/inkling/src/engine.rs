@@ -194,7 +194,7 @@ impl Engine {
         let gpu = crate::gpu(Limits { vram: options.vram.unwrap_or(usize::MAX), ..Limits::default() })?;
         // On Windows an allocation past the VRAM does not fail but moves memory to RAM, and everything gets slow.
         let vram = gpu.free_vram()?.min(gpu.vram().remaining());
-        let free = Free { vram, ram: monopoly_cpu::free_ram() };
+        let free = Free { vram, ram: monopoly_core::free_ram() };
         let Plan { context, chunk, places, head, .. } = plan(&model, &cfg, options, free)?;
         let mut weights = Weights::load(&gpu, &model, &cfg, &places, &mut |done| progress(done, cfg.n_layer))?;
         let adapter = options.lora.as_deref().map(|path| lora::File::open(path, &model)).transpose()?;

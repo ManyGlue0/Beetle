@@ -13,6 +13,12 @@ pub(crate) struct Kind {
     pub tokens: (usize, usize),
     /// Large images are cut.
     pub tiled: bool,
+    /// Patches along each side of a token.
+    pub side: usize,
+    /// The patches of a token are taken as a single one.
+    pub fused: bool,
+    /// The encoder takes values from -1 to 1 where the file's mean and deviation make them go from 0 to 1.
+    pub signed: bool,
     pub grid: Grid,
     /// The grid is stretched as if the image were lying on its side, and its places then given to the patches in the
     /// order in which they come. For square images that is no difference.
@@ -23,7 +29,11 @@ pub(crate) struct Kind {
     pub whole: Option<usize>,
     /// The norms only divide by the root mean square, but for the last one.
     pub rms: bool,
-    /// In the MLPs, unless they are gated.
+    /// The last norms are only that too, and before them the patches of a token become their mean.
+    pub pooled: bool,
+    /// Scores are not divided by the root of a head's size, and values are by their root mean square.
+    pub unit_values: bool,
+    /// In the MLPs. Those with a gate have a SiLU, or a GELU with tanh if this is one.
     pub activation: Then,
     /// Between the matrices of `merge`.
     pub merging: Then,
@@ -42,6 +52,8 @@ pub(crate) enum Grid {
     Edges = 1,
     /// The same, and it is smoothed where it gets smaller.
     Smooth = 2,
+    /// It is a row of places for the columns and one for the rows of an image, whatever its size.
+    Tables = 3,
 }
 
 /// How the rotary embedding turns the pairs of values of a head.
@@ -50,21 +62,36 @@ pub(crate) struct Turn {
     pub column_first: bool,
     /// What the first row and column count as.
     pub from: usize,
-    /// The values of a pair are next to each other, and not half a head apart.
-    pub neighbours: bool,
+    pub pairs: Pairs,
     pub base: f32,
 }
 
+/// Where the two values of a pair are.
+#[derive(Clone, Copy)]
+pub(crate) enum Pairs {
+    /// Half a head apart.
+    Halves = 0,
+    /// Next to each other.
+    Neighbours = 1,
+    /// A quarter of a head apart: each half of a head is for one coordinate.
+    Quarters = 2,
+}
+
 const QWEN3: Kind = Kind {
-    size: Size::Sides,
+    size: Size::Sides { even: true },
     resize: Resize::Smooth(Filter::Cubic),
     tokens: (8, 2116),
     tiled: false,
+    side: 2,
+    fused: false,
+    signed: false,
     grid: Grid::Corners,
     lying: false,
-    turn: Some(Turn { column_first: false, from: 0, neighbours: false, base: 1e4 }),
+    turn: Some(Turn { column_first: false, from: 0, pairs: Pairs::Halves, base: 1e4 }),
     whole: None,
     rms: false,
+    pooled: false,
+    unit_values: false,
     activation: Then::GeluTanh,
     merging: Then::Gelu,
     merge: &["mm.0", "mm.2"],
@@ -77,11 +104,16 @@ const MUSE: Kind = Kind {
     resize: Resize::Smooth(Filter::Lanczos),
     tokens: (1, 4096),
     tiled: false,
+    side: 2,
+    fused: false,
+    signed: false,
     grid: Grid::Edges,
     lying: false,
-    turn: Some(Turn { column_first: true, from: 1, neighbours: true, base: 1e4 }),
+    turn: Some(Turn { column_first: true, from: 1, pairs: Pairs::Neighbours, base: 1e4 }),
     whole: Some(4),
     rms: false,
+    pooled: false,
+    unit_values: false,
     activation: Then::Gelu,
     merging: Then::Gelu,
     merge: &["mm.0", "mm.1", "mm.2"],
@@ -114,10 +146,29 @@ const LFM2: Kind = Kind {
 /// Convolutions and attention take turns.
 const LFM3: Kind = Kind {
     tokens: (64, 2116),
-    turn: Some(Turn { column_first: false, from: 0, neighbours: false, base: 1e6 }),
+    turn: Some(Turn { column_first: false, from: 0, pairs: Pairs::Halves, base: 1e6 }),
     rms: true,
+    activation: Then::Silu,
     ..QWEN3
 };
+
+/// Of all of Gemma 4 but the 12B.
+const GEMMA: Kind = Kind {
+    size: Size::Sides { even: false },
+    tokens: (70, 280),
+    side: 3,
+    signed: true,
+    grid: Grid::Tables,
+    turn: Some(Turn { column_first: true, from: 0, pairs: Pairs::Quarters, base: 100.0 }),
+    rms: true,
+    pooled: true,
+    unit_values: true,
+    merge: &["mm.input_projection"],
+    ..QWEN3
+};
+
+/// No blocks at all, only norms around the matrix and the places.
+const GEMMA_12B: Kind = Kind { fused: true, signed: false, ..GEMMA };
 
 /// The encoder that a file calls by this name.
 pub(crate) fn named(name: &str) -> Result<&'static Kind> {
@@ -128,6 +179,8 @@ pub(crate) fn named(name: &str) -> Result<&'static Kind> {
         "inkling2v" => &INKLING,
         "lfm2" => &LFM2,
         "lfm3vl" => &LFM3,
+        "gemma4v" => &GEMMA,
+        "gemma4uv" => &GEMMA_12B,
         _ => bail!("no image encoder of type `{name}` is known"),
     })
 }
