@@ -209,7 +209,7 @@ impl Model for Engine {
         ensure!(!prompt.is_empty(), "an empty prompt");
         let context = self.state.positions;
         ensure!(prompt.len() <= context, "the prompt has {} tokens and the context {context}", prompt.len());
-        prompt.check_images(self.images().map(|reader| reader as _))?;
+        prompt.check_images(self.images().into())?;
         self.settle(s)?;
         self.streams[s].next = None;
         let reused = self.rewind(s, prompt)?;

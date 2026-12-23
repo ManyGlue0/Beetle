@@ -550,7 +550,8 @@ fn rainbow() {
         [[1.0, t, p], [q, 1.0, p], [p, 1.0, t], [p, q, 1.0], [t, p, 1.0], [1.0, p, q]][hue as usize % 6]
     };
     let pixels = (0..3).flat_map(|c| (0..N * N).map(move |i| color(i)[c])).collect();
-    let image = Prepared { width: N, height: N, pixels, columns: N / 40, rows: N / 40, breaks: false, hash: 0 };
+    let (columns, rows) = (N / 40, N / 40);
+    let image = Prepared { width: N, height: N, pixels, columns, rows, breaks: false, sound: false, hash: 0 };
     let rows = vision.encode(&gpu, &image).unwrap();
     for i in [0, 1, 2, 97, 98, 99] {
         let r = &rows[i * WIDTH..][..WIDTH];

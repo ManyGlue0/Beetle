@@ -242,7 +242,8 @@ fn images() {
     let words: Vec<u32> = text(36, 13, VOCAB).into_iter().filter(|&t| t != IMAGE as u32).collect();
     let noise = picture(28 * 5, 28 * 7, 1);
     let white = Image { rgb: vec![255; noise.rgb.len()], ..noise.clone() };
-    let [one, other] = [noise, white].map(|image| around(e.images().unwrap(), &words[..30], &image, &words[30..]));
+    let reader = e.readers().images.unwrap();
+    let [one, other] = [noise, white].map(|image| around(reader, &words[..30], &image, &words[30..]));
     // with an embedding after each of six rows
     assert_eq!(one.len(), words.len() + 5 * 7 + 6);
     let (_, _, want) = ask(&mut e, 0, &one);

@@ -281,7 +281,7 @@ impl<N: Network> Model for Engine<N> {
         ensure!(!prompt.is_empty(), "an empty prompt");
         let context = self.state.rooms.positions;
         ensure!(prompt.len() <= context, "the prompt has {} tokens and the context {context}", prompt.len());
-        prompt.check_images(self.images())?;
+        prompt.check_images(self.readers())?;
         self.settle(s)?;
         self.streams[s].next = None;
         self.try_begin(row, prompt, keep, reading)
@@ -356,7 +356,13 @@ impl<N: Network> monopoly_runtime::Engine for Engine<N> {
 
     fn summary(&self) -> String {
         let adapter = self.adapted_by().map_or(String::new(), |name| format!(", adapted by {name}"));
-        let images = if self.images().is_some() { ", takes images" } else { "" };
+        let readers = self.readers();
+        let images = match (readers.images.is_some(), readers.sounds.is_some()) {
+            (true, true) => ", takes images and sound",
+            (true, false) => ", takes images",
+            (false, true) => ", takes sound",
+            _ => "",
+        };
         let on_cpu = match self.cpu_layers() {
             0 => String::new(),
             1 => ", 1 layer on the CPU".to_owned(),

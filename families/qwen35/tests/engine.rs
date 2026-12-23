@@ -241,7 +241,7 @@ fn images_in_prompts() {
     let words = text(60, 13);
     let (one, other) = (picture(160, 96, 1), picture(160, 96, 2));
     let spare = load(64, 1, 0);
-    let reader = spare.images().unwrap();
+    let reader = spare.readers().images.unwrap();
     let around = |before: &[u32], image: &Image, after: &[u32]| around(reader, before, image, after);
     let first = around(&words[..30], &one, &words[30..]);
     assert_eq!(first.len(), 75);

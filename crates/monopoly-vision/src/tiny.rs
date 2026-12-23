@@ -1,4 +1,4 @@
-//! A small image encoder with random weights, for the tests of the families that use the real one.
+//! Small encoders of images and of sound with random weights, for the tests of the families that use the real ones.
 
 use std::path::Path;
 
@@ -280,4 +280,133 @@ fn write_gemma(file: &mut Writer, tiny: &Tiny, width: usize) {
             }
         }
     }
+}
+
+/// Write a sound encoder of a kind, by its name in the file, for a text model with embeddings of `width` values.
+pub fn write_hearing(path: &Path, name: &str, width: usize) -> Result<()> {
+    const D: usize = 64;
+    const HIDDEN: usize = 96;
+    const BANDS: usize = 16;
+    const CHANNELS: usize = 32;
+    let mut file = Writer::default();
+    file.kv("general.architecture", Value::Str("clip".into()));
+    file.kv("clip.audio.projector_type", Value::Str(name.into()));
+    file.kv("clip.has_audio_encoder", Value::Bool(true));
+    let (gemma, lfm) = (name == "gemma4a", name == "lfm3a");
+    let numbers = [
+        ("embedding_length", D),
+        ("attention.head_count", 2),
+        ("attention.head_count_kv", if lfm { 1 } else { 2 }),
+        ("block_count", 2),
+        ("num_mel_bins", BANDS),
+        ("window_size", 5),
+    ];
+    for (key, value) in numbers {
+        file.kv(format!("clip.audio.{key}"), Value::U32(value as u32));
+    }
+    let mut rng = Rng::new(3);
+    let mut tensor = |name: String, dims: &[usize], mean: f32, spread: f32| {
+        let value = |_| (mean + spread * (rng.uniform() - 0.5) as f32).to_le_bytes();
+        file.tensor(name, dims, F32, (0..dims.iter().product()).flat_map(value).collect());
+    };
+    let spread = |k: usize| 3.0 / (k as f32).sqrt();
+    if name == "gemma4ua" {
+        tensor("mm.a.input_projection.weight".into(), &[640, width], 0.0, spread(640));
+        return file.write(path);
+    }
+    // with a bias, for the encoders that have them
+    let matrix = |tensor: &mut dyn FnMut(String, &[usize], f32, f32), name: &str, k: usize, n: usize, bias: bool| {
+        tensor(format!("{name}.weight"), &[k, n], 0.0, spread(k));
+        if bias {
+            tensor(format!("{name}.bias"), &[n], 0.0, 0.4);
+        }
+    };
+    let conformer = !gemma && !lfm;
+    let convolutions = if gemma { vec![(0, 1), (1, CHANNELS)] } else { vec![(0, 1), (2, 1), (5, 1)] };
+    for (i, inputs) in convolutions {
+        tensor(format!("a.conv1d.{i}.weight"), &[3, 3, inputs, CHANNELS], 0.0, 2.0 / (inputs as f32).sqrt());
+        if gemma {
+            tensor(format!("a.conv1d.{i}.norm.weight"), &[CHANNELS], 1.0, 0.5);
+        } else {
+            tensor(format!("a.conv1d.{i}.bias"), &[CHANNELS], 0.0, 0.4);
+        }
+    }
+    if !gemma {
+        for i in [3, 6] {
+            tensor(format!("a.conv1d.{i}.weight"), &[1, 1, CHANNELS, CHANNELS], 0.0, spread(CHANNELS));
+            tensor(format!("a.conv1d.{i}.bias"), &[CHANNELS], 0.0, 0.4);
+        }
+    }
+    let inputs = BANDS / if gemma { 4 } else { 8 } * CHANNELS;
+    matrix(&mut tensor, if gemma { "a.input_projection" } else { "a.pre_encode.out" }, inputs, D, !gemma);
+    for l in 0..2 {
+        let name = |s: &str| format!("a.blk.{l}.{s}");
+        let mut norms = vec!["ln2"];
+        let mut matrices = vec![("ffn_up", D, HIDDEN), ("ffn_down", HIDDEN, D)];
+        if lfm {
+            norms.push("ln1");
+            matrices.push(("ffn_gate", D, HIDDEN));
+        } else {
+            norms.extend(["ffn_norm", "ffn_norm_1", "norm_conv", "conv_norm"]);
+            matrices.extend([("ffn_up_1", D, HIDDEN), ("ffn_down_1", HIDDEN, D)]);
+            let more = ["attn_pre_norm", "attn_post_norm", "ffn_post_norm", "ffn_post_norm_1"];
+            norms.extend(if gemma { &more[..] } else { &["ln1"] });
+            matrices.push((if gemma { "attn_k_rel" } else { "linear_pos" }, D, D));
+        }
+        // LFM's blocks have one of the two
+        if !lfm || l == 1 {
+            let kv = if lfm { D / 2 } else { D };
+            matrices.extend([("attn_q", D, D), ("attn_k", D, kv), ("attn_v", D, kv), ("attn_out", D, D)]);
+        }
+        if !lfm || l == 0 {
+            matrices.extend([("conv_pw1", D, if lfm { 3 * D } else { 2 * D }), ("conv_pw2", D, D)]);
+            tensor(name("conv_dw.weight"), &[if conformer { 9 } else { 3 }, D], 0.0, 1.0);
+        }
+        for (of, k, n) in matrices {
+            matrix(&mut tensor, &name(of), k, n, conformer && of != "linear_pos");
+        }
+        for of in norms {
+            tensor(name(&format!("{of}.weight")), &[D], 1.0, 0.5);
+            if conformer {
+                tensor(name(&format!("{of}.bias")), &[D], 0.0, 0.4);
+            }
+        }
+        if conformer {
+            tensor(name("conv_dw.bias"), &[D], 0.0, 0.4);
+            tensor(name("pos_bias_u"), &[D / 2, 2], 0.0, 0.4);
+            tensor(name("pos_bias_v"), &[D / 2, 2], 0.0, 0.4);
+        }
+        if gemma {
+            tensor(name("per_dim_scale.weight"), &[D / 2], 1.0, 0.5);
+            let limits = [("input_max", 1.5), ("input_min", -1.5), ("output_max", 2.0), ("output_min", -2.0)];
+            for (limit, value) in limits {
+                for matrix in ["conv_pw1", "conv_pw2", "ffn_up", "ffn_down", "attn_q", "attn_k", "attn_v"] {
+                    tensor(name(&format!("{matrix}.{limit}")), &[1], value, 0.0);
+                }
+            }
+        }
+        if lfm && l == 1 {
+            tensor(name("attn_q_norm.weight"), &[D / 2], 1.0, 0.5);
+            tensor(name("attn_k_norm.weight"), &[D / 2], 1.0, 0.5);
+        }
+    }
+    if gemma {
+        matrix(&mut tensor, "a.pre_encode.out", D, D, true);
+        matrix(&mut tensor, "mm.a.input_projection", D, width, false);
+        return file.write(path);
+    }
+    if lfm {
+        tensor("a.post_ln.weight".into(), &[D], 1.0, 0.5);
+    }
+    tensor("mm.a.mlp.0.weight".into(), &[D], 1.0, 0.5);
+    tensor("mm.a.mlp.0.bias".into(), &[D], 0.0, 0.4);
+    matrix(&mut tensor, "mm.a.mlp.1", D, HIDDEN, true);
+    matrix(&mut tensor, "mm.a.mlp.3", HIDDEN, width, true);
+    if name == "d1omni_a" {
+        tensor("mm.a.mlp.4.weight".into(), &[width], 1.0, 0.5);
+        tensor("mm.a.mlp.4.bias".into(), &[width], 0.0, 0.4);
+        matrix(&mut tensor, "mm.a.mlp.5", width, HIDDEN, true);
+        matrix(&mut tensor, "mm.a.mlp.6", HIDDEN, width, true);
+    }
+    file.write(path)
 }

@@ -1,4 +1,4 @@
-//! Images in prompts.
+//! Images and sounds in prompts.
 
 use std::f64::consts::PI;
 use std::fmt;
@@ -7,7 +7,9 @@ use std::sync::Arc;
 use anyhow::{Context, Result, ensure};
 use image::ImageReader as FileReader;
 use monopoly_core::Tokenizer;
-use monopoly_core::chat::Prompt;
+use monopoly_core::chat::{MediaFile, Prompt};
+
+use crate::{Sound, SoundReader};
 
 /// Most pixels of an image that is taken.
 const PIXELS: u64 = 64 << 20;
@@ -125,7 +127,7 @@ fn tokens(columns: usize, rows: usize, breaks: bool) -> usize {
     columns * rows + if breaks { rows.saturating_sub(1) } else { 0 }
 }
 
-/// An image as a model's encoder takes it.
+/// An image, or a part of a sound, as a model's encoder takes it.
 #[derive(Clone, PartialEq)]
 pub struct Prepared {
     pub width: usize,
@@ -137,6 +139,8 @@ pub struct Prepared {
     pub rows: usize,
     /// One more token follows each row but the last.
     pub breaks: bool,
+    /// It is a part of a sound: `width` rows of `height` values that follow each other, which become `columns` tokens.
+    pub sound: bool,
     /// The same for images that give the same tokens.
     pub hash: u64,
 }
@@ -166,7 +170,23 @@ pub trait ImageReader: Send + Sync {
     }
 }
 
-/// The parts of an image, each after some tokens.
+const NO_IMAGES: &str = "for images the model has to be loaded with its image encoder (--images)";
+const NO_SOUNDS: &str = "for sounds a model is needed that can hear, loaded with its encoder (--images)";
+
+/// How a model takes images and sounds, if it does.
+#[derive(Clone, Copy, Default)]
+pub struct Readers<'a> {
+    pub images: Option<&'a dyn ImageReader>,
+    pub sounds: Option<&'a dyn SoundReader>,
+}
+
+impl<'a, R: ImageReader> From<Option<&'a R>> for Readers<'a> {
+    fn from(images: Option<&'a R>) -> Self {
+        Self { images: images.map(|reader| reader as _), sounds: None }
+    }
+}
+
+/// The parts of an image or a sound, each after some tokens.
 type Parts = Vec<(Vec<u32>, Arc<Prepared>)>;
 
 /// An image among the tokens of a prompt.
@@ -185,6 +205,7 @@ pub struct Span {
     pub columns: usize,
     pub rows: usize,
     pub breaks: bool,
+    pub sound: bool,
     pub hash: u64,
 }
 
@@ -194,10 +215,12 @@ impl Span {
     }
 }
 
-/// The embeddings of an image's tokens.
+/// The embeddings of the tokens of an image or a sound.
 pub struct ImageRows {
     /// The position of the first.
     pub first: usize,
+    /// They are of a sound.
+    pub sound: bool,
     pub values: Vec<f32>,
 }
 
@@ -236,38 +259,43 @@ impl From<&[u32]> for Input {
 }
 
 impl Input {
-    /// The tokens of a prompt, with its images decoded.
-    pub fn read(prompt: &Prompt, tokenizer: &Tokenizer, reader: Option<&dyn ImageReader>) -> Result<Self> {
+    /// The tokens of a prompt, with its images and sounds decoded.
+    pub fn read(prompt: &Prompt, tokenizer: &Tokenizer, readers: Readers) -> Result<Self> {
         let tokens = prompt.tokens(tokenizer)?;
-        if prompt.images.is_empty() {
+        if prompt.media.is_empty() {
             return Ok(tokens.into());
         }
-        let reader = reader.context("for images the model has to be loaded with its image encoder (--images)")?;
-        let prepare = |file: &Arc<[u8]>| -> Result<Parts> {
-            let parts = reader.parts(&Image::decode(file)?);
-            Ok(parts.into_iter().map(|(before, image)| (before, Arc::new(image))).collect())
+        let prepare = |file: &MediaFile| -> Result<(u32, Parts)> {
+            if file.sound {
+                let reader = readers.sounds.context(NO_SOUNDS)?;
+                let parts = reader.parts(&Sound::decode(&file.data)?);
+                return Ok((reader.placeholder(), parts.into_iter().map(|part| (Vec::new(), Arc::new(part))).collect()));
+            }
+            let reader = readers.images.context(NO_IMAGES)?;
+            let parts = reader.parts(&Image::decode(&file.data)?);
+            Ok((reader.placeholder(), parts.into_iter().map(|(before, image)| (before, Arc::new(image))).collect()))
         };
-        Self::place(&tokens, reader.placeholder(), prompt.images.iter().map(prepare).collect::<Result<_>>()?)
+        Self::place(&tokens, prompt.media.iter().map(prepare).collect::<Result<_>>()?)
     }
 
-    /// Give every part of an image as many placeholders as it has tokens, where there is one for the image now.
-    fn place(tokens: &[u32], placeholder: u32, images: Vec<Parts>) -> Result<Self> {
-        let places = tokens.iter().filter(|&&t| t == placeholder).count();
-        ensure!(places == images.len(), "{} images for {places} places in the prompt", images.len());
-        let mut images = images.into_iter();
+    /// Give every part of an image or a sound as many of its placeholder as it has tokens, where there is one for all
+    /// of it now.
+    fn place(tokens: &[u32], media: Vec<(u32, Parts)>) -> Result<Self> {
+        let mut media = media.into_iter().peekable();
         let mut input = Self::default();
         for &token in tokens {
-            if token != placeholder {
+            let Some((placeholder, parts)) = media.next_if(|(placeholder, _)| *placeholder == token) else {
                 input.tokens.push(token);
                 continue;
-            }
-            for (before, image) in images.next().expect("counted above") {
+            };
+            for (before, image) in parts {
                 input.tokens.extend(before);
                 let first = input.tokens.len();
                 input.tokens.resize(first + image.tokens(), placeholder);
                 input.images.push(Placed { first, image });
             }
         }
+        ensure!(media.next().is_none(), "an image or a sound has no place in the prompt");
         Ok(input)
     }
 
@@ -291,6 +319,7 @@ impl Input {
             columns: image.columns,
             rows: image.rows,
             breaks: image.breaks,
+            sound: image.sound,
             hash: image.hash,
         })
     }
@@ -302,18 +331,18 @@ impl Input {
         self.tokens.starts_with(tokens) && known.eq(self.spans().filter(|image| image.first < tokens.len()))
     }
 
-    /// Whether the images are where it says. `reader`: how the model takes them, if it does.
-    pub fn check_images(&self, reader: Option<&dyn ImageReader>) -> Result<()> {
-        if self.images.is_empty() {
-            return Ok(());
-        }
-        let placeholder = reader.context("the model was loaded without its image encoder")?.placeholder();
+    /// Whether the images and sounds are where it says, and the model takes them.
+    pub fn check_images(&self, readers: Readers) -> Result<()> {
         let mut end = 0;
         for image in self.spans() {
+            let placeholder = match image.sound {
+                true => readers.sounds.context(NO_SOUNDS)?.placeholder(),
+                false => readers.images.context(NO_IMAGES)?.placeholder(),
+            };
             let tokens = self.tokens.get(image.first..image.end());
             let placeholders = |tokens: &[u32]| tokens.iter().all(|&t| t == placeholder);
             let ok = image.first >= end && image.end() > image.first && tokens.is_some_and(placeholders);
-            ensure!(ok, "there are no places for the image at token {}", image.first);
+            ensure!(ok, "there are no places for the image or sound at token {}", image.first);
             end = image.end();
         }
         Ok(())
@@ -372,15 +401,17 @@ mod tests {
     fn places() {
         let part = |columns, rows| {
             let hash = columns as u64;
-            Arc::new(Prepared { width: 0, height: 0, pixels: Vec::new(), columns, rows, breaks: false, hash })
+            let (pixels, breaks, sound) = (Vec::new(), false, false);
+            Arc::new(Prepared { width: 0, height: 0, pixels, columns, rows, breaks, sound, hash })
         };
-        let image = |columns, rows| vec![(Vec::new(), part(columns, rows))];
-        let mut input = Input::place(&[1, 9, 2, 9], 9, vec![image(2, 2), image(3, 1)]).unwrap();
+        let image = |columns, rows| (9, vec![(Vec::new(), part(columns, rows))]);
+        let mut input = Input::place(&[1, 9, 2, 9], vec![image(2, 2), image(3, 1)]).unwrap();
         assert_eq!(input.tokens, [1, 9, 9, 9, 9, 2, 9, 9, 9]);
-        input.extend(Input::place(&[4, 9], 9, vec![image(1, 1)]).unwrap());
+        input.extend(Input::place(&[4, 9], vec![image(1, 1)]).unwrap());
         assert_eq!(input.images.iter().map(|p| (p.first, p.image.hash)).collect::<Vec<_>>(), [(1, 2), (6, 3), (10, 1)]);
-        assert!(Input::place(&[1, 9], 9, Vec::new()).is_err());
-        let tiled = Input::place(&[1, 9, 2], 9, vec![vec![(vec![5], part(1, 2)), (vec![6, 7], part(1, 1))]]).unwrap();
+        assert!(Input::place(&[1, 9], vec![image(1, 1), image(1, 1)]).is_err());
+        let tiled = vec![(vec![5], part(1, 2)), (vec![6, 7], part(1, 1))];
+        let tiled = Input::place(&[1, 9, 2], vec![(9, tiled)]).unwrap();
         assert_eq!(tiled.tokens, [1, 5, 9, 9, 6, 7, 9, 2]);
         assert_eq!(tiled.images.iter().map(|p| p.first).collect::<Vec<_>>(), [2, 6]);
 
@@ -390,7 +421,7 @@ mod tests {
         let other = [Span { hash: 7, ..spans[0] }];
         assert!(!input.starts_with(&input.tokens[..3], &other) && input.starts_with(&input.tokens[..1], &other));
 
-        let rows = ImageRows { first: 10, values: (0..12).map(|i| i as f32).collect() };
+        let rows = ImageRows { first: 10, sound: false, values: (0..12).map(|i| i as f32).collect() };
         assert_eq!(rows.within(0, 10, 3), None);
         assert_eq!(rows.within(8, 4, 3), Some((2, &rows.values[..6])));
         assert_eq!(rows.within(12, 9, 3), Some((0, &rows.values[6..])));

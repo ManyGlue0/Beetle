@@ -57,7 +57,9 @@ __device__ __forceinline__ float gelu_tanh(float x) {
 }
 __device__ __forceinline__ float gelu(float x) { return 0.5f * x * (1.0f + erff(x * 0.7071067811865476f)); }
 
-enum Mode { HALVES, GELU, GELU_TANH, ADD, FLOATS };
+__device__ __forceinline__ float silu(float x) { return x * sigmoidf(x); }
+
+enum Mode { HALVES, GELU, GELU_TANH, ADD, FLOATS, SILU };
 }  // namespace
 
 // pix [3][H][W] (normalized) -> rows of 3 * ps * ps values (channel, ky, kx; kx fastest: the conv weight's layout) and
@@ -193,7 +195,7 @@ MP_KERNEL void vit_halves(const float* __restrict__ x, __half* __restrict__ out,
     if (i < (size_t)n) out[i] = __float2half_rn(x[i]);
 }
 
-// Y = X W^T + bias (if any) for M rows, and then by mode: f16 out, as it is or after a GELU (exact or with tanh); or
+// Y = X W^T + bias (if any) for M rows, and then by mode: f16 out, as it is or after a GELU (exact or with tanh) or a SiLU; or
 // f32 out, times `scale` (if any), added to what is there or not. X rows are ldx apart, those of out ldo; N is even.
 // Grid (ceil(N / 128), ceil(M / 128)), 256 threads: 8 warps as 2 (m) x 4 (n), with a tile of 64 x 32 each.
 MP_KERNEL void __launch_bounds__(256) vit_mm(const __half* __restrict__ X, int ldx, const __half* __restrict__ W, const float* __restrict__ bias,
@@ -273,8 +275,8 @@ MP_KERNEL void __launch_bounds__(256) vit_mm(const __half* __restrict__ X, int l
                 if (m >= M) continue;
                 const size_t o = (size_t)m * ldo + n;
                 const float v0 = acc[mt][nt][2 * hh] + b0, v1 = acc[mt][nt][2 * hh + 1] + b1;
-                if (mode <= GELU_TANH) {
-                    const __half2 h = mode == HALVES ? __floats2half2_rn(v0, v1) : mode == GELU ? __floats2half2_rn(gelu(v0), gelu(v1))
+                if (mode <= GELU_TANH || mode == SILU) {
+                    const __half2 h = mode == HALVES ? __floats2half2_rn(v0, v1) : mode == SILU ? __floats2half2_rn(silu(v0), silu(v1)) : mode == GELU ? __floats2half2_rn(gelu(v0), gelu(v1))
                                                                                                 : __floats2half2_rn(gelu_tanh(v0), gelu_tanh(v1));
                     *reinterpret_cast<__half2*>(static_cast<__half*>(out) + o) = h;
                 } else {

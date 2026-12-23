@@ -286,7 +286,7 @@ fn images() {
         load(false, Options { images, chunk: Some(chunk), streams, drafter, ..Options::default() })
     };
     let spare = load(64, 1, None);
-    let reader = spare.images().unwrap();
+    let reader = spare.readers().images.unwrap();
     let words: Vec<u32> = text(60, 13).into_iter().filter(|&t| t != IMAGE as u32).collect();
     let [one, other] =
         [1, 2].map(|seed| around(reader, &words[..30], &picture(140, 196, seed), &words[30..]));

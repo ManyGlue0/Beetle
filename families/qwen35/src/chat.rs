@@ -23,7 +23,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use monopoly_core::chat::{Effort, ImageFile, Message, Prompt, Role, in_call_order, python_json};
+use monopoly_core::chat::{Effort, MediaFile, Message, Prompt, Role, in_call_order, python_json};
 use monopoly_core::{Header, Tokenizer};
 use monopoly_runtime::{AnswerParser, CallForm, ChatFormat, ImageReader, Markers, TagParser, function_tags};
 use monopoly_vision::Reader;
@@ -225,11 +225,11 @@ fn start_answer(p: &mut Prompt, effort: Effort) {
 
 /// The text of a message and its images, without the space around it all.
 fn content(p: &mut Prompt, m: &Message) {
-    let (Some(first), Some(last)) = (m.images.first(), m.images.last()) else { return p.words(m.text.trim()) };
+    let (Some(first), Some(last)) = (m.media.first(), m.media.last()) else { return p.words(m.text.trim()) };
     let start = first.at - m.text[..first.at].trim_start().len();
     let end = last.at + m.text[last.at..].trim_end().len();
-    let images = m.images.iter().map(|image| ImageFile { at: image.at - start, data: image.data.clone() });
-    p.content(&Message { images: images.collect(), ..Message::new(m.role, &m.text[start..end]) }, IMAGE);
+    let images = m.media.iter().map(|file| MediaFile { at: file.at - start, ..file.clone() });
+    p.content(&Message { media: images.collect(), ..Message::new(m.role, &m.text[start..end]) }, IMAGE);
 }
 
 fn write_messages(p: &mut Prompt, style: Style, messages: &[Message]) {
@@ -332,11 +332,11 @@ mod tests {
 
     #[test]
     fn images() {
-        let file = |at| ImageFile { at, data: b"abc"[..].into() };
+        let file = |at| MediaFile { at, sound: false, data: b"abc"[..].into() };
         let text = |text: &str, at: &[usize]| {
-            let images = at.iter().map(|&at| file(at)).collect();
-            let p = prompt(LATER, &[Message { images, ..user(text) }], &[], Effort::Medium);
-            assert_eq!(p.images.len(), at.len());
+            let media = at.iter().map(|&at| file(at)).collect();
+            let p = prompt(LATER, &[Message { media, ..user(text) }], &[], Effort::Medium);
+            assert_eq!(p.media.len(), at.len());
             let written = p.text.strip_prefix("<|im_start|>user\n").unwrap();
             written.split("<|im_end|>").next().unwrap().replace(IMAGE, "[]")
         };

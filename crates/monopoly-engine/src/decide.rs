@@ -26,7 +26,7 @@ impl<N: Network> Engine<N> {
             let labels = r.slots.iter().flat_map(|s| s.labels.iter().flatten());
             let known = labels.chain(&r.prompt.tokens).all(|&t| (t as usize) < self.shape.vocab);
             ensure!(known, "a token is outside the vocabulary of {}", self.shape.vocab);
-            r.prompt.check_images(self.images())?;
+            r.prompt.check_images(self.readers())?;
         }
         if self.config().both_ways() {
             return readings.iter().map(|r| self.read_whole(r)).collect();

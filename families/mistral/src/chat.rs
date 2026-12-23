@@ -156,14 +156,14 @@ impl Run {
 
     fn content(&mut self, p: &mut Prompt, m: &Message) {
         let (mut done, mut first) = (0, true);
-        for image in &m.images {
+        for image in &m.media {
             let words = &m.text[done..image.at];
             self.words(p, words, first);
             first &= words.is_empty();
             done = image.at;
             if !self.moved {
                 p.format(IMAGE);
-                p.images.push(image.data.clone());
+                p.media.push(image.clone());
                 (self.text, first) = (false, false);
             }
         }
@@ -191,7 +191,7 @@ fn write(p: &mut Prompt, messages: &[Message], mut before: Option<(&[Value], Eff
                 let mut state = Run { moved: image_goes_first(run), ..Run::default() };
                 if state.moved {
                     p.format(IMAGE);
-                    p.images.extend(run.iter().flat_map(|m| &m.images).map(|image| image.data.clone()));
+                    p.media.extend(run.iter().flat_map(|m| &m.media).cloned());
                 }
                 run.iter().for_each(|m| state.content(p, m));
                 p.format("[/INST]");
@@ -213,10 +213,10 @@ fn write(p: &mut Prompt, messages: &[Message], mut before: Option<(&[Value], Eff
 
 /// Whether the messages of a turn have one image, and it comes after all of their texts.
 fn image_goes_first(run: &[&Message]) -> bool {
-    let mut images = run.iter().flat_map(|m| &m.images);
+    let mut images = run.iter().flat_map(|m| &m.media);
     let one = images.next().is_some() && images.next().is_none();
-    let last = run.iter().rfind(|m| !m.text.is_empty() || !m.images.is_empty());
-    let ends = last.is_some_and(|m| m.images.last().is_some_and(|image| image.at == m.text.len()));
+    let last = run.iter().rfind(|m| !m.text.is_empty() || !m.media.is_empty());
+    let ends = last.is_some_and(|m| m.media.last().is_some_and(|image| image.at == m.text.len()));
     one && ends && run.iter().any(|m| !m.text.is_empty())
 }
 

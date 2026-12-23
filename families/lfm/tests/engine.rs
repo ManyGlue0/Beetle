@@ -8,6 +8,7 @@ use monopoly_core::{Gguf, Sampling, Value};
 use monopoly_lfm::{Engine, Options};
 use monopoly_runtime::{Model, Reading, Row, Slot};
 use monopoly_testing::{Build, adapters, alone, apart, begin, going_back, input, text};
+use monopoly_vision::tiny;
 
 const D: usize = 384;
 const FF: usize = 640;
@@ -88,7 +89,7 @@ fn write(version: Version, merged: HashMap<String, Vec<f32>>) -> PathBuf {
     if version == D1 {
         b.file.kv("lfm3.attention.causal", Value::Bool(false));
     }
-    b.vocabulary("lfm2", VOCAB, &[]);
+    b.vocabulary("lfm2", VOCAB, &[(280, "<|audio|>")]);
 
     b.matrix("token_embd.weight", D, VOCAB, false);
     b.values(if newer { "output_norm.weight" } else { "token_embd_norm.weight" }, &[D], 1.0, 0.1);
@@ -264,5 +265,15 @@ fn adapted() {
     let _alone = alone();
     for version in [Lfm2, Lfm3] {
         adapters::<monopoly_lfm::model::Model>(&model(version), |changes| write(version, changes));
+    }
+}
+
+#[test]
+fn hearing() {
+    let _alone = alone();
+    for kind in ["lfm3a", "lfm2a"] {
+        let encoder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("small-{kind}.gguf"));
+        tiny::write_hearing(&encoder, kind, D).unwrap();
+        monopoly_testing::hearing(|options| load(Lfm3, options), &encoder, VOCAB);
     }
 }

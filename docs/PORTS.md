@@ -411,6 +411,22 @@ writing gets 7 to 10% faster. Drafts do not pay: with 27 GB it writes 60 to 73 t
 - **Reasoning:** `reasoning_effort` `none` is `low` here, the least the model knows; its own template takes it for
   `high`.
 
+## Hearing, against llama.cpp
+
+Compared in December 2026 on speech of 9 and 64 seconds, as WAV files with 16,000 samples a second. The difference is that of
+the embeddings from llama.cpp's on the CPU, relative to their size.
+
+| | Tokens a second of sound | Difference | 64 s of sound take |
+|---|---|---|---|
+| Gemma 4 E2B, E4B | 25 | 0.3% | 79 ms |
+| Gemma 4 12B, which has no encoder but a matrix | 25 | 0.02% | |
+| LFM3-Omni, LFM3-Audio | 12.5 | 0.06 to 0.08% | 26 ms |
+| LFM2.5-Audio | 12.5 | 0.08 to 0.16% | 68 ms |
+
+Before that, the spectrogram takes 30 to 50 ms on the CPU. Prompts have the same number of tokens as llama.cpp's, also from
+an MP3 file with 44,100 samples a second. All five write down the speech as llama.cpp does, but for a word here and there in
+the MP3, which each program converts to 16,000 samples a second in its own way.
+
 ## The image encoder
 
 The families' encoders are one now. It computes in half precision on the tensor cores, as Inkling's did before. Times on

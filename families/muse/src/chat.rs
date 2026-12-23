@@ -357,7 +357,7 @@ fn write_answer(p: &mut Prompt, v: Version, m: &Message, goes_on: bool) {
     }
     let last = m.calls.is_empty();
     // 1.0 has an empty text too. Its template leaves out the text that comes with a call, but the model has written it.
-    if !m.text.is_empty() || !m.images.is_empty() || last && (v == Version::First || m.reasoning.is_empty()) {
+    if !m.text.is_empty() || !m.media.is_empty() || last && (v == Version::First || m.reasoning.is_empty()) {
         let to = if last || v == Version::First { "user" } else { "commentary" };
         p.format(&format!("<|start|>assistant to={to}<|message|>"));
         p.content(m, IMAGE);

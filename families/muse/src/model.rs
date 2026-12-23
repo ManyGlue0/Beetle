@@ -12,7 +12,7 @@ use monopoly_engine::{
     Trunk, dflash,
 };
 use monopoly_runtime::ChatFormat;
-use monopoly_vision::Reader;
+use monopoly_vision::Senses;
 
 use crate::chat::{Chat, IMAGE_TOKEN};
 use crate::config::Config;
@@ -84,8 +84,8 @@ impl Network for Model {
         After::AddNormed { w: &self.layers[l].after_ff, eps: AFTER_EPS, scale: 1.0 }
     }
 
-    fn chat(model: &Header, tokenizer: Arc<Tokenizer>, images: Option<&Reader>) -> Result<Arc<dyn ChatFormat>> {
-        Ok(Arc::new(Chat::new(model, tokenizer, images.cloned())?))
+    fn chat(model: &Header, tokenizer: Arc<Tokenizer>, senses: Option<&Senses>) -> Result<Arc<dyn ChatFormat>> {
+        Ok(Arc::new(Chat::new(model, tokenizer, senses.and_then(Senses::reader).cloned())?))
     }
 
     fn drafter_shape(_: &Header, cfg: &Config, options: &Options) -> Result<Option<DrafterShape>> {

@@ -106,7 +106,7 @@ fn write(version: Version, merged: HashMap<String, Vec<f32>>) -> PathBuf {
             b.number(&format!("gemma4.expert_{key}"), v);
         }
     }
-    b.vocabulary("lfm2", VOCAB, &[(IMAGE, "<|image|>")]);
+    b.vocabulary("lfm2", VOCAB, &[(IMAGE, "<|image|>"), (IMAGE + 1, "<|audio|>")]);
 
     b.matrix("token_embd.weight", D, VOCAB, false);
     b.values("output_norm.weight", &[D], 1.0, 0.1);
@@ -291,6 +291,16 @@ fn drafts() {
 /// Images in several streams, and in chunks, which split them only in the small version: in the others all tokens of an
 /// image see each other.
 #[test]
+fn hearing() {
+    let _alone = alone();
+    for (version, kind) in [(Small, "gemma4a"), (Dense, "gemma4ua")] {
+        let encoder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("small-gemma-{version:?}-hearing.gguf"));
+        tiny::write_hearing(&encoder, kind, D).unwrap();
+        monopoly_testing::hearing(|options| load(version, options), &encoder, VOCAB);
+    }
+}
+
+#[test]
 fn images() {
     let _alone = alone();
     for version in [Small, Dense, Moe] {
@@ -305,7 +315,7 @@ fn images() {
         let noise = picture(48 * 5, 48 * 7, 1);
         let white = Image { rgb: vec![255; noise.rgb.len()], ..noise.clone() };
         let [one, other] =
-            [noise, white].map(|image| around(e.images().unwrap(), &words[..30], &image, &words[30..]));
+            [noise, white].map(|image| around(e.readers().images.unwrap(), &words[..30], &image, &words[30..]));
         assert_eq!(one.len(), words.len() + 5 * 7);
 
         let (_, first, want) = ask(&mut e, 0, &one);

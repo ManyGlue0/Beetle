@@ -88,6 +88,8 @@ different, in two traits:
 Then:
 
 - **Images:** the token for a part of an image as `Network::IMAGE`, and `place_images` if positions depend on images.
+- **Sounds:** the token for a part of a sound as `Network::SOUND`, and `ChatFormat::sounds`. The encoders are in
+  `crates/monopoly-vision/src/hearing.rs`; what differs between them is a `Kind`.
 - **Drafts:** `drafter_shape` and `drafter`. A head that guesses one token after the other is a `Chain`; a DFlash or DFlash2 file,
   which guesses a block at once, is a `DFlash`, and `dflash::beside` finds it next to the model. Anything else
   implements `Drafter`.
@@ -99,7 +101,7 @@ Then:
   `Pass::feed_forward` and `Pass::experts` see to it. The family only lists `cpu-layers` among its options.
 - **Experts on the SSD:** `Family::streamed` names them; see step 4.
 - **Tests:** `monopoly-testing` writes small models with `Build` and has what all families check, such as `adapters`,
-  `on_the_disk` and `on_the_cpu`.
+  `on_the_disk`, `on_the_cpu` and `hearing`.
 
 `families/muse/src/model.rs` shows all of it. Steps 1, 2 and 6 to 9 are the same as for any family.
 

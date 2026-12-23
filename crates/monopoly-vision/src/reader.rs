@@ -117,6 +117,7 @@ impl Reader {
             columns: full_width / self.side,
             rows: full_height / self.side,
             breaks: self.breaks,
+            sound: false,
             hash: 0,
         }
     }

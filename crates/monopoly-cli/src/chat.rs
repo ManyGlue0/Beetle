@@ -4,15 +4,16 @@ use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Result;
-use monopoly_core::chat::{Effort, Event, ImageFile, Message, Role};
+use monopoly_core::chat::{Effort, Event, MediaFile, Message, Role};
 use monopoly_core::{Sampling, Tokenizer};
-use monopoly_runtime::{ChatFormat, Engine, Image, Input};
+use monopoly_runtime::{ChatFormat, Engine, Image, Input, Sound};
 
 use crate::generate::generate;
 
 const HELP: &str = "/new starts another conversation, /exit leaves, Ctrl+C stops an answer. End a line with \\ to go \
                     on in the next one.";
 const IMAGE_HELP: &str = "/image FILE shows the model an image with your next message.";
+const SOUND_HELP: &str = "/audio FILE plays the model a sound with your next message.";
 
 static ANSWERING: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -26,8 +27,8 @@ pub struct Chat<'a> {
     pub sampling: Sampling,
     /// The conversation as the model read and wrote it.
     pub read: Input,
-    /// The images for the next message.
-    pub images: Vec<ImageFile>,
+    /// The images and sounds for the next message.
+    pub media: Vec<MediaFile>,
     /// The last answer was stopped in a part that has to be closed.
     pub open: bool,
 }
@@ -48,7 +49,8 @@ impl Chat<'_> {
                 "" => {}
                 "/exit" | "/quit" => break,
                 "/new" => self.read = Input::default(),
-                command if command.starts_with("/image ") => self.add_image(command["/image ".len()..].trim()),
+                command if command.starts_with("/image ") => self.add(command["/image ".len()..].trim(), false),
+                command if command.starts_with("/audio ") => self.add(command["/audio ".len()..].trim(), true),
                 command if command.starts_with('/') && !command.contains(char::is_whitespace) => self.help(),
                 text => self.answer(text)?,
             }
@@ -68,35 +70,44 @@ impl Chat<'_> {
         if self.format.images().is_some() {
             eprintln!("{IMAGE_HELP}");
         }
+        if self.format.sounds().is_some() {
+            eprintln!("{SOUND_HELP}");
+        }
     }
 
-    fn add_image(&mut self, path: &str) {
-        if self.format.images().is_none() {
-            eprintln!("Start with --images to show the model images.");
+    /// Take a file that is shown or played to the model with the next message.
+    fn add(&mut self, path: &str, sound: bool) {
+        let readers = self.format.readers();
+        if sound && readers.sounds.is_none() || !sound && readers.images.is_none() {
+            let what = if sound { "play sounds to a model that can hear them" } else { "show the model images" };
+            eprintln!("Start with --images to {what}.");
             return;
         }
         let read = || -> Result<Vec<u8>> {
             let file = std::fs::read(path.trim_matches('"'))?;
-            // so that one that is not an image is noticed now
-            Image::decode(&file)?;
+            // so that one that is no such file is noticed now
+            match sound {
+                true => drop(Sound::decode(&file)?),
+                false => drop(Image::decode(&file)?),
+            }
             Ok(file)
         };
         match read() {
-            Ok(file) => self.images.push(ImageFile { at: 0, data: file.into() }),
+            Ok(file) => self.media.push(MediaFile { at: 0, sound, data: file.into() }),
             Err(e) => eprintln!("{path}: {e:#}"),
         }
     }
 
     fn answer(&mut self, text: &str) -> Result<()> {
         // earlier answers stay as the model wrote them, so only what is new has to be read
-        let user = Message { images: std::mem::take(&mut self.images), ..Message::new(Role::User, text) };
+        let user = Message { media: std::mem::take(&mut self.media), ..Message::new(Role::User, text) };
         let next = if self.read.is_empty() {
             let messages: Vec<Message> = self.system.iter().cloned().chain([user]).collect();
             self.format.prompt(&messages, &[], self.effort)?
         } else {
             self.format.next_turn(&[user], self.effort, self.open)
         };
-        let next = Input::read(&next, self.tokenizer, self.format.images())?;
+        let next = Input::read(&next, self.tokenizer, self.format.readers())?;
         let left = self.model.context().saturating_sub(self.read.len());
         if next.len() >= left {
             let needed = next.len();

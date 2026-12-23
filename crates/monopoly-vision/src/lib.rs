@@ -1,4 +1,4 @@
-//! Image encoders: vision transformers in a GGUF file of their own, the "mmproj".
+//! Image encoders: vision transformers in a GGUF file of their own, the "mmproj". `hearing` has those of sound.
 //!
 //! An image is cut into square patches. Each becomes a row of values, which gets a learned embedding of its place and
 //! goes through blocks of attention over the patches, or of a convolution, and an MLP. In the end the patches of a
@@ -7,12 +7,15 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use monopoly_core::{Gguf, Header, TensorInfo, Value, codecs};
 use monopoly_cuda::{DevBuf, Gpu, args};
-use monopoly_runtime::{ImageEncoder, ImageReader, ImageRows, Placed, Prepared};
+use monopoly_runtime::{ImageEncoder, ImageRows, Placed, Prepared, Readers};
 
+mod hearing;
 mod kinds;
+mod mel;
+mod ops;
 mod reader;
 mod rope;
 mod tiles;
@@ -20,7 +23,9 @@ mod tiles;
 pub mod tiny;
 mod weights;
 
+pub use hearing::{Hearing, Listener};
 use kinds::{Grid, Kind};
+use ops::{Normed, Then};
 pub use reader::Reader;
 use reader::Size;
 pub use rope::place_images;
@@ -43,20 +48,6 @@ const ROWS: usize = 4096;
 const F32: usize = size_of::<f32>();
 const F16: usize = size_of::<half::f16>();
 
-/// What `vit_mm` does with the products.
-#[derive(Clone, Copy)]
-enum Then {
-    /// To f16, as they are or after an activation.
-    Halves = 0,
-    Gelu = 1,
-    GeluTanh = 2,
-    /// To f32, added to what is there or not.
-    Add = 3,
-    Floats = 4,
-    /// Only for the gates of MLPs, which `vit_gated` has.
-    Silu = 5,
-}
-
 /// What an encoder takes, in bytes.
 #[derive(Clone, Copy, Debug)]
 pub struct Needs {
@@ -68,10 +59,32 @@ pub struct Needs {
 }
 
 impl Needs {
-    /// What the encoder in a file takes.
+    /// What the image encoder in a file takes.
     pub fn read(path: &Path) -> Result<Self> {
-        let model = Header::read(path)?;
-        let sizes = Sizes::read(&model).with_context(|| path.display().to_string())?;
+        Self::of_images(&Header::read(path)?).with_context(|| path.display().to_string())
+    }
+
+    /// What all encoders in a file take for a model that sees, hears, or both.
+    pub fn of_senses(path: &Path, sight: bool, sound: bool) -> Result<Self> {
+        let read = || -> Result<Self> {
+            let model = Header::read(path)?;
+            let mut needs = Self { weights: 0, scratch: 0, visiting: 0 };
+            if sight && sees(&model) {
+                needs = Self::of_images(&model)?;
+            }
+            if sound && hearing::is_in(&model) {
+                let [weights, visiting, scratch] = hearing::needs(&model)?;
+                needs.weights += weights;
+                needs.visiting = needs.visiting.max(visiting);
+                needs.scratch = needs.scratch.max(scratch);
+            }
+            Ok(needs)
+        };
+        read().with_context(|| path.display().to_string())
+    }
+
+    fn of_images(model: &Header) -> Result<Self> {
+        let sizes = Sizes::read(model)?;
         // matrices become f16 and the rest f32
         let matrix = |t: &TensorInfo| t.dims.len() > 1 && !t.name.starts_with("v.position_embd");
         let bytes = |t: &TensorInfo| if matrix(t) { F16 } else { F32 } * t.n_elements() as usize;
@@ -377,7 +390,7 @@ impl Vision {
     /// The embeddings of the images of a prompt that are not wholly within its first `known` tokens.
     pub fn encode_new(&self, gpu: &Gpu, images: &[Placed], known: usize) -> Result<Vec<ImageRows>> {
         let new = images.iter().filter(|p| p.first + p.image.tokens() > known);
-        new.map(|p| Ok(ImageRows { first: p.first, values: self.encode(gpu, &p.image)? })).collect()
+        new.map(|p| Ok(ImageRows { first: p.first, sound: false, values: self.encode(gpu, &p.image)? })).collect()
     }
 
     /// The embeddings of an image's tokens, one after the other.
@@ -408,38 +421,14 @@ impl Vision {
         let side_places = side_places.transpose()?;
         let places = gpu.upload(places.as_flattened())?;
 
-        // `t` rows from `x` on times a matrix of the part at `base`, to rows of `to` values
         let product = |base: u64, m: &Linear, scale: Option<u64>, x: u64, y: u64, to: usize, t: usize, then: Then| {
-            let [bias, scale] = [m.bias, scale].map(|p| p.map_or(0, |p| base + p));
-            ensure!(m.n % 2 == 0, "a matrix of {} rows", m.n);
-            let limit = |x: u64, floats: bool, row: usize, width: usize, pairs: u64, per: usize| {
-                gpu.launch("vit_limit", (width.div_ceil(256), t), 256, args![
-                    x, i32::from(floats), row as i32, width as i32, pairs, per as i32,
-                ])
-            };
-            if let Some(limits) = m.limits {
-                ensure!(matches!(then, Then::Halves | Then::Floats), "limits before an activation or a sum");
-                limit(x, false, m.k, m.k, base + limits.at, m.k)?;
-            }
-            gpu.launch("vit_mm", (m.n.div_ceil(128), t.div_ceil(128)), 256, args![
-                x, m.k as i32, base + m.w, bias, scale, y, to as i32, t as i32, m.n as i32, m.k as i32, then as i32,
-            ])?;
-            if let Some(limits) = m.limits {
-                limit(y, matches!(then, Then::Floats), to, m.n, base + limits.at + 8, limits.per)?;
-            }
-            Ok(())
+            ops::product(gpu, base, m, scale, x, y, to, t, then)
         };
-        let norm_to = |base: u64, norm: &Norm, x: u64, halves: u64, floats: u64, d: usize, n, epsilon, rms, add| {
-            gpu.launch("vit_norm", n, 256, args![
-                x, base + norm.w, norm.bias.map_or(0, |b| base + b), halves, floats, d as i32, epsilon, i32::from(rms),
-                i32::from(add),
-            ])
+        let norm_of = |base: u64, norm: &Norm, x: u64, to: Normed, size: (usize, usize), epsilon, rms| {
+            ops::norm(gpu, base, norm, x, to, size, epsilon, rms)
         };
-        let norm_of = |base: u64, norm: &Norm, x: u64, halves: u64, floats: u64, (n, d): (usize, usize), epsilon, rms| {
-            norm_to(base, norm, x, halves, floats, d, n, epsilon, rms, false)
-        };
-        let norm = |base: u64, norm: &Norm, x: &DevBuf, halves: u64, floats: u64| {
-            norm_of(base, norm, x.ptr, halves, floats, (n, d), epsilon, kind.rms)
+        let norm = |base: u64, norm: &Norm, x: &DevBuf, to: Normed| {
+            norm_of(base, norm, x.ptr, to, (n, d), epsilon, kind.rms)
         };
         let parts = self.blocks.iter().map(Part::visiting);
         let room = parts.chain([self.entry.visiting(), self.exit.visiting()]).max().unwrap_or(0);
@@ -459,9 +448,9 @@ impl Vision {
             let mut bias = entry.patch.bias;
             if let Some([of_pixels, made]) = &entry.norms {
                 ensure!(3 * side * side == k, "patches of {side} pixels a side with a norm");
-                norm_of(base, of_pixels, floats, patches.ptr, 0, (n, k), 1e-5, false)?;
+                norm_of(base, of_pixels, floats, Normed::halves(patches.ptr), (n, k), 1e-5, false)?;
                 product(base, &entry.patch, None, patches.ptr, x_patches, d, n, Then::Floats)?;
-                norm_of(base, made, x_patches, 0, x_patches, (n, d), 1e-5, false)?;
+                norm_of(base, made, x_patches, Normed::floats(x_patches), (n, d), 1e-5, false)?;
                 bias = None;
             } else {
                 product(base, &Linear { bias: None, ..entry.patch }, None, patches.ptr, x_patches, d, n, Then::Floats)?;
@@ -482,8 +471,8 @@ impl Vision {
             }
             if let Some(first) = &entry.norm {
                 match kind.fused {
-                    true => norm_of(base, first, x.ptr, 0, x.ptr, (n, d), 1e-5, false)?,
-                    false => norm(base, first, &x, 0, x.ptr)?,
+                    true => norm_of(base, first, x.ptr, Normed::floats(x.ptr), (n, d), 1e-5, false)?,
+                    false => norm(base, first, &x, Normed::floats(x.ptr))?,
                 }
             }
         }
@@ -493,7 +482,7 @@ impl Vision {
             let apart = normed.then(|| gpu.alloc(n * d * F32)).transpose()?;
             let add_normed = |base: u64, norm: &Norm| {
                 let from = apart.as_ref().context("a norm after a block")?;
-                norm_to(base, norm, from.ptr, 0, x.ptr, d, n, epsilon, kind.rms, true)
+                norm_of(base, norm, from.ptr, Normed::added(x.ptr), (n, d), epsilon, kind.rms)
             };
             let target = |after: &Option<Norm>| match (after, &apart) {
                 (Some(_), Some(apart)) => (apart, Then::Floats),
@@ -509,7 +498,7 @@ impl Vision {
             let attention = format!("vit_attn_{head}");
             for (l, part) in self.blocks.iter().enumerate() {
                 let (base, b) = (part.bring(gpu, &room)?, &part.tensors);
-                norm(base, &b.norm_mixer, &x, y.ptr, 0)?;
+                norm(base, &b.norm_mixer, &x, Normed::halves(y.ptr))?;
                 match &b.mixer {
                     Mixer::Conv { abc, conv } => {
                         product(base, abc, None, y.ptr, qkv.ptr, 3 * d, n, Then::Halves)?;
@@ -549,7 +538,7 @@ impl Vision {
                     add_normed(base, after)?;
                 }
 
-                norm(base, &b.norm_mlp, &x, y.ptr, 0)?;
+                norm(base, &b.norm_mlp, &x, Normed::halves(y.ptr))?;
                 let (to, then) = target(&b.after_mlp);
                 for first in (0..n).step_by(rows) {
                     let t = rows.min(n - first);
@@ -584,16 +573,16 @@ impl Vision {
             }
             // the usual norm, whatever those of the blocks are
             Some(last) => {
-                let (halves, floats) = if exit.joined.is_some() { (0, x.ptr) } else { (y.ptr, 0) };
+                let to = if exit.joined.is_some() { Normed::floats(x.ptr) } else { Normed::halves(y.ptr) };
                 let epsilon = if kind.rms && !kind.rms_last { 1e-6 } else { epsilon };
-                norm_of(base, last, x.ptr, halves, floats, (n, d), epsilon, kind.rms_last)?
+                norm_of(base, last, x.ptr, to, (n, d), epsilon, kind.rms_last)?
             }
             None => gpu.launch("vit_halves", (n * d).div_ceil(256), 256, args![x.ptr, y.ptr, (n * d) as i64])?,
         }
         // the patches of a token follow each other
         if let Some(joined) = &exit.joined {
             ensure!(before == 0 && exit.norm.is_some(), "a norm of joined patches where it is not expected");
-            norm_of(base, joined, x.ptr, y.ptr, 0, (tokens, merge * merge * d), 1e-5, false)?;
+            norm_of(base, joined, x.ptr, Normed::halves(y.ptr), (tokens, merge * merge * d), 1e-5, false)?;
         }
         let mut from = y.at(before * d * F16);
         let mut kept = Vec::new();
@@ -677,19 +666,87 @@ impl Order {
     }
 }
 
-/// An encoder alone on the GPU.
+/// What a model sees and hears with. One file has both.
+pub struct Senses {
+    pub vision: Option<Vision>,
+    pub hearing: Option<Hearing>,
+}
+
+/// The tokens that stand for a part of an image and of a sound, for models that take them.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Placeholders {
+    pub image: Option<u32>,
+    pub sound: Option<u32>,
+}
+
+impl Senses {
+    /// Load the encoders in a file for a text model with embeddings of `width` values.
+    pub fn load(gpu: &Gpu, path: &Path, tokens: Placeholders, width: usize, home: Home) -> Result<Self> {
+        let load = || -> Result<Self> {
+            let model = Gguf::open(path)?;
+            let vision = tokens.image.filter(|_| sees(&model));
+            let vision = vision.map(|token| Vision::from_file(gpu, &model, token, width, home)).transpose()?;
+            let hearing = tokens.sound.filter(|_| hearing::is_in(&model));
+            let hearing = hearing.map(|token| Hearing::load(gpu, &model, token, width, home)).transpose()?;
+            ensure!(vision.is_some() || hearing.is_some(), "there is no encoder that this model can use");
+            Ok(Self { vision, hearing })
+        };
+        load().with_context(|| format!("loading the encoder {}", path.display()))
+    }
+
+    pub fn readers(&self) -> Readers<'_> {
+        Readers {
+            images: self.vision.as_ref().map(|v| &v.reader as _),
+            sounds: self.hearing.as_ref().map(|h| &h.listener as _),
+        }
+    }
+
+    /// How images are prepared, for what needs more than `readers` tell.
+    pub fn reader(&self) -> Option<&Reader> {
+        self.vision.as_ref().map(|v| &v.reader)
+    }
+
+    pub fn listener(&self) -> Option<&Listener> {
+        self.hearing.as_ref().map(|h| &h.listener)
+    }
+
+    /// The embeddings of what a prompt has besides text and that is not wholly within its first `known` tokens.
+    pub fn encode_new(&self, gpu: &Gpu, images: &[Placed], known: usize) -> Result<Vec<ImageRows>> {
+        let new = images.iter().filter(|p| p.first + p.image.tokens() > known);
+        let rows = |p: &Placed| {
+            Ok(ImageRows { first: p.first, sound: p.image.sound, values: self.encode(gpu, &p.image)? })
+        };
+        new.map(rows).collect()
+    }
+
+    /// The embeddings of the tokens of an image or a part of a sound, one after the other.
+    pub fn encode(&self, gpu: &Gpu, image: &Prepared) -> Result<Vec<f32>> {
+        match (image.sound, &self.vision, &self.hearing) {
+            (false, Some(vision), _) => vision.encode(gpu, image),
+            (true, _, Some(hearing)) => hearing.encode(gpu, image),
+            _ => bail!("the model was loaded without an encoder for that"),
+        }
+    }
+}
+
+/// Whether a file has an encoder of images. Some only have one of sound.
+fn sees(model: &Header) -> bool {
+    model.tensors.iter().any(|t| t.name.starts_with("v."))
+}
+
+/// Encoders alone on the GPU.
 pub struct Encoder {
-    pub vision: Vision,
+    pub senses: Senses,
     pub gpu: Gpu,
 }
 
 impl ImageEncoder for Encoder {
-    fn reader(&self) -> &dyn ImageReader {
-        &self.vision.reader
+    fn readers(&self) -> Readers<'_> {
+        self.senses.readers()
     }
 
     fn encode(&self, image: &Prepared) -> Result<Vec<f32>> {
-        self.vision.encode(&self.gpu, image)
+        self.senses.encode(&self.gpu, image)
     }
 }
 

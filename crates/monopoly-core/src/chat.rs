@@ -25,7 +25,7 @@ pub enum Role {
 pub struct Message {
     pub role: Role,
     pub text: String,
-    pub images: Vec<ImageFile>,
+    pub media: Vec<MediaFile>,
     /// What the assistant thought before its answer.
     pub reasoning: String,
     /// The tools the assistant called.
@@ -34,11 +34,13 @@ pub struct Message {
     pub call_id: Option<String>,
 }
 
-/// An image in a message.
+/// An image or a sound in a message.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ImageFile {
+pub struct MediaFile {
     /// Where it is in the text, in bytes.
     pub at: usize,
+    /// It is a sound and not an image.
+    pub sound: bool,
     pub data: Arc<[u8]>,
 }
 
@@ -54,7 +56,7 @@ impl Message {
         Self {
             role,
             text: text.into(),
-            images: Vec::new(),
+            media: Vec::new(),
             reasoning: String::new(),
             calls: Vec::new(),
             call_id: None,
@@ -78,23 +80,23 @@ impl Message {
             _ => bail!("tool_calls is not a list"),
         };
         let call_id = m["tool_call_id"].as_str().map(str::to_owned);
-        let (text, images) = content(&m["content"])?;
-        ensure!(images.is_empty() || role != Role::Assistant, "an image in an answer");
+        let (text, media) = content(&m["content"])?;
+        ensure!(media.is_empty() || role != Role::Assistant, "an image or a sound in an answer");
         let (reasoning, in_reasoning) = content(reasoning)?;
-        ensure!(in_reasoning.is_empty(), "an image in the reasoning");
-        Ok(Self { role, text, images, reasoning, calls, call_id })
+        ensure!(in_reasoning.is_empty(), "an image or a sound in the reasoning");
+        Ok(Self { role, text, media, reasoning, calls, call_id })
     }
 }
 
-/// The text and the images of a message's content: a string or a list of parts.
-fn content(content: &Value) -> Result<(String, Vec<ImageFile>)> {
+/// The text of a message's content, and its images and sounds: a string or a list of parts.
+fn content(content: &Value) -> Result<(String, Vec<MediaFile>)> {
     let parts = match content {
         Value::Null => return Ok(Default::default()),
         Value::String(s) => return Ok((s.clone(), Vec::new())),
         Value::Array(parts) => parts,
         _ => bail!("content is neither text nor a list of parts"),
     };
-    let (mut text, mut images) = (String::new(), Vec::new());
+    let (mut text, mut media) = (String::new(), Vec::new());
     for part in parts {
         match (part, part["type"].as_str()) {
             (Value::String(s), _) => text += s,
@@ -102,12 +104,15 @@ fn content(content: &Value) -> Result<(String, Vec<ImageFile>)> {
                 text += part["text"].as_str().context("a text part without text")?;
             }
             (_, Some("image_url" | "input_image" | "image")) => {
-                images.push(ImageFile { at: text.len(), data: image(part)?.into() });
+                media.push(MediaFile { at: text.len(), sound: false, data: image(part)?.into() });
+            }
+            (_, Some("input_audio" | "audio_url" | "audio")) => {
+                media.push(MediaFile { at: text.len(), sound: true, data: sound(part)?.into() });
             }
             (_, Some(kind)) => bail!("content of type `{kind}` is not supported"),
         }
     }
-    Ok((text, images))
+    Ok((text, media))
 }
 
 /// The file in an image part. It has to be in the request itself: fetching whatever a client names would let it reach
@@ -118,13 +123,26 @@ fn image(part: &Value) -> Result<Vec<u8>> {
     data_url(place["url"].as_str().or(place.as_str()).context("an image_url without a url")?)
 }
 
+/// The file in a part with a sound: its base64 in `data`, as OpenAI has it, or a `data:` URL.
+fn sound(part: &Value) -> Result<Vec<u8>> {
+    let place = [&part["input_audio"], &part["audio_url"], &part["audio"]].into_iter().find(|v| !v.is_null());
+    let place = place.context("a part with a sound without input_audio")?;
+    let data = [&place["data"], &place["url"], place].into_iter().find_map(Value::as_str);
+    let data = data.context("an input_audio without data")?;
+    if data.starts_with("data:") { data_url(data) } else { base64(data) }
+}
+
 /// The file in a `data:` URL.
 pub fn data_url(url: &str) -> Result<Vec<u8>> {
-    let data = url.strip_prefix("data:").context("an image that is not a data: URL; others are not fetched")?;
+    let data = url.strip_prefix("data:").context("a file that is not in a data: URL; others are not fetched")?;
     let (kind, data) = data.split_once(',').context("a data: URL without data")?;
     ensure!(kind.ends_with(";base64"), "a data: URL that is not in base64");
+    base64(data)
+}
+
+fn base64(data: &str) -> Result<Vec<u8>> {
     let data: String = data.split_ascii_whitespace().collect();
-    base64::engine::general_purpose::STANDARD.decode(data).context("the base64 of an image")
+    base64::engine::general_purpose::STANDARD.decode(data).context("the base64 of a file")
 }
 
 impl ToolCall {
@@ -199,8 +217,8 @@ pub enum Event {
 pub struct Prompt {
     pub text: String,
     pub literal: Vec<Range<usize>>,
-    /// The files of the images. The text has a placeholder for each.
-    pub images: Vec<Arc<[u8]>>,
+    /// The images and sounds, whose `at` counts in their messages. The text has a placeholder for each.
+    pub media: Vec<MediaFile>,
     /// What the model writes itself in every answer, which is what training teaches it. Families without training
     /// leave it empty.
     pub answers: Vec<Range<usize>>,
@@ -221,17 +239,22 @@ impl Prompt {
 
     /// The text of a message with `placeholder` where its images are.
     pub fn content(&mut self, m: &Message, placeholder: &str) {
+        self.content_with(m, |_| placeholder);
+    }
+
+    /// The text of a message with what `placeholder` gives for each image and sound in their places.
+    pub fn content_with<'a>(&mut self, m: &Message, placeholder: impl Fn(&MediaFile) -> &'a str) {
         let mut done = 0;
-        for image in &m.images {
-            self.words(&m.text[done..image.at]);
-            self.format(placeholder);
-            self.images.push(image.data.clone());
-            done = image.at;
+        for file in &m.media {
+            self.words(&m.text[done..file.at]);
+            self.format(placeholder(file));
+            self.media.push(file.clone());
+            done = file.at;
         }
         self.words(&m.text[done..]);
     }
 
-    /// Of the text; an image still has one token.
+    /// Of the text; an image or a sound still has one token.
     pub fn tokens(&self, tokenizer: &Tokenizer) -> Result<Vec<u32>> {
         tokenizer.encode_prompt(&self.text, &self.literal)
     }
@@ -328,13 +351,25 @@ mod tests {
             {"type": "text", "text": "b"}, {"type": "input_image", "image_url": url},
         ]}))
         .unwrap();
-        let file = |at| ImageFile { at, data: b"abc"[..].into() };
-        assert_eq!((m.text.as_str(), &m.images[..]), ("éb", &[file(2), file(3)][..]));
+        let file = |at| MediaFile { at, sound: false, data: b"abc"[..].into() };
+        assert_eq!((m.text.as_str(), &m.media[..]), ("éb", &[file(2), file(3)][..]));
         let mut p = Prompt::default();
         p.format("<user>");
         p.content(&m, "<image>");
-        assert_eq!((p.text.as_str(), p.images.len()), ("<user>é<image>b<image>", 2));
+        assert_eq!((p.text.as_str(), p.media.len()), ("<user>é<image>b<image>", 2));
         assert_eq!(p.literal, [6..8, 15..16, 23..23]);
+
+        for part in [
+            json!({"type": "input_audio", "input_audio": {"data": "YWJj", "format": "wav"}}),
+            json!({"type": "audio_url", "audio_url": {"url": "data:audio/mpeg;base64,YWJj"}}),
+        ] {
+            let m = Message::from_json(&json!({"role": "user", "content": [part, {"type": "text", "text": "b"}]}));
+            let m = m.unwrap();
+            assert_eq!(m.media, [MediaFile { at: 0, sound: true, data: b"abc"[..].into() }]);
+            let mut p = Prompt::default();
+            p.content_with(&m, |file| if file.sound { "<sound>" } else { "<image>" });
+            assert_eq!(p.text, "<sound>b");
+        }
     }
 
     #[test]

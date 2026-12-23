@@ -7,7 +7,7 @@ use monopoly_core::{Header, Tokenizer};
 use monopoly_cuda::kv::KvFormats;
 use monopoly_cuda::{Gpu, Limits};
 use monopoly_runtime::{ChatFormat, Span};
-use monopoly_vision::Reader;
+use monopoly_vision::Senses;
 
 use crate::draft::Drafter;
 use crate::load::{Loader, Trunk};
@@ -133,6 +133,9 @@ pub trait Network: Sized + 'static {
     /// The token that stands for a part of an image, if the family takes any: the first of these the model has.
     const IMAGE: &[&str] = &[];
 
+    /// The same for a part of a sound.
+    const SOUND: &[&str] = &[];
+
     /// The first GPU, with every kernel the family uses.
     fn gpu(limits: Limits) -> Result<Gpu> {
         crate::gpu(limits)
@@ -168,8 +171,8 @@ pub trait Network: Sized + 'static {
         After::Add
     }
 
-    /// `images` tells how the model's encoder reads images, if it is loaded.
-    fn chat(model: &Header, tokenizer: Arc<Tokenizer>, images: Option<&Reader>) -> Result<Arc<dyn ChatFormat>>;
+    /// `senses` has the encoders of images and sound, if they are loaded.
+    fn chat(model: &Header, tokenizer: Arc<Tokenizer>, senses: Option<&Senses>) -> Result<Arc<dyn ChatFormat>>;
 
     /// Say where the images of a stream are, if the model's positions depend on it.
     fn place_images(_gpu: &Gpu, _state: &State, _stream: usize, _images: &[Span]) -> Result<()> {

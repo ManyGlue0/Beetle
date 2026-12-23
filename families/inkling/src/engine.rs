@@ -317,7 +317,7 @@ impl Engine {
         let new = images.iter().filter(|p| p.first + p.image.tokens() > known);
         let encode = |p: &Placed| {
             let vision = self.vision.as_ref().context("the model was loaded without its image encoder")?;
-            Ok(ImageRows { first: p.first, values: vision.encode(&self.gpu, &p.image)? })
+            Ok(ImageRows { first: p.first, sound: false, values: vision.encode(&self.gpu, &p.image)? })
         };
         new.map(encode).collect()
     }

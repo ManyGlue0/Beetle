@@ -4,7 +4,7 @@ use anyhow::Result;
 use monopoly_core::chat::{Effort, Event, Message, Prompt};
 use serde_json::Value;
 
-use crate::{Decisions, ImageReader};
+use crate::{Decisions, ImageReader, Readers, SoundReader};
 
 /// Tokens with a meaning of their own in an answer.
 #[derive(Clone, Debug)]
@@ -88,6 +88,15 @@ pub trait ChatFormat: Send + Sync {
 
     /// How it takes images, if the model was loaded with its image encoder.
     fn images(&self) -> Option<&dyn ImageReader>;
+
+    /// How the model takes sounds, if it does.
+    fn sounds(&self) -> Option<&dyn SoundReader> {
+        None
+    }
+
+    fn readers(&self) -> Readers<'_> {
+        Readers { images: self.images(), sounds: self.sounds() }
+    }
 
     /// How it answers questions, if that is all the model does.
     fn decisions(&self) -> Option<&dyn Decisions> {

@@ -60,7 +60,7 @@ crates/
   monopoly-server    the OpenAI-compatible API, structured output, access rules.
   monopoly-engine    the engine of families that keep everything in VRAM: loading, streams, prompts, recorded
                      passes, drafts and adapters. A family brings its sizes and its layers.
-  monopoly-vision    the image encoder of all families, with a description of what sets each apart.
+  monopoly-vision    the encoders of images and of sound, with a description of what sets each apart.
   monopoly-hub       model catalogue, downloads of models and datasets, local model lookup.
   monopoly-train     from data in many forms to examples, and the training loop. The passes are the family's.
   monopoly-families  the list of the families.

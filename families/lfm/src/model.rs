@@ -9,9 +9,9 @@ use monopoly_cuda::attention::Attention;
 use monopoly_cuda::shortconv::ShortConv;
 use monopoly_engine::{After, Experts, FeedForward, Gating, Loader, Network, Pass, Trunk};
 use monopoly_runtime::ChatFormat;
-use monopoly_vision::Reader;
+use monopoly_vision::Senses;
 
-use crate::chat::{Chat, IMAGE_TOKENS};
+use crate::chat::{Chat, IMAGE_TOKENS, SOUND_TOKENS};
 use crate::config::{Config, Mixer};
 
 pub struct Model {
@@ -69,6 +69,7 @@ impl Network for Model {
     type Config = Config;
 
     const IMAGE: &[&str] = &IMAGE_TOKENS;
+    const SOUND: &[&str] = &SOUND_TOKENS;
 
     fn load(loader: &Loader, cfg: &Config, progress: &mut dyn FnMut(usize)) -> Result<Self> {
         let trunk = loader.trunk(cfg.n_vocab, cfg.n_embd, cfg.rms_eps)?;
@@ -105,8 +106,9 @@ impl Network for Model {
         self.added(&self.layers[l].after_ff)
     }
 
-    fn chat(model: &Header, tokenizer: Arc<Tokenizer>, images: Option<&Reader>) -> Result<Arc<dyn ChatFormat>> {
-        Ok(Arc::new(Chat::new(model, tokenizer, images.cloned())?))
+    fn chat(model: &Header, tokenizer: Arc<Tokenizer>, senses: Option<&Senses>) -> Result<Arc<dyn ChatFormat>> {
+        let (images, sounds) = (senses.and_then(Senses::reader), senses.and_then(Senses::listener));
+        Ok(Arc::new(Chat::new(model, tokenizer, images.cloned(), sounds.cloned())?))
     }
 }
 

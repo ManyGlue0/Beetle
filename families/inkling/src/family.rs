@@ -7,7 +7,7 @@ use anyhow::Result;
 use monopoly_core::{Gguf, Header, Tokenizer};
 use monopoly_cuda::{Gpu, Limits};
 use monopoly_runtime::{Adapter, ChatFormat, Family, Free, ImageEncoder, Plan};
-use monopoly_vision::{Encoder, Home, Vision};
+use monopoly_vision::{Encoder, Home, Senses, Vision};
 
 use crate::chat::{Chat, image_token};
 use crate::config::{ARCHITECTURES, WIDTH};
@@ -52,7 +52,7 @@ impl Family for Inkling {
     fn image_encoder(&self, model: &Header, encoder: &Path) -> Result<Box<dyn ImageEncoder>> {
         let gpu = crate::gpu(Limits::default())?;
         let vision = Vision::load(&gpu, encoder, image_token(&Tokenizer::from_gguf(model)?)?, WIDTH, Home::Vram)?;
-        Ok(Box::new(Encoder { vision, gpu }))
+        Ok(Box::new(Encoder { senses: Senses { vision: Some(vision), hearing: None }, gpu }))
     }
 
     fn trainer(

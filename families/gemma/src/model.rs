@@ -11,9 +11,9 @@ use monopoly_engine::{
     After, Drafter, DrafterShape, Embed, Experts, FeedForward, Gating, Loader, Network, Options, Pass, Tokens, Trunk,
 };
 use monopoly_runtime::ChatFormat;
-use monopoly_vision::Reader;
+use monopoly_vision::Senses;
 
-use crate::chat::{Chat, IMAGE_TOKEN};
+use crate::chat::{Chat, IMAGE_TOKEN, SOUND_TOKEN};
 use crate::config::{Config, Layer as Numbers};
 use crate::drafter::{self, Assistant};
 
@@ -145,6 +145,7 @@ impl Network for Model {
     type Config = Config;
 
     const IMAGE: &[&str] = &[IMAGE_TOKEN];
+    const SOUND: &[&str] = &[SOUND_TOKEN];
 
     fn gpu(limits: Limits) -> Result<Gpu> {
         crate::gpu(limits)
@@ -232,8 +233,9 @@ impl Network for Model {
         self.added(layer.told.as_ref().map_or(&layer.after_ff, |told| &told.after), layer.scale)
     }
 
-    fn chat(model: &Header, tokenizer: Arc<Tokenizer>, images: Option<&Reader>) -> Result<Arc<dyn ChatFormat>> {
-        Ok(Arc::new(Chat::new(model, tokenizer, images.cloned())?))
+    fn chat(model: &Header, tokenizer: Arc<Tokenizer>, senses: Option<&Senses>) -> Result<Arc<dyn ChatFormat>> {
+        let (images, sounds) = (senses.and_then(Senses::reader), senses.and_then(Senses::listener));
+        Ok(Arc::new(Chat::new(model, tokenizer, images.cloned(), sounds.cloned())?))
     }
 
     fn drafter_shape(_: &Header, cfg: &Config, options: &Options) -> Result<Option<DrafterShape>> {

@@ -9,7 +9,7 @@ use monopoly_cuda::{Gpu, args, ops};
 use monopoly_engine::{After, Chain, Drafter, DrafterShape, Kept, Loader, Memory, Network, Options, Pass, State};
 use monopoly_engine::{SHORT, Trunk};
 use monopoly_runtime::{ChatFormat, Span};
-use monopoly_vision::Reader;
+use monopoly_vision::Senses;
 
 use crate::chat::{Chat, IMAGE_TOKEN};
 use crate::config::Config;
@@ -44,8 +44,8 @@ impl Network for Model {
         self.cfg.layer(pass, &self.weights.layers[l], &pass.state.layers[l], pass.before(l), slots)
     }
 
-    fn chat(model: &Header, tokenizer: Arc<Tokenizer>, images: Option<&Reader>) -> Result<Arc<dyn ChatFormat>> {
-        Ok(Arc::new(Chat::new(model, tokenizer, images.cloned())?))
+    fn chat(model: &Header, tokenizer: Arc<Tokenizer>, senses: Option<&Senses>) -> Result<Arc<dyn ChatFormat>> {
+        Ok(Arc::new(Chat::new(model, tokenizer, senses.and_then(Senses::reader).cloned())?))
     }
 
     fn place_images(gpu: &Gpu, state: &State, stream: usize, images: &[Span]) -> Result<()> {

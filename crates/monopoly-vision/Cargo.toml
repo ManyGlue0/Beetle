@@ -1,6 +1,6 @@
 [package]
 name = "monopoly-vision"
-description = "The image encoder of the Qwen families"
+description = "The encoders of images and of sound"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

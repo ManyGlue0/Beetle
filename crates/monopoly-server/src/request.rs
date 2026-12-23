@@ -205,7 +205,7 @@ pub fn read(
             let given = messages.iter().filter(|m| m.role != Role::Assistant).map(|m| m.text.clone());
             guard = Some(LoopGuard::new(given.chain(tools.iter().map(python_json)).collect::<Vec<_>>().join("\n")));
         }
-        let prompt = Input::read(&text, &service.tokenizer, format.images())?;
+        let prompt = Input::read(&text, &service.tokenizer, format.readers())?;
         (prompt, Reader::Chat(format.parser(&tools, effort, opened)))
     } else {
         let text = Utf8Stream::default();

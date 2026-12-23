@@ -138,6 +138,23 @@ impl Packer<'_> {
         Ok(self.add(as_bytes(&values)))
     }
 
+    /// `n` times the same value, as the factors of a norm.
+    pub fn even(&mut self, n: usize, value: f32) -> Norm {
+        Norm { w: self.add(as_bytes(&vec![value; n])), bias: None }
+    }
+
+    /// `vector`, of squares of 3 x 3 values that change places with those across from them.
+    pub fn turned(&mut self, name: &str, n: usize) -> Result<u64> {
+        let values = self.floats(name, n)?;
+        let turned: Vec<f32> = (0..n).map(|i| values[i / 9 * 9 + i % 3 * 3 + i % 9 / 3]).collect();
+        Ok(self.add(as_bytes(&turned)))
+    }
+
+    /// How many values a tensor has.
+    pub fn len(&self, name: &str) -> Result<usize> {
+        Ok(self.model.require(name)?.n_elements() as usize)
+    }
+
     /// `vector`, if it is there.
     pub fn optional(&mut self, name: &str, n: usize) -> Result<Option<u64>> {
         self.has(name).then(|| self.vector(name, n)).transpose()

@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use monopoly_core::{Header, Tokenizer};
-use monopoly_runtime::{Asked, Decisions, ImageReader, Input, Reading, Slot};
+use monopoly_runtime::{Asked, Decisions, ImageReader, Input, Readers, Reading, Slot};
 use serde_json::{Map, Value};
 
 use answer::Calibration;
@@ -92,7 +92,8 @@ impl Decisions for Judge {
         let boxed = questions.iter().any(Question::needs_image);
         ensure!(!boxed || images == 1, "a question of the type box or boxes takes exactly one image, not {images}");
         let about = self.writer.about(&state, files, self.image);
-        let about = (&Input::read(&about, &self.tokenizer, self.images.as_deref())?, !state.is_null());
+        let readers = Readers { images: self.images.as_deref(), sounds: None };
+        let about = (&Input::read(&about, &self.tokenizer, readers)?, !state.is_null());
 
         let most = if self.typed { TOGETHER } else { 1 };
         let readings = match wishes.together.filter(|_| self.typed) {

@@ -3,10 +3,12 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use monopoly_core::sampling::Rng;
 use monopoly_core::{Gguf, Header, codecs};
 use monopoly_engine::{Engine, Network, Options};
-use monopoly_runtime::{Model, Row};
+use monopoly_runtime::{Model, Placed, Row, Sound};
 
 use crate::{GREEDY, ROUNDING, adapter, apart, ask, begin, go_on, input, text};
 
@@ -153,6 +155,43 @@ pub fn on_the_cpu<N: Network>(load: impl Fn(Options) -> Engine<N>, layers: usize
             }
         }
         streams(&mut e, [100, 3, 90], vocabulary);
+    }
+}
+
+/// A model reads a sound in chunks of any size, tells it from another and knows it again. `encoder`: a file from
+/// `tiny::write_hearing`.
+pub fn hearing<N: Network>(load: impl Fn(Options) -> Engine<N>, encoder: &Path, vocabulary: usize) {
+    let load = |chunk| {
+        let images = Some(encoder.to_owned());
+        load(Options { images, chunk: Some(chunk), streams: 2, ..Options::default() })
+    };
+    let mut e = load(64);
+    let placeholder = e.readers().sounds.unwrap().placeholder();
+    let words: Vec<u32> = text(40, 13, vocabulary).into_iter().filter(|&t| t != placeholder).collect();
+    // two parts, one after the other
+    let prompt = |e: &Engine<N>, seed: u64| {
+        let mut rng = Rng::new(seed);
+        let sound = Sound { samples: (0..24000).map(|_| (0.4 * (rng.uniform() - 0.5)) as f32).collect() };
+        let reader = e.readers();
+        let mut input = input(&words[..30]);
+        for part in reader.sounds.unwrap().parts(&sound).into_iter().cycle().take(2) {
+            let first = input.len();
+            input.tokens.resize(first + part.tokens(), placeholder);
+            input.images.push(Placed { first, image: Arc::new(part) });
+        }
+        input.tokens.extend(&words[30..]);
+        input.check_images(reader).unwrap();
+        input
+    };
+    let (one, other) = (prompt(&e, 1), prompt(&e, 2));
+    let (_, _, want) = ask(&mut e, 0, &one);
+    let differs = apart(&want, &ask(&mut e, 1, &other).2);
+    assert!(differs > 2.0 * ROUNDING, "another sound makes a difference of {differs}");
+    assert_eq!(e.reusable(1, &other), other.len());
+    assert!(e.reusable(1, &one) <= 30);
+    for chunk in [36, 128] {
+        let off = apart(&want, &ask(&mut load(chunk), 0, &one).2);
+        assert!(off < ROUNDING, "in chunks of {chunk}: {off}");
     }
 }
 

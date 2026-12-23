@@ -28,7 +28,7 @@ Monopoly brings four engines together, and adds to them:
 | Muse Glimmer 1.0 and 1.5 | written for Monopoly |
 | Gemma 4: E2B, E4B, 12B, 26B-A4B and 31B | written for Monopoly |
 | Mistral 5 Nano | written for Monopoly |
-| LFM 2, 2.5 and 3, dense, with experts and with images; the decision models d1-2B and d1-3B | written for Monopoly |
+| LFM 2, 2.5 and 3, dense, with experts, with images and with ears; the decision models d1-2B and d1-3B | written for Monopoly |
 
 ## Building
 
@@ -73,7 +73,9 @@ Of Mistral 5 Nano, `mistral-5-nano:UD-IQ2_XXS` (27 GB) writes fastest. The usual
 as well as `UD-Q4_K_XL` (53 GB) and is much faster than that: [the numbers](docs/PORTS.md#mistral-5-nano-against-llamacpp).
 
 `--images` loads the image encoder, an `mmproj-*.gguf` in the model's folder or the one above, or the file named with
-`--images=FILE`. In `chat`, `/image FILE` then shows the model a picture.
+`--images=FILE`. In `chat`, `/image FILE` then shows the model a picture. The same option gives ears to the models whose
+file has them, and `/audio FILE` plays them a WAV, MP3, FLAC, Ogg Vorbis or AAC file: Gemma 4 E2B, E4B and 12B, LFM3-Omni,
+LFM3-Audio and LFM2.5-Audio. The last two write down what they hear with `--system "Perform ASR."`.
 
 Inkling, Muse and Gemma write faster with a second, small model that guesses their next tokens. For Inkling that is a
 DSpark file (`dspark-*.gguf`) or the folder of a DFlash2, for Muse a DFlash or DFlash2 file (`dflash-*.gguf`), and for
@@ -102,6 +104,7 @@ whole or streamed.
 - **Reasoning** comes as `reasoning_content`. A request sets how much with `reasoning_effort` and limits it with
   `thinking_token_budget`. Reasoning that goes in circles is closed, so that the model answers.
 - **Images** as `image_url` parts with a base64 `data:` URL. Other URLs are refused: the server fetches nothing.
+- **Sounds** as `input_audio` parts, with the file in base64, for models that can hear.
 - **Tools**, with `tool_choice` as `auto`, `none`, `required` or a function.
 - **Structured output** with `response_format`: `json_object` or `json_schema`.
 - **Prompt cache:** a request that goes on from an earlier one reads only what is new.

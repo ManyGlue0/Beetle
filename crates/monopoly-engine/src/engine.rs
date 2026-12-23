@@ -12,9 +12,9 @@ use monopoly_core::{Gguf, Header, Lora, Tokenizer};
 use monopoly_cuda::kv::KvFormats;
 use monopoly_cuda::sampler::Sampler;
 use monopoly_cuda::{DevBuf, Gpu, Graph, Limits};
-use monopoly_runtime::{ChatFormat, Free, ImageEncoder, ImageReader, ImageRows, Place, Placed, Plan};
+use monopoly_runtime::{ChatFormat, Free, ImageEncoder, ImageRows, Place, Placed, Plan, Readers};
 use monopoly_store::{Buffered, Profile};
-use monopoly_vision::{Encoder, Home, Vision};
+use monopoly_vision::{Encoder, Home, Placeholders, Senses};
 
 use crate::SHORT;
 use crate::draft::{Drafting, PassRows};
@@ -86,7 +86,7 @@ pub struct Engine<N: Network> {
     pub(crate) logits_of: Option<(usize, usize)>,
     pub(crate) state: State,
     pub(crate) net: N,
-    vision: Option<Vision>,
+    senses: Option<Senses>,
     pub(crate) gpu: Gpu,
     cfg: N::Config,
     pub(crate) shape: Shape,
@@ -111,16 +111,16 @@ pub struct Engine<N: Network> {
 pub fn image_encoder<N: Network>(model: &Header, path: &Path) -> Result<Box<dyn ImageEncoder>> {
     let shape = N::Config::from_gguf(model)?.shape(KvFormats::default());
     let gpu = N::gpu(Limits::default())?;
-    let vision = encoder::<N>(&gpu, path, &Tokenizer::from_gguf(model)?, shape.width, Home::Vram)?;
-    Ok(Box::new(Encoder { vision, gpu }))
+    let senses = encoder::<N>(&gpu, path, &Tokenizer::from_gguf(model)?, shape.width, Home::Vram)?;
+    Ok(Box::new(Encoder { senses, gpu }))
 }
 
-/// The image encoder in a file, for a model of the family with embeddings of `width` values.
-fn encoder<N: Network>(gpu: &Gpu, path: &Path, tokenizer: &Tokenizer, width: usize, home: Home) -> Result<Vision> {
+/// The encoders of images and sound in a file, for a model of the family with embeddings of `width` values.
+fn encoder<N: Network>(gpu: &Gpu, path: &Path, tokenizer: &Tokenizer, width: usize, home: Home) -> Result<Senses> {
     ensure!(!N::IMAGE.is_empty(), "this family takes no images");
-    let placeholder = N::IMAGE.iter().find_map(|token| tokenizer.id(token));
-    let placeholder = placeholder.with_context(|| format!("the tokenizer has none of {:?}", N::IMAGE))?;
-    Vision::load(gpu, path, placeholder, width, home)
+    let [image, sound] = [N::IMAGE, N::SOUND].map(|names| names.iter().find_map(|token| tokenizer.id(token)));
+    ensure!(image.is_some() || sound.is_some(), "the tokenizer has none of {:?} and {:?}", N::IMAGE, N::SOUND);
+    Senses::load(gpu, path, Placeholders { image, sound }, width, home)
 }
 
 impl<N: Network> Engine<N> {
@@ -135,8 +135,8 @@ impl<N: Network> Engine<N> {
         let drafter = N::drafter_shape(&model, &cfg, options)?.filter(|_| head);
 
         let home = if encoder_in_ram > 0 { Home::Ram } else { Home::Vram };
-        let vision = options.images.as_ref().map(|path| encoder::<N>(&gpu, path, &tokenizer, shape.width, home));
-        let vision = vision.transpose()?;
+        let senses = options.images.as_ref().map(|path| encoder::<N>(&gpu, path, &tokenizer, shape.width, home));
+        let senses = senses.transpose()?;
         let mut loader = Loader::new(&gpu, &model);
         let adapter = options.lora.as_ref().map(|path| Lora::open(path, &model)).transpose()?;
         let adapted_by = adapter.as_ref().map(|a| a.name.clone());
@@ -199,7 +199,7 @@ impl<N: Network> Engine<N> {
             logits_of: None,
             state,
             net,
-            vision,
+            senses,
             gpu,
             cfg,
             shape,
@@ -263,12 +263,12 @@ impl<N: Network> Engine<N> {
     }
 
     pub fn chat(&self) -> Result<Arc<dyn ChatFormat>> {
-        N::chat(&self.model, self.tokenizer.clone(), self.vision.as_ref().map(|v| &v.reader))
+        N::chat(&self.model, self.tokenizer.clone(), self.senses.as_ref())
     }
 
-    /// How images are prepared, if the encoder is loaded.
-    pub fn images(&self) -> Option<&dyn ImageReader> {
-        self.vision.as_ref().map(|v| &v.reader as &dyn ImageReader)
+    /// How images and sounds are prepared, if the encoders are loaded.
+    pub fn readers(&self) -> Readers<'_> {
+        self.senses.as_ref().map_or(Readers::default(), Senses::readers)
     }
 
     // for drafters
@@ -359,7 +359,7 @@ impl<N: Network> Engine<N> {
         // positions of the stream
         let start = self.streams[stream].tokens.len();
         let last = start + end - done;
-        let splits = |image: &&ImageRows| image.first < last && image.end(self.shape.width) > last;
+        let splits = |image: &&ImageRows| !image.sound && image.first < last && image.end(self.shape.width) > last;
         let cut = images.iter().find(splits).filter(|image| image.first > start);
         cut.map_or(end, |image| done + image.first - start)
     }
@@ -532,11 +532,11 @@ impl<N: Network> Engine<N> {
         if images.iter().all(|p| p.first + p.image.tokens() <= known) {
             return Ok(Vec::new());
         }
-        let vision = self.vision.as_ref().context("the model was loaded without its image encoder")?;
+        let senses = self.senses.as_ref().context("the model was loaded without its encoder")?;
         // the encoder's scratch takes the place of the one for chunks
         self.batch = None;
         self.gpu.sync()?;
-        let rows = vision.encode_new(&self.gpu, images, known)?;
+        let rows = senses.encode_new(&self.gpu, images, known)?;
         self.gpu.sync()?;
         Ok(rows)
     }
@@ -576,7 +576,7 @@ impl<N: Network> Engine<N> {
     fn ends(&self, b: &Scratch, positions: Range<usize>, images: &[ImageRows]) -> Result<u64> {
         let mut ends: Vec<i32> = positions.clone().map(|p| p as i32).collect();
         let mut any = false;
-        for image in images {
+        for image in images.iter().filter(|image| !image.sound) {
             let from = image.first.max(positions.start);
             let to = image.end(self.shape.width).min(positions.end);
             for p in from..to {

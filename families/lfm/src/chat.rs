@@ -23,18 +23,21 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use monopoly_core::chat::{Effort, Message, Prompt, Role, in_call_order, python_json};
+use monopoly_core::chat::{Effort, MediaFile, Message, Prompt, Role, in_call_order, python_json};
 use monopoly_core::{Header, Tokenizer};
 use monopoly_runtime::{
-    AnswerParser, CallForm, ChatFormat, Decisions, Image, ImageReader, Markers, Prepared, TagParser, function_tags, python_calls,
+    AnswerParser, CallForm, ChatFormat, Decisions, Image, ImageReader, Markers, Prepared, SoundReader, TagParser,
+    function_tags, python_calls,
 };
-use monopoly_vision::{Reader, Tiles};
+use monopoly_vision::{Listener, Reader, Tiles};
 use serde_json::Value;
 
 use crate::decisions::Judge;
 
 /// What stands for a part of an image: LFM3's token, and the one before, which LFM3 has too.
 pub const IMAGE_TOKENS: [&str; 2] = ["<|image|>", "<image>"];
+/// The same for a sound: LFM3's token, and one that LFM2.5 has and its prompts do not use.
+pub const SOUND_TOKENS: [&str; 2] = ["<|audio|>", "<|file_start|>"];
 const START: &str = "<|startoftext|>";
 const THINK: &str = "<think>";
 const THINK_END: &str = "</think>";
@@ -44,6 +47,8 @@ const THINK_END: &str = "</think>";
 pub struct Style {
     tools: Tools,
     reasoning: Reasoning,
+    /// What stands for a sound.
+    sound: &'static str,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -82,7 +87,13 @@ impl Style {
         } else {
             Reasoning::Own
         };
-        Self { tools, reasoning }
+        // only the template of models that see too puts something around a sound
+        let sound = match tokenizer.id(SOUND_TOKENS[0]) {
+            Some(_) if template.contains("<|vision_start|><|audio|>") => "<|vision_start|><|audio|><|vision_end|>",
+            Some(_) => SOUND_TOKENS[0],
+            None => SOUND_TOKENS[1],
+        };
+        Self { tools, reasoning, sound }
     }
 
     /// What stands for an image.
@@ -90,6 +101,14 @@ impl Style {
         match self.tools {
             Tools::Tags => "<|vision_start|><|image|><|vision_end|>",
             _ => "<|image_start|><image><|image_end|>",
+        }
+    }
+
+    /// What stands for an image or a sound.
+    fn placeholder(self, file: &MediaFile) -> &'static str {
+        match (file.sound, self.sound) {
+            (false, _) => self.image(),
+            (true, sound) => sound,
         }
     }
 
@@ -109,6 +128,7 @@ pub struct Chat {
     markers: Markers,
     call_end: u32,
     images: Option<Arc<Images>>,
+    sounds: Option<Listener>,
     judge: Option<Judge>,
 }
 
@@ -139,8 +159,13 @@ impl ImageReader for Images {
 }
 
 impl Chat {
-    /// `images`: how the model takes images, if it does.
-    pub fn new(model: &Header, tokenizer: Arc<Tokenizer>, images: Option<Reader>) -> Result<Self> {
+    /// `images` and `sounds`: how the model takes them, if it does.
+    pub fn new(
+        model: &Header,
+        tokenizer: Arc<Tokenizer>,
+        images: Option<Reader>,
+        sounds: Option<Listener>,
+    ) -> Result<Self> {
         let id = |s: &str| tokenizer.id(s).with_context(|| format!("the tokenizer has no {s}"));
         let style = Style::of(model.str("tokenizer.chat_template").unwrap_or_default(), &tokenizer);
         let (call, call_end) = match style.tools {
@@ -163,7 +188,7 @@ impl Chat {
         let images = images.map(|reader| Arc::new(Images { reader, tokenizer: tokenizer.clone() }));
         let reader = images.clone().map(|images| images as Arc<dyn ImageReader>);
         let judge = Judge::new(model, tokenizer.clone(), reader, style.image())?;
-        Ok(Self { call_end: id(call_end)?, style, markers, images, judge, tokenizer })
+        Ok(Self { call_end: id(call_end)?, style, markers, images, sounds, judge, tokenizer })
     }
 }
 
@@ -200,6 +225,10 @@ impl ChatFormat for Chat {
 
     fn images(&self) -> Option<&dyn ImageReader> {
         self.images.as_deref().map(|images| images as _)
+    }
+
+    fn sounds(&self) -> Option<&dyn SoundReader> {
+        self.sounds.as_ref().map(|sounds| sounds as _)
     }
 
     fn decisions(&self) -> Option<&dyn Decisions> {
@@ -277,7 +306,7 @@ fn write_messages(p: &mut Prompt, style: Style, messages: &[Message]) {
         match m.role {
             Role::System | Role::User => {
                 p.format(if m.role == Role::User { "<|im_start|>user\n" } else { "<|im_start|>system\n" });
-                p.content(m, style.image());
+                p.content_with(m, |file| style.placeholder(file));
             }
             Role::Tool => {
                 let (open, close) = match style.tools {
@@ -287,7 +316,7 @@ fn write_messages(p: &mut Prompt, style: Style, messages: &[Message]) {
                 };
                 p.format("<|im_start|>tool\n");
                 p.format(open);
-                p.content(m, style.image());
+                p.content_with(m, |file| style.placeholder(file));
                 p.format(close);
             }
             Role::Assistant => {
@@ -329,14 +358,15 @@ fn write_calls(p: &mut Prompt, style: Style, m: &Message) {
 
 #[cfg(test)]
 mod tests {
-    use monopoly_core::chat::{ImageFile, ToolCall};
+    use monopoly_core::chat::ToolCall;
     use serde_json::json;
 
     use super::*;
 
-    const LFM2: Style = Style { tools: Tools::Enclosed, reasoning: Reasoning::Own };
-    const LFM25: Style = Style { tools: Tools::Listed { escaped: true }, reasoning: Reasoning::Always };
-    const LFM3: Style = Style { tools: Tools::Tags, reasoning: Reasoning::Switched };
+    const LFM2: Style = Style { tools: Tools::Enclosed, reasoning: Reasoning::Own, sound: SOUND_TOKENS[1] };
+    const LFM25: Style =
+        Style { tools: Tools::Listed { escaped: true }, reasoning: Reasoning::Always, sound: SOUND_TOKENS[1] };
+    const LFM3: Style = Style { tools: Tools::Tags, reasoning: Reasoning::Switched, sound: SOUND_TOKENS[0] };
 
     fn user(text: &str) -> Message {
         Message::new(Role::User, text)
@@ -398,16 +428,17 @@ mod tests {
     }
 
     #[test]
-    fn images() {
-        let images = vec![ImageFile { at: 5, data: b"abc"[..].into() }];
-        let message = Message { images, ..user("Look: what is it?") };
+    fn images_and_sounds() {
+        let media = [false, true].map(|sound| MediaFile { at: 5, sound, data: b"abc"[..].into() }).to_vec();
+        let message = Message { media, ..user("Look: what is it?") };
         for (style, image) in [
             (LFM25, "<|image_start|><image><|image_end|>"),
             (LFM3, "<|vision_start|><|image|><|vision_end|>"),
         ] {
             let p = prompt(style, std::slice::from_ref(&message), &[], Effort::High);
-            assert!(p.text.contains(&format!("user\nLook:{image} what is it?<|im_end|>")), "{}", p.text);
-            assert_eq!(p.images.len(), 1);
+            let shown = format!("user\nLook:{image}{} what is it?<|im_end|>", style.sound);
+            assert!(p.text.contains(&shown), "{}", p.text);
+            assert_eq!(p.media.len(), 2);
         }
     }
 

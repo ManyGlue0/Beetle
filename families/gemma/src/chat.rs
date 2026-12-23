@@ -21,10 +21,10 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use monopoly_core::chat::{Effort, Event, Message, Prompt, Role, in_call_order};
+use monopoly_core::chat::{Effort, Event, MediaFile, Message, Prompt, Role, in_call_order};
 use monopoly_core::{Header, Tokenizer};
-use monopoly_runtime::{AnswerParser, CallForm, ChatFormat, ImageReader, Markers, TagParser};
-use monopoly_vision::Reader;
+use monopoly_runtime::{AnswerParser, CallForm, ChatFormat, ImageReader, Markers, SoundReader, TagParser};
+use monopoly_vision::{Listener, Reader};
 use serde_json::Value;
 
 use crate::calls;
@@ -32,6 +32,9 @@ use crate::calls;
 /// What stands for a part of an image.
 pub const IMAGE_TOKEN: &str = "<|image|>";
 const IMAGE: &str = "<|image><|image|><image|>";
+/// What stands for a part of a sound.
+pub const SOUND_TOKEN: &str = "<|audio|>";
+const SOUND: &str = "<|audio><|audio|><audio|>";
 const THINK: &str = "<|channel>";
 const THINK_END: &str = "<channel|>";
 /// What the model writes after `THINK`.
@@ -45,13 +48,19 @@ pub struct Chat {
     markers: Markers,
     call_end: u32,
     images: Option<Reader>,
+    sounds: Option<Listener>,
     /// The prompt has an empty reasoning if there is to be none.
     closes: bool,
 }
 
 impl Chat {
-    /// `images`: how the model takes images, if it does.
-    pub fn new(model: &Header, tokenizer: Arc<Tokenizer>, images: Option<Reader>) -> Result<Self> {
+    /// `images` and `sounds`: how the model takes them, if it does.
+    pub fn new(
+        model: &Header,
+        tokenizer: Arc<Tokenizer>,
+        images: Option<Reader>,
+        sounds: Option<Listener>,
+    ) -> Result<Self> {
         let id = |s: &str| tokenizer.id(s).with_context(|| format!("the tokenizer has no {s}"));
         let template = model.str("tokenizer.chat_template").unwrap_or_default();
         let think_end = id(THINK_END)?;
@@ -66,7 +75,7 @@ impl Chat {
             ends: [vec![id(END)?, id(RESULT)?], tokenizer.id("<eos>").into_iter().collect()].concat(),
         };
         let closes = template.contains("if not enable_thinking");
-        Ok(Self { call_end: id("<tool_call|>")?, markers, images, closes, tokenizer })
+        Ok(Self { call_end: id("<tool_call|>")?, markers, images, sounds, closes, tokenizer })
     }
 }
 
@@ -107,6 +116,10 @@ impl ChatFormat for Chat {
 
     fn images(&self) -> Option<&dyn ImageReader> {
         self.images.as_ref().map(|images| images as _)
+    }
+
+    fn sounds(&self) -> Option<&dyn SoundReader> {
+        self.sounds.as_ref().map(|sounds| sounds as _)
     }
 }
 
@@ -225,14 +238,18 @@ fn start_answer(p: &mut Prompt, last: Last, closes: bool, thinks: bool) {
     }
 }
 
-/// The text of a message, with the images in it. The template takes the white space from around each piece.
+fn placeholder(file: &MediaFile) -> &'static str {
+    if file.sound { SOUND } else { IMAGE }
+}
+
+/// The text of a message, with the images and sounds in it. The template takes the white space from around each piece.
 fn content(p: &mut Prompt, m: &Message) {
     let mut done = 0;
-    for image in &m.images {
-        p.words(m.text[done..image.at].trim());
-        p.format(IMAGE);
-        p.images.push(image.data.clone());
-        done = image.at;
+    for file in &m.media {
+        p.words(m.text[done..file.at].trim());
+        p.format(placeholder(file));
+        p.media.push(file.clone());
+        done = file.at;
     }
     p.words(m.text[done..].trim());
 }
@@ -240,9 +257,9 @@ fn content(p: &mut Prompt, m: &Message) {
 /// `name`: of the tool.
 fn write_result(p: &mut Prompt, m: &Message, name: &str) {
     calls::write_result(p, name, &m.text);
-    for image in &m.images {
-        p.format(IMAGE);
-        p.images.push(image.data.clone());
+    for file in &m.media {
+        p.format(placeholder(file));
+        p.media.push(file.clone());
     }
 }
 
@@ -280,7 +297,7 @@ fn write_messages(p: &mut Prompt, messages: &[Message]) -> Last {
             last = Last::Call;
         }
         content(p, m);
-        let empty = m.text.trim().is_empty() && m.images.is_empty();
+        let empty = m.text.trim().is_empty() && m.media.is_empty();
         let next = messages[i + 1..].iter().find(|m| m.role != Role::Tool).map(|m| m.role);
         match last {
             Last::Call => p.format(RESULT),

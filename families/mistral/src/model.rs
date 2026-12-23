@@ -10,7 +10,7 @@ use monopoly_engine::{
     Chain, Config as _, Drafter, DrafterShape, Loader, Memory, Network, Options, Pass, SHORT, Trunk, room,
 };
 use monopoly_runtime::ChatFormat;
-use monopoly_vision::Reader;
+use monopoly_vision::Senses;
 
 use crate::chat::{Chat, IMAGE_TOKEN};
 use crate::config::Config;
@@ -53,8 +53,8 @@ impl Network for Model {
         monopoly_engine::After::Nothing
     }
 
-    fn chat(model: &Header, tokenizer: Arc<Tokenizer>, images: Option<&Reader>) -> Result<Arc<dyn ChatFormat>> {
-        Ok(Arc::new(Chat::new(model, tokenizer, images.cloned())?))
+    fn chat(model: &Header, tokenizer: Arc<Tokenizer>, senses: Option<&Senses>) -> Result<Arc<dyn ChatFormat>> {
+        Ok(Arc::new(Chat::new(model, tokenizer, senses.and_then(Senses::reader).cloned())?))
     }
 
     fn drafter_shape(model: &Header, cfg: &Config, options: &Options) -> Result<Option<DrafterShape>> {

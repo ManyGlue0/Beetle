@@ -7,7 +7,7 @@ use anyhow::{Result, bail};
 use monopoly_core::{Gguf, Header, Tokenizer};
 use monopoly_cuda::Gpu;
 
-use crate::{Adapter, ChatFormat, Free, ImageReader, Model, Plan, Prepared, Trainer};
+use crate::{Adapter, ChatFormat, Free, Model, Plan, Prepared, Readers, Trainer};
 
 /// Models with the same structure, run by the same code.
 pub trait Family: Sync {
@@ -165,9 +165,10 @@ pub trait Engine: Model {
     fn last_logits(&self) -> Result<Vec<f32>>;
 }
 
+/// What a model sees and hears with, alone.
 pub trait ImageEncoder {
-    fn reader(&self) -> &dyn ImageReader;
+    fn readers(&self) -> Readers<'_>;
 
-    /// The embeddings of an image's tokens, one after the other.
+    /// The embeddings of the tokens of an image or a part of a sound, one after the other.
     fn encode(&self, image: &Prepared) -> Result<Vec<f32>>;
 }

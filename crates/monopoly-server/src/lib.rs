@@ -220,7 +220,9 @@ async fn admit(State(service): State<Arc<Service>>, request: Request, next: Next
 }
 
 async fn models(State(service): State<Arc<Service>>) -> Json<Value> {
-    let kinds = if service.format.images().is_some() { &["text", "image"][..] } else { &["text"] };
+    let readers = service.format.readers();
+    let more = [("image", readers.images.is_some()), ("audio", readers.sounds.is_some())];
+    let kinds: Vec<&str> = ["text"].into_iter().chain(more.iter().filter(|m| m.1).map(|m| m.0)).collect();
     let gives = if service.format.decisions().is_some() { "decisions" } else { "text" };
     let model = json!({
         "id": service.options.name,

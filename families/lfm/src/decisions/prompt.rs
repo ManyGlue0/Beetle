@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use monopoly_core::Tokenizer;
-use monopoly_core::chat::Prompt;
+use monopoly_core::chat::{MediaFile, Prompt};
 use monopoly_core::python::{python_json, python_json_lines, python_str};
 use serde_json::Value;
 
@@ -107,7 +107,7 @@ impl Writer {
         p.format("<|startoftext|><|im_start|>user\n");
         for file in images {
             p.format(image);
-            p.images.push(file.into());
+            p.media.push(MediaFile { at: 0, sound: false, data: file.into() });
         }
         match state {
             Value::Null => return p,

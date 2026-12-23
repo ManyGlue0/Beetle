@@ -17,7 +17,7 @@ use clap::{Args, Parser, Subcommand};
 use monopoly_core::chat::{Effort, Message, Role};
 use monopoly_core::{Gguf, Header, Sampling, Tokenizer, Value, gib};
 use monopoly_cuda::{Gpu, Limits, check};
-use monopoly_runtime::{Engine, Image, Input, Options, Place};
+use monopoly_runtime::{Engine, Image, Input, Options, Place, Prepared, Sound};
 use monopoly_server::Server;
 
 /// How many of the last tokens a penalty is for, as in llama.cpp.
@@ -110,7 +110,7 @@ enum Command {
         /// A name from the catalogue, as `list` shows them, or a repository on Hugging Face, owner/name. After a colon
         /// the quantization, as in qwen4-35b:UD-Q4_K_XL; the largest that suits this machine if not given
         model: String,
-        /// Its image encoder too
+        /// Its encoder of images and sound too
         #[arg(long)]
         images: bool,
         /// Only tell which files it would be
@@ -239,8 +239,8 @@ struct Special {
     /// few as needed if not given
     #[arg(long)]
     cpu_layers: Option<usize>,
-    /// Qwen4, Qwen3.5, Muse, LFM, Inkling: take images too, with the encoder in this file (mmproj-*.gguf); the one
-    /// beside the model if none is named
+    /// Not for GLM and DeepSeek: take images too, and sound if the model can hear, with the encoder in this file
+    /// (mmproj-*.gguf); the one beside the model if none is named
     #[arg(long, value_name = "FILE", num_args = 0..=1, require_equals = true)]
     images: Option<Option<PathBuf>>,
     /// The model that guesses tokens; the one beside the model if none is named. Inkling: a DSpark file (dspark-*.gguf)
@@ -374,7 +374,7 @@ enum Dev {
         #[arg(long, default_value_t = Effort::High)]
         think: Effort,
     },
-    /// Write the embeddings of an image's tokens as a NumPy file, img_embd.npy, and time the encoder
+    /// Write the embeddings of the tokens of an image or a sound as a NumPy file, img_embd.npy, and time the encoder
     Image {
         model: PathBuf,
         encoder: PathBuf,
@@ -459,7 +459,7 @@ fn main() -> Result<()> {
                 format: &*format,
                 tokenizer: &tokenizer,
                 read: Input::default(),
-                images: Vec::new(),
+                media: Vec::new(),
                 open: false,
             }
             .run()
@@ -664,19 +664,23 @@ fn dev(command: Dev) -> Result<()> {
         }
         Dev::Image { model, encoder, image, out } => {
             let model = Header::read_part(model)?;
-            let vision = monopoly_families::of(&model)?.image_encoder(&model, &encoder)?;
-            let image = Image::decode(&std::fs::read(image)?)?;
-            let start = Instant::now();
-            let image = vision.reader().prepare(&image);
-            println!("{image:?}, {} tokens, prepared in {:.1} ms", image.tokens(), start.elapsed().as_secs_f64() * 1e3);
+            let encoder = monopoly_families::of(&model)?.image_encoder(&model, &encoder)?;
+            let (file, readers, start) = (std::fs::read(image)?, encoder.readers(), Instant::now());
+            let parts = match (Image::decode(&file), readers.images, readers.sounds) {
+                (Ok(image), Some(reader), _) => vec![reader.prepare(&image)],
+                (Err(_), _, Some(reader)) => reader.parts(&Sound::decode(&file)?),
+                _ => bail!("the encoder is not for such a file"),
+            };
+            let tokens: usize = parts.iter().map(Prepared::tokens).sum();
+            println!("{parts:?}, {tokens} tokens, prepared in {:.1} ms", start.elapsed().as_secs_f64() * 1e3);
             let mut values = Vec::new();
             for _ in 0..3 {
                 let start = Instant::now();
-                values = vision.encode(&image)?;
+                values = parts.iter().map(|part| encoder.encode(part)).collect::<Result<Vec<_>>>()?.concat();
                 println!("encoded in {:.1} ms", start.elapsed().as_secs_f64() * 1e3);
             }
             std::fs::create_dir_all(&out)?;
-            npy::write(&out.join("img_embd.npy"), "<f4", &[image.tokens(), values.len() / image.tokens()], &values)?;
+            npy::write(&out.join("img_embd.npy"), "<f4", &[tokens, values.len() / tokens], &values)?;
         }
         Dev::Tokenize { model, text, special } => {
             // the first file of a split model is enough

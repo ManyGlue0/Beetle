@@ -194,7 +194,7 @@ fn plan_with<N: Network>(model: &Header, cfg: &N::Config, options: &Options, fre
     let plan = |taken: usize| footprint.plan(&wishes, Free { vram: vram.saturating_sub(taken), ..free });
     let Some(path) = &options.images else { return plan(0) };
 
-    let Needs { weights, scratch, visiting } = Needs::read(path)?;
+    let Needs { weights, scratch, visiting } = Needs::of_senses(path, !N::IMAGE.is_empty(), !N::SOUND.is_empty())?;
     // it takes the room of the scratch for chunks
     let scratch = |weights: usize| (scratch + weights).saturating_sub(Scratch::bytes(cfg, &shape, None, SMALL_CHUNK));
     let with = |taken: usize| plan(taken).map(|plan| Plan { rest: plan.rest + taken, ..plan });

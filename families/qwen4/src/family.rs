@@ -7,7 +7,7 @@ use anyhow::Result;
 use monopoly_core::{Gguf, Header, Tokenizer, gib};
 use monopoly_cuda::{Gpu, Limits};
 use monopoly_runtime::{ChatFormat, Family, Free, ImageEncoder, Plan};
-use monopoly_vision::Encoder;
+use monopoly_vision::{Encoder, Senses};
 
 use crate::chat::Chat;
 use crate::weights::EXPERTS;
@@ -56,7 +56,7 @@ impl Family for Qwen4 {
     fn image_encoder(&self, model: &Header, encoder: &Path) -> Result<Box<dyn ImageEncoder>> {
         let gpu = crate::gpu(Limits::default())?;
         let vision = crate::engine::encoder(&gpu, encoder, &Config::from_gguf(model)?)?;
-        Ok(Box::new(Encoder { vision, gpu }))
+        Ok(Box::new(Encoder { senses: Senses { vision: Some(vision), hearing: None }, gpu }))
     }
 }
 

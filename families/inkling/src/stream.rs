@@ -192,7 +192,7 @@ impl Model for Engine {
         let s = row.stream;
         ensure!(s < self.streams.len(), "there is no stream {s}");
         ensure!(!prompt.is_empty(), "an empty prompt");
-        prompt.check_images(self.images().map(|reader| reader as _))?;
+        prompt.check_images(self.images().into())?;
         // the last token is read in a step, which takes no embeddings
         let end = prompt.spans().last().map_or(0, |image| image.end());
         ensure!(end < prompt.len(), "there is nothing after the last image");

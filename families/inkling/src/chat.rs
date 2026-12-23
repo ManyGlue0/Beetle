@@ -206,15 +206,15 @@ fn write_messages(p: &mut Prompt, messages: &[Message]) {
             block(p, "<|content_thinking|>", &m.reasoning);
         }
         let mut done = 0;
-        for image in &m.images {
+        for image in &m.media {
             if image.at > done {
                 block(p, "<|content_text|>", &m.text[done..image.at]);
             }
             block(p, IMAGE, "");
-            p.images.push(image.data.clone());
+            p.media.push(image.clone());
             done = image.at;
         }
-        let alone = m.images.is_empty() && m.calls.is_empty() && m.reasoning.is_empty();
+        let alone = m.media.is_empty() && m.calls.is_empty() && m.reasoning.is_empty();
         if done < m.text.len() || alone {
             block(p, "<|content_text|>", &m.text[done..]);
         }
