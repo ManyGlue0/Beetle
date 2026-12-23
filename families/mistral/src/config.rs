@@ -176,7 +176,7 @@ impl monopoly_engine::Config for Config {
     /// what a layer keeps from one of its parts to the next: `Common`.
     fn scratch(&self, chunks: &dyn Fn(usize) -> usize) -> Vec<Vec<usize>> {
         let d = self.n_embd;
-        let common = [STREAMS * d, d, d, 2 * d.div_ceil(256)];
+        let common = [STREAMS * d, d, d, d / 4, d / 32];
         let list = |parts: &[usize]| [&common[..], parts].concat();
         let (h, v) = (self.delta_heads, VALUES * self.delta_heads);
         let index = [INDEX, d, self.index_heads * INDEX, self.index_heads, self.picked, 1];
@@ -185,7 +185,7 @@ impl monopoly_engine::Config for Config {
             list(&[self.delta_row(), self.channels(), GRAMS * h, v]),
             list(&[&index[..], &self.heads.scratch(chunks(1))].concat()),
             list(&[self.widest_inner(), self.widest_inner()]),
-            list(&[&[self.latent, self.latent, self.latent][..], &experts].concat()),
+            list(&[&[self.latent][..], &experts].concat()),
         ]
     }
 
@@ -236,6 +236,7 @@ impl Config {
         for (name, n) in self.blocks.iter().filter_map(dense).chain(sizes) {
             ensure!(n > 0 && n % 128 == 0 && n <= 1 << 16, "{name} size {n} (a multiple of 128, up to 65536)");
         }
+        ensure!(self.n_embd <= 4096, "rows of {} values", self.n_embd);
         self.heads.check()?;
         self.experts.check()?;
         ensure!((1..=8).contains(&self.index_heads), "{} indexer heads", self.index_heads);

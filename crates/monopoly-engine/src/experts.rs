@@ -8,7 +8,7 @@ use monopoly_cuda::{DevBuf, args};
 
 use crate::load::{Loader, check};
 use crate::network::Network;
-use crate::offload::{Block, Input, Route};
+use crate::offload::{Block, Input, Later, Route};
 use crate::pass::Pass;
 
 /// Most experts, and most that a token goes to.
@@ -178,6 +178,11 @@ impl Loader<'_> {
 impl<N: Network> Pass<'_, N> {
     /// Experts over `b.x`, with their output in `b.y`. `scratch`: room for `Mixture::scratch`.
     pub fn experts(&self, w: &Experts, scratch: &[u64]) -> Result<()> {
+        self.start_experts(w, scratch)?.wait(self.gpu)
+    }
+
+    /// The same, but the output is only there after a wait for it. Until then only `b.y` is taken.
+    pub fn start_experts(&self, w: &Experts, scratch: &[u64]) -> Result<Later> {
         self.step().products(self.b.x.ptr, &[(&w.router, scratch[0])])?;
         self.pick(w, scratch)?;
         self.picked(w, scratch, self.b.x.ptr, self.b.y.ptr)
@@ -196,14 +201,15 @@ impl<N: Network> Pass<'_, N> {
     }
 
     /// What the experts that `pick` chose make of the rows at `x`, whose quantized form is in `b.q8`, with the sum for
-    /// each token at `y`.
-    pub fn picked(&self, w: &Experts, scratch: &[u64], x: u64, y: u64) -> Result<()> {
+    /// each token at `y`, after a wait for it. Their input and the scratch can be used for something else before that.
+    pub fn picked(&self, w: &Experts, scratch: &[u64], x: u64, y: u64) -> Result<Later> {
         if let (Some(l), Some(offload)) = (w.home, self.offload) {
             let route = Some(Route { ids: scratch[1], weights: scratch[2] });
             let x = Input { floats: x, q8: self.b.q8.q8(), route };
             return offload.run(self.gpu, (l, self.t), (x, y), || self.routed(w, scratch, y));
         }
-        self.routed(w, scratch, y)
+        self.routed(w, scratch, y)?;
+        Ok(Later::THERE)
     }
 
     /// The same with the weights in VRAM.

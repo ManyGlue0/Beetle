@@ -10,6 +10,7 @@ mod weights;
 
 pub use family::Mistral;
 pub use monopoly_engine::Options;
+pub use pass::Reader;
 
 pub type Engine = monopoly_engine::Engine<model::Model>;
 

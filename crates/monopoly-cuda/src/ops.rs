@@ -10,7 +10,7 @@ use monopoly_core::codecs::{self, Q8_0R};
 use monopoly_core::{Gguf, TensorInfo};
 
 use crate::lora::Change;
-use crate::{DevBuf, Gpu, HostBuf, args};
+use crate::{DevBuf, Gpu, HostBuf, Param, args};
 
 /// Zero bytes kept after a matrix: the decoders' unaligned loads read up to 4 bytes past the last row.
 pub const PAD: usize = 16;
@@ -186,10 +186,38 @@ pub fn matvec_with(gpu: &Gpu, w: &Weights, q: Q8, y: u64, add: bool, threads: us
     gpu.launch(&format!("mp_mv_q_{}", w.fmt), (w.n * threads).div_ceil(256), 256, args)
 }
 
-/// y = W x for several matrices with the same x, with one launch for those that share a format where it has the kernel
-/// for it.
+/// Formats that `mp_mv_q_multi` and `mp_mv_mixed` have.
+const TOGETHER: [u32; 5] = [12, 13, 14, 23, Q8_0R];
+
+/// As in `mp_mv_mixed`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MixedPart {
+    w: u64,
+    y: u64,
+    n: i32,
+    fmt: i32,
+    end: i32,
+    unused: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MixedParts([MixedPart; 8]);
+
+// SAFETY: it is laid out like the struct of the kernel
+unsafe impl Param for MixedParts {}
+
+/// y = W x for several matrices with the same x, with one launch for those whose formats have the kernels for it.
 pub fn matvecs(gpu: &Gpu, products: &[(Weights, u64)], x: u64, q: Q8) -> Result<()> {
-    let mut left = products.to_vec();
+    let k = products.first().map_or(0, |(w, _)| w.k);
+    let mixable = |w: &Weights| w.k == k && (TOGETHER.contains(&w.fmt) || codecs::is_float(w.fmt));
+    let (mixed, mut left): (Vec<_>, Vec<_>) = products.iter().partition(|(w, _)| mixable(w));
+    if mixed.iter().any(|(w, _)| w.fmt != mixed[0].0.fmt) {
+        mixed.chunks(8).try_for_each(|products| matvecs_mixed(gpu, products, x, q))?;
+    } else {
+        left = products.to_vec();
+    }
     while let Some(&(first, _)) = left.first() {
         let (alike, others): (Vec<_>, Vec<_>) =
             left.into_iter().partition(|(w, _)| w.fmt == first.fmt && w.k == first.k);
@@ -197,6 +225,17 @@ pub fn matvecs(gpu: &Gpu, products: &[(Weights, u64)], x: u64, q: Q8) -> Result<
         left = others;
     }
     Ok(())
+}
+
+fn matvecs_mixed(gpu: &Gpu, products: &[(Weights, u64)], x: u64, q: Q8) -> Result<()> {
+    let k = products[0].0.k;
+    let threads = threads_per_row(gpu, products.iter().map(|(w, _)| w.n).sum(), k, 1);
+    let (mut parts, mut blocks) = (MixedParts::default(), 0);
+    for (part, (w, y)) in parts.0.iter_mut().zip(products) {
+        blocks += w.n.div_ceil(if codecs::is_float(w.fmt) { 8 } else { 256 / threads });
+        *part = MixedPart { w: w.ptr, y: *y, n: w.n as i32, fmt: w.fmt as i32, end: blocks as i32, unused: 0 };
+    }
+    gpu.launch("mp_mv_mixed", blocks, 256, args![parts, x, q.values, q.scales, k as i32, threads as i32])
 }
 
 fn matvecs_alike(gpu: &Gpu, products: &[(Weights, u64)], x: u64, q: Q8) -> Result<()> {
@@ -208,7 +247,7 @@ fn matvecs_alike(gpu: &Gpu, products: &[(Weights, u64)], x: u64, q: Q8) -> Resul
         let args = args![first.fmt as i32, x, first.k as i32, a.0, a.1, a.2, b.0, b.1, b.2];
         return gpu.launch("mp_mv_f_multi", blocks, 256, args);
     }
-    if products.len() >= 2 && [12, 13, 14, 23, Q8_0R].contains(&first.fmt) {
+    if products.len() >= 2 && TOGETHER.contains(&first.fmt) {
         let threads = threads_per_row(gpu, products.iter().map(|(w, _)| w.n).sum(), first.k, 1);
         let blocks = products.iter().map(|(w, _)| w.n.div_ceil(256 / threads)).sum::<usize>();
         let args = args![

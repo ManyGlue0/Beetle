@@ -124,9 +124,14 @@ fn the_cpu_works_in_a_recorded_pass() {
         v.iter_mut().for_each(|x| *x += 1);
         counted.fetch_add(1, Ordering::Relaxed);
     });
+    let y = gpu.upload(&vec![0i32; n]).unwrap();
     let one = || {
         gpu.copy(block.dev, x.ptr, 256)?;
-        gpu.launch_host(&next)?;
+        // other launches beside it
+        gpu.start_host(&next)?;
+        assert!(gpu.launch_host(&next).is_err(), "a second question before the first answer");
+        gpu.copy(y.ptr, x.ptr, 256)?;
+        gpu.wait_host()?;
         gpu.copy(x.ptr, block.dev, 256)
     };
     let graph = gpu.record(|| (0..20).try_for_each(|_| one())).unwrap();
@@ -139,6 +144,7 @@ fn the_cpu_works_in_a_recorded_pass() {
         }
     }
     assert_eq!(gpu.read::<i32>(x.ptr, n).unwrap(), vec![1 + 100 * 21; n]);
+    assert_eq!(gpu.read::<i32>(y.ptr, n).unwrap(), vec![100 * 21; n]);
     assert!(!next.panicked() && count.load(Ordering::Relaxed) == 2100);
 
     let wrong = HostFn::new(|| panic!("on purpose"));

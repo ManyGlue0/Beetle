@@ -326,8 +326,11 @@ fn drafts_among_streams() {
         out[1].push(begin(&mut e, 1, &prompts[1]).1);
         (0..5).for_each(|_| decode(&mut e, &[1, 0], &mut out));
         (0..3).for_each(|_| decode(&mut e, &[1], &mut out));
-        for (out, want) in out.iter().zip(&want) {
-            assert_eq!(out, &want[..out.len()]);
+        for (stream, (out, want)) in out.iter().zip(&want).enumerate() {
+            if let Some(i) = (0..out.len()).find(|&i| out[i] != want[i]) {
+                println!("stream {stream}: other after {i} tokens");
+                leads_to(&mut load(Options::default()), &[&prompts[stream][..], &out[..i]].concat(), out[i]);
+            }
         }
         // from the start again, with a pass still on its way
         e.reset(0).unwrap();

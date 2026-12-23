@@ -4,7 +4,8 @@
 use std::ops::Range;
 
 use crate::dot::{Activations, Rows};
-use crate::experts::{Gating, Out};
+use crate::experts::Out;
+use crate::gating::Gating;
 use crate::pool::Pool;
 
 /// `down(act(gate x) * up x)`, or `down(act(up x))` without a gate.
@@ -150,26 +151,25 @@ impl Dense {
         let (h_out, h_scales_out) = (Out(h.as_mut_ptr()), Out(h_scales.as_mut_ptr()));
         let h_floats_out = (!h_floats.is_empty()).then_some(Out(h_floats.as_mut_ptr()));
         pool.share(hidden / GROUP, ROWS / GROUP, &|groups: Range<usize>| {
-            let mut values = vec![[0f32; GROUP]; t];
-            let (mut g_row, mut u_row) = (vec![0f32; t], vec![0f32; t]);
+            let (mut gates, mut values) = (vec![[0f32; GROUP]; t], vec![[0f32; GROUP]; t]);
+            let mut row = vec![0f32; t];
             for g in groups {
                 for i in 0..GROUP {
                     if let Some(gate) = &gate {
-                        gate.row(g * GROUP + i, &mut g_row);
+                        gate.row(g * GROUP + i, &mut row);
+                        gates.iter_mut().zip(&row).for_each(|(gates, &v)| gates[i] = v);
                     }
-                    up.row(g * GROUP + i, &mut u_row);
-                    for ((values, g), u) in values.iter_mut().zip(&g_row).zip(&u_row) {
-                        values[i] = self.gating.hidden(*g, *u);
-                    }
+                    up.row(g * GROUP + i, &mut row);
+                    values.iter_mut().zip(&row).for_each(|(values, &v)| values[i] = v);
                 }
-                for (token, values) in values.iter().enumerate() {
+                for (token, (gates, values)) in gates.iter().zip(&mut values).enumerate() {
+                    self.gating.hidden(gates, values);
                     let first = token * hidden + g * GROUP;
                     // SAFETY: each group belongs to one piece
                     unsafe {
-                        let scale = self.gating.quantize(values, |i, q| h_out.write(first + i, q));
-                        h_scales_out.write(first / GROUP, scale);
+                        h_scales_out.write(first / GROUP, self.gating.quantize(values, h_out.part(first, GROUP)));
                         if let Some(out) = &h_floats_out {
-                            values.iter().enumerate().for_each(|(i, &v)| out.write(first + i, v));
+                            out.part(first, GROUP).copy_from_slice(values);
                         }
                     }
                 }

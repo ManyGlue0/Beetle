@@ -29,13 +29,18 @@ MP_KERNEL void mp_copies(CopyParts parts) {
     copy_part(p.src, p.dst, p.n);
 }
 
-// Ask the CPU for the work it does between two launches, and wait until it is done. Both flags are in memory of the host,
-// which other launches have written before this one: the fence makes the CPU see that before the question.
-MP_KERNEL void mp_call_host(volatile unsigned* question, volatile unsigned* answer) {
-    *answer = 0;
-    __threadfence_system();
-    *question = 1;
-    while (*answer == 0) {
+// Ask the CPU for the work it does between or beside launches, and with `wait` do not end before it is done; without a
+// question only wait. Both flags are in memory of the host, which other launches have written before this one: the fence
+// makes the CPU see that before the question.
+MP_KERNEL void mp_call_host(volatile unsigned* question, volatile unsigned* answer, int wait) {
+    if (question) {
+        *answer = 0;
+        __threadfence_system();
+        *question = 1;
     }
-    __threadfence_system();
+    if (wait) {
+        while (*answer == 0) {
+        }
+        __threadfence_system();
+    }
 }

@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use cudarc::driver::{CudaEvent, CudaStream, result, sys};
 
 use crate::{Gpu, HostBuf, args};
@@ -48,6 +48,8 @@ pub(crate) struct Desk {
     shared: Arc<Shared>,
     /// Two numbers in different cache lines: the question and the answer.
     flags: HostBuf,
+    /// The last question is still to be waited for.
+    asked: AtomicBool,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -84,7 +86,7 @@ impl Desk {
             of_thread.serve(question, answer);
         };
         let thread = std::thread::Builder::new().name("monopoly-host".into()).spawn(serve)?;
-        Ok(Self { shared, flags, thread: Some(thread) })
+        Ok(Self { shared, flags, asked: AtomicBool::new(false), thread: Some(thread) })
     }
 
     /// Expect these calls from launches that have been queued.
@@ -173,12 +175,32 @@ pub struct SideCopy {
 impl Gpu {
     /// Let the CPU run `f` after the work queued so far; later work waits for it. It can be recorded too.
     pub fn launch_host(&self, f: &HostFn) -> Result<()> {
+        self.ask(f, true)
+    }
+
+    /// The same, but later work does not wait: that has to call `wait_host` before it uses what `f` writes, and before
+    /// the CPU is asked for something else.
+    pub fn start_host(&self, f: &HostFn) -> Result<()> {
+        self.ask(f, false)
+    }
+
+    /// Let the launches from now on wait for what `start_host` started.
+    pub fn wait_host(&self) -> Result<()> {
+        let desk = self.desk.get().filter(|desk| desk.asked.swap(false, Ordering::Relaxed));
+        let desk = desk.context("the CPU was not asked for anything")?;
+        self.launch("mp_call_host", 1, 1, args![0u64, desk.flags.dev + (FLAGS / 2) as u64, 1])
+    }
+
+    fn ask(&self, f: &HostFn, wait: bool) -> Result<()> {
         if self.desk.get().is_none() {
             // buffers cannot be made while work is recorded, but this one is not for the launches
             let _ = self.desk.set(Desk::new(self)?);
         }
         let desk = self.desk.get().expect("it was just made");
-        self.launch("mp_call_host", 1, 1, args![desk.flags.dev, desk.flags.dev + (FLAGS / 2) as u64])?;
+        ensure!(!desk.asked.load(Ordering::Relaxed), "the CPU still has something else to do");
+        desk.asked.store(!wait, Ordering::Relaxed);
+        let [question, answer] = [0, FLAGS / 2].map(|i| desk.flags.dev + i as u64);
+        self.launch("mp_call_host", 1, 1, args![question, answer, i32::from(wait)])?;
         if self.recording.load(Ordering::Relaxed) {
             self.recorded.lock().unwrap().push(f.clone());
         } else {

@@ -115,3 +115,88 @@ MP_KERNEL void __launch_bounds__(64) ms_delta_out(const float* __restrict__ o, c
     xq[at] = amax == 0.0f ? 0 : (int8_t)roundf(r / d);
     if ((threadIdx.x & 31) == 0) xd[at >> 5] = d;
 }
+
+// All of it from the conv on for the next token of one stream. Grid (H), 256 threads: a warp has 32 of the 64 values and 32
+// of the 128 keys. row: [C] conv inputs | gate [H][64] | b0 (H) | b1 (H) | b2 (H) | alpha (H). cs: the last K - 1 inputs of
+// the conv, oldest first, which become those after this token. The output as in ms_delta_out.
+MP_KERNEL void __launch_bounds__(256) ms_delta_one(const float* __restrict__ row, int C, float* __restrict__ cs, const float* __restrict__ cw, int K,
+                                                   const float* __restrict__ db, const float* __restrict__ a, float least, float* __restrict__ S,
+                                                   const float* __restrict__ nw, int8_t* __restrict__ xq, float* __restrict__ xd, float eps_keys,
+                                                   float eps) {
+    constexpr int ROWS = 32, SUMS = 1 + UPDATES + GRAMS;
+    const int h = blockIdx.x, H = gridDim.x, i = threadIdx.x, lane = i & 31, quarter = i >> 5 & 3, half = i >> 7, j = 32 * half + lane;
+    __shared__ float keys[1 + UPDATES][KEYS], values[UPDATES][VALUES], first[SUMS][4], red[1 + UPDATES][4][VALUES], squares[2];
+    const auto conv = [&](int c) {
+        const float x = row[c];
+        float acc = cw[c * K + K - 1] * x;
+        for (int k = 0; k < K - 1; ++k) {
+            const float old = cs[(size_t)k * C + c];
+            acc += cw[c * K + k] * old;
+            if (k) cs[(size_t)(k - 1) * C + c] = old;
+        }
+        cs[(size_t)(K - 2) * C + c] = x;
+        return siluf(acc);
+    };
+    float* Sh = S + ((size_t)h * KEYS + ROWS * quarter) * VALUES + j;
+    float s[ROWS];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) s[r] = Sh[r * VALUES];
+    if (half == 0) {
+        // the keys, and the sums of their squares and products with each other
+        float v[1 + UPDATES];
+#pragma unroll
+        for (int k = 0; k <= UPDATES; ++k) keys[k][i] = v[k] = conv((k * H + h) * KEYS + i);
+        const float sums[SUMS] = {v[0] * v[0], v[1] * v[1], v[2] * v[2], v[3] * v[3], v[2] * v[1],
+                                  v[3] * v[1], v[3] * v[2], v[0] * v[1], v[0] * v[2], v[0] * v[3]};
+#pragma unroll
+        for (int k = 0; k < SUMS; ++k) {
+            const float sum = warp_sum(sums[k]);
+            if (lane == 0) first[k][quarter] = sum;
+        }
+    } else if (i - KEYS < VALUES) {
+#pragma unroll
+        for (int u = 0; u < UPDATES; ++u) values[u][i - KEYS] = conv((1 + UPDATES) * H * KEYS + (u * H + h) * VALUES + i - KEYS);
+    }
+    __syncthreads();
+    float whole[SUMS], by[1 + UPDATES], sums[1 + UPDATES];
+#pragma unroll
+    for (int k = 0; k < SUMS; ++k) whole[k] = first[k][0] + first[k][1] + first[k][2] + first[k][3];
+#pragma unroll
+    for (int k = 0; k <= UPDATES; ++k) {
+        by[k] = rsqrtf(whole[k] + eps_keys) * (k == 0 ? rsqrtf((float)KEYS) : 1.0f);
+        sums[k] = 0.0f;
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) sums[k] += s[r] * keys[k][ROWS * quarter + r];
+        red[k][quarter][j] = sums[k];
+    }
+    __syncthreads();
+    const float* rw = row + C + H * VALUES + h;
+    const float x = rw[UPDATES * H] + db[h];
+    float log_decay = a[h] * (x > 20.0f ? x : log1pf(expf(x)));
+    if (least < 0.0f) log_decay = fminf(fmaxf(log_decay, least), 0.0f);
+    const float decay = expf(log_decay);
+#pragma unroll
+    for (int k = 0; k <= UPDATES; ++k) sums[k] = (red[k][0][j] + red[k][1][j] + red[k][2][j] + red[k][3][j]) * decay * by[k];
+    const float g10 = whole[4] * by[2] * by[1], g20 = whole[5] * by[3] * by[1], g21 = whole[6] * by[3] * by[2];
+    const float q0 = whole[7] * by[0] * by[1], q1 = whole[8] * by[0] * by[2], q2 = whole[9] * by[0] * by[3];
+    const float d0 = sigm(rw[0]) * (values[0][j] - sums[1]);
+    const float d1 = sigm(rw[H]) * (values[1][j] - sums[2] - g10 * d0);
+    const float d2 = sigm(rw[2 * H]) * (values[2][j] - sums[3] - g20 * d0 - g21 * d1);
+    const float e0 = by[1] * d0, e1 = by[2] * d1, e2 = by[3] * d2;
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        const int at = ROWS * quarter + r;
+        Sh[r * VALUES] = s[r] * decay + keys[1][at] * e0 + keys[2][at] * e1 + keys[3][at] * e2;
+    }
+    const int c = h * VALUES + j;
+    const float o = (sums[0] + q0 * d0 + q1 * d1 + q2 * d2) * siluf(row[C + c]);
+    const float ss = warp_sum(o * o);
+    if (quarter == 0 && lane == 0) squares[half] = ss;
+    __syncthreads();
+    if (quarter) return;
+    const float r = o / sqrtf((squares[0] + squares[1]) / VALUES + eps) * nw[c];
+    const float amax = warp_max(fabsf(r));
+    const float d = amax / 127.0f;
+    xq[c] = amax == 0.0f ? 0 : (int8_t)roundf(r / d);
+    if (lane == 0) xd[c >> 5] = d;
+}

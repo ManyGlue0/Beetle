@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use crate::dot::{Activations, Rows};
+use crate::gating::Gating;
 use crate::pool::Pool;
 
 /// A projection of all experts: expert `e` has the `per` rows from `first + e * step` on.
@@ -23,59 +24,6 @@ pub struct Layer {
     pub down: Projection,
     /// What the outputs of each expert's gate and up, and of its down, are multiplied by. Empty: nothing.
     pub factors: [Vec<f32>; 2],
-}
-
-/// What an expert does with g = gate(x) and u = up(x), before the result is quantized to q8 for down.
-#[derive(Clone, Copy, Debug)]
-pub enum Gating {
-    /// silu(g) * u, with a scale for every 32 values.
-    Silu,
-    /// The same with gelu(g), as tanh approximates it.
-    Gelu,
-    /// sigmoid(g) * soft(g, `gate`) * soft(u, `up`) with soft(v, m) = m * tanh(v / m), with a scale for every 16
-    /// values.
-    Soft { gate: f32, up: f32 },
-    /// max(soft(u, `limit`), 0)^2, without a gate, with a scale for every 32 values.
-    Square { limit: f32 },
-}
-
-impl Gating {
-    /// Whether it reads a gate.
-    pub fn is_gated(self) -> bool {
-        !matches!(self, Self::Square { .. })
-    }
-
-    pub(crate) fn group(self) -> usize {
-        match self {
-            Self::Silu | Self::Gelu | Self::Square { .. } => 32,
-            Self::Soft { .. } => 16,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn hidden(self, g: f32, u: f32) -> f32 {
-        match self {
-            Self::Silu => g / (1.0 + (-g).exp()) * u,
-            Self::Gelu => 0.5 * g * (1.0 + (0.797_884_6 * g * (1.0 + 0.044715 * g * g)).tanh()) * u,
-            Self::Soft { gate, up } => gate * (g / gate).tanh() / (1.0 + (-g).exp()) * (up * (u / up).tanh()),
-            Self::Square { limit } => (limit * (u / limit).tanh()).max(0.0).powi(2),
-        }
-    }
-
-    /// The scale of a group of hidden values. The values are rounded like the GPU does it.
-    pub(crate) fn quantize(self, values: &[f32], mut out: impl FnMut(usize, i8)) -> f32 {
-        let most = values.iter().fold(0f32, |m, v| m.max(v.abs()));
-        let scale = most / 127.0;
-        for (i, v) in values.iter().enumerate() {
-            let q = match self {
-                _ if scale == 0.0 => 0.0,
-                Self::Silu | Self::Gelu | Self::Square { .. } => (v / scale).round(),
-                Self::Soft { .. } => (v * (127.0 / most)).round_ties_even(),
-            };
-            out(i, q as i8);
-        }
-        scale
-    }
 }
 
 impl Projection {
@@ -117,7 +65,7 @@ pub struct Experts {
 
 /// Groups of hidden values, and rows of all experts of a token, that a thread takes at once.
 const GROUPS: usize = 4;
-const ROWS: usize = 64;
+const ROWS: usize = 16;
 
 /// The parts of the block start at multiples of this.
 const ALIGN: usize = 32;
@@ -133,6 +81,12 @@ unsafe impl<T> Sync for Out<T> {}
 impl<T> Out<T> {
     pub unsafe fn write(&self, i: usize, v: T) {
         unsafe { self.0.add(i).write(v) }
+    }
+
+    /// `n` places, which nobody else may use while this is.
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn part(&self, first: usize, n: usize) -> &mut [T] {
+        unsafe { std::slice::from_raw_parts_mut(self.0.add(first), n) }
     }
 }
 
@@ -185,20 +139,19 @@ impl Experts {
         let (h_out, h_scales_out) = (Out(h.as_mut_ptr()), Out(h_scales.as_mut_ptr()));
         let groups = h_scales.len();
         self.pool.share(groups, GROUPS, &|groups| {
-            let mut values = [0f32; 32];
+            let (mut gates, mut values) = ([0f32; 32], [0f32; 32]);
+            let (gates, values) = (&mut gates[..size], &mut values[..size]);
             for g in groups {
                 let (slot, first) = (g * size / hidden, g * size % hidden);
                 let (e, x) = (ids[slot], &x[slot / used]);
                 let factor = factor(0, e);
-                for (i, value) in values[..size].iter_mut().enumerate() {
-                    let gate = layer.gate.map_or(0.0, |gate| gate.dot(e, first + i, x) * factor);
-                    *value = self.gating.hidden(gate, layer.up.dot(e, first + i, x) * factor);
+                if let Some(gate) = layer.gate {
+                    gates.iter_mut().enumerate().for_each(|(i, v)| *v = gate.dot(e, first + i, x) * factor);
                 }
+                values.iter_mut().enumerate().for_each(|(i, v)| *v = layer.up.dot(e, first + i, x) * factor);
+                self.gating.hidden(gates, values);
                 // SAFETY: each group belongs to one piece
-                unsafe {
-                    let scale = self.gating.quantize(&values[..size], |i, q| h_out.write(size * g + i, q));
-                    h_scales_out.write(g, scale);
-                }
+                unsafe { h_scales_out.write(g, self.gating.quantize(values, h_out.part(size * g, size))) };
             }
         });
 

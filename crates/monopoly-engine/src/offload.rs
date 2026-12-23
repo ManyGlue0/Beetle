@@ -113,6 +113,22 @@ impl Homes {
     }
 }
 
+/// The output of a block that the CPU may still be computing while the GPU goes on with something else.
+#[must_use = "the output is not there before `wait`"]
+pub struct Later(Option<(u64, u64, usize)>);
+
+impl Later {
+    /// It is there already.
+    pub(crate) const THERE: Self = Self(None);
+
+    /// Have the output in its place for the launches from now on. Before the next block that can be in RAM.
+    pub fn wait(self, gpu: &Gpu) -> Result<()> {
+        let Some(copy) = self.0 else { return Ok(()) };
+        gpu.wait_host()?;
+        gpu.copies(&[copy])
+    }
+}
+
 struct Layer {
     packed: Packed,
     block: Block,
@@ -248,24 +264,29 @@ impl Offload {
         Ok(())
     }
 
-    /// The block of `layer` over the activations `x` of `t` tokens, with its output in `y`. `on_gpu` launches it for
-    /// weights in VRAM.
+    /// Start the block of `layer` over the activations `x` of `t` tokens, whose output will be in `y`. `on_gpu`
+    /// launches it for weights in VRAM.
     pub(crate) fn run(
         &self,
         gpu: &Gpu,
         (layer, t): (usize, usize),
         (x, y): (Input, u64),
         on_gpu: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<Later> {
         if self.copies(t) {
             self.fetch(gpu, layer)?;
             on_gpu()?;
-            return self.fetch_next(gpu, layer);
+            self.fetch_next(gpu, layer)?;
+        } else if layer == self.resident {
+            on_gpu()?;
+        } else {
+            return Ok(Later(Some(self.compute(gpu, (layer, t), x, y)?)));
         }
-        if layer == self.resident { on_gpu() } else { self.compute(gpu, (layer, t), x, y) }
+        Ok(Later::THERE)
     }
 
-    fn compute(&self, gpu: &Gpu, key: (usize, usize), x: Input, y: u64) -> Result<()> {
+    /// Start the CPU's part. The result is the copy of its output.
+    fn compute(&self, gpu: &Gpu, key: (usize, usize), x: Input, y: u64) -> Result<(u64, u64, usize)> {
         let ((layer, t), dev) = (key, self.block.dev);
         let d = match &self.layer(layer).block {
             Block::Dense(dense) => dense.up.k(),
@@ -301,8 +322,8 @@ impl Offload {
                 }
             })
         });
-        gpu.launch_host(call)?;
-        gpu.copies(&[(y, at(out), t * d * 4)])
+        gpu.start_host(call)?;
+        Ok((y, at(out), t * d * 4))
     }
 
     /// An error if the CPU's part of a pass failed since the last check.

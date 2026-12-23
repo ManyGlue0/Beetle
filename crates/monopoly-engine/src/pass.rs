@@ -373,7 +373,7 @@ impl<N: Network> Pass<'_, N> {
     pub fn feed_forward_to(&self, w: &FeedForward, scratch: &[u64], y: u64) -> Result<()> {
         if let (Some(l), Some(offload)) = (w.home, self.offload) {
             let x = Input { floats: self.b.x.ptr, q8: self.b.q8.q8(), route: None };
-            return offload.run(self.gpu, (l, self.t), (x, y), || self.dense(w, scratch, y));
+            return offload.run(self.gpu, (l, self.t), (x, y), || self.dense(w, scratch, y))?.wait(self.gpu);
         }
         self.dense(w, scratch, y)
     }

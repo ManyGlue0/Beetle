@@ -138,6 +138,22 @@ fn several_matrices_match_one_at_a_time() {
     }
 }
 
+/// More than fit into one launch, with a format in between that has to go on its own.
+#[test]
+fn matrices_of_several_formats_match_one_at_a_time() {
+    let b = Bench::new(11);
+    let formats = [13, F32, 108, 14, 10, 23, BF16, 12, 12, 13, F16];
+    for sizes in [[64; 11], [N, 1, 33, 7, 9, N, 16, 128, 5, 2, 40]] {
+        let matrices: Vec<_> = formats.iter().zip(sizes).map(|(&fmt, n)| b.matrix(fmt, n)).collect();
+        let products: Vec<_> = matrices.iter().enumerate().map(|(i, w)| (**w, b.y.at(i * N * 4))).collect();
+        ops::matvecs(&b.gpu, &products, b.x.ptr, b.q.q8()).unwrap();
+        for &(w, y) in &products {
+            let e = error(&b.gpu.read(y, w.n).unwrap(), &b.product(w, 0));
+            assert!(e < 1e-5, "format {}, {} rows: {e}", w.fmt, w.n);
+        }
+    }
+}
+
 #[test]
 fn routed_experts_match_single_products() {
     let slots = 3;

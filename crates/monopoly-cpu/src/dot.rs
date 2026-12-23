@@ -155,7 +155,7 @@ impl Rows {
         assert_eq!(x.values.len(), self.k);
         assert_eq!(x.sums.is_empty(), self.layout == Layout::SplitNvfp4);
         #[cfg(target_arch = "x86_64")]
-        if has_avx2() {
+        if crate::has_avx2() {
             // SAFETY: the CPU has the instructions, and the row and the activations have k values
             return unsafe { avx2::dot(self.layout, row, self.k, x) };
         }
@@ -169,7 +169,7 @@ impl Rows {
     pub fn dots(&self, i: usize, xs: &[Activations], out: &mut [f32]) {
         assert_eq!(xs.len(), out.len());
         #[cfg(target_arch = "x86_64")]
-        if let (Layout::Stored(fmt), true) = (self.layout, has_avx2()) {
+        if let (Layout::Stored(fmt), true) = (self.layout, crate::has_avx2()) {
             assert!(xs.iter().all(|x| x.values.len() == self.k && !x.sums.is_empty()));
             let [row, _] = self.row(i);
             let mut parts = xs.chunks(avx2::TOGETHER).zip(out.chunks_mut(avx2::TOGETHER));
@@ -180,11 +180,6 @@ impl Rows {
         }
         xs.iter().zip(out).for_each(|(x, out)| *out = self.dot(i, x));
     }
-}
-
-#[cfg(target_arch = "x86_64")]
-fn has_avx2() -> bool {
-    is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c")
 }
 
 fn plain(layout: Layout, [row, scales]: [&[u8]; 2], k: usize, x: &Activations) -> f32 {

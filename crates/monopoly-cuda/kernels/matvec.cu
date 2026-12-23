@@ -92,6 +92,37 @@ MP_KERNEL void __launch_bounds__(256) mp_mv_f(const uint8_t* __restrict__ w, int
     if (lane == 0) y[row] = add ? y[row] + acc : acc;
 }
 
+// Up to eight matrices of several formats, float ones among them, that read the same activations: x, and xq and xd for the
+// quantized ones. The blocks of matrix 0 come first, then those of 1, ...; `end` is where those of a matrix end, 0 for an
+// unused place.
+struct MvPart {
+    const uint8_t* w;
+    float* y;
+    int n, fmt, end, unused;
+};
+struct MvParts {
+    MvPart at[8];
+};
+
+MP_KERNEL void __launch_bounds__(256) mp_mv_mixed(MvParts parts, const float* __restrict__ x, const int8_t* __restrict__ xq,
+                                                  const float* __restrict__ xd, int K, int tpr) {
+    int i = 0;
+    while (i < 7 && (int)blockIdx.x >= parts.at[i].end) ++i;
+    const MvPart p = parts.at[i];
+    const int b = blockIdx.x - (i ? parts.at[i - 1].end : 0);
+    switch (p.fmt) {
+        case 12: return mvq_tpr<12>(p.w, xq, xd, p.y, p.n, K, 0, 0, tpr, b);
+        case 13: return mvq_tpr<13>(p.w, xq, xd, p.y, p.n, K, 0, 0, tpr, b);
+        case 14: return mvq_tpr<14>(p.w, xq, xd, p.y, p.n, K, 0, 0, tpr, b);
+        case 23: return mvq_tpr<23>(p.w, xq, xd, p.y, p.n, K, 0, 0, tpr, b);
+        case 108: return mvq_tpr<108>(p.w, xq, xd, p.y, p.n, K, 0, 0, tpr, b);
+    }
+    const int row = b * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (row >= p.n) return;
+    const float acc = warp_sum(p.fmt == 0 ? mvf_dot<0>(p.w, x, row, K, lane) : p.fmt == 1 ? mvf_dot<1>(p.w, x, row, K, lane) : mvf_dot<30>(p.w, x, row, K, lane));
+    if (lane == 0) p.y[row] = acc;
+}
+
 // mp_mv_f over up to two float matrices of the same format reading the same x: the blocks of matrix 0, then of 1.
 MP_KERNEL void __launch_bounds__(256) mp_mv_f_multi(int fmt, const float* __restrict__ x, int K, const uint8_t* __restrict__ w0, float* __restrict__ y0,
                                                     int n0, const uint8_t* __restrict__ w1, float* __restrict__ y1, int n1) {

@@ -208,17 +208,20 @@ impl Network for Model {
         let kept = &p.state.layers[source];
         p.enter(l, &layer.norm_attention)?;
         p.attention(&layer.attention, c.heads_of(l), kept, (window > 0) as usize, &p.b.list(1)[1..])?;
-        p.norm(&layer.norm_ff, 0, p.t, self.added(&layer.after_attention, 1.0))?;
+        let after = self.added(&layer.after_attention, 1.0);
         let Some(beside) = &layer.beside else {
+            p.norm(&layer.norm_ff, 0, p.t, after)?;
             p.feed_forward(&layer.ff, &p.b.list(2)[1..])?;
             return layer.told.as_ref().map_or(Ok(()), |told| self.told(p, l, told));
         };
-        // the output of the dense block waits in a buffer of its own
+        // the output of the dense block is in a buffer of its own: the CPU may compute the experts at the same time
         let [_, scratch @ .., dense] = p.b.list(3) else { unreachable!("it has eleven buffers") };
         let (of_dense, of_experts) = scratch.split_at(2);
+        p.norm(&beside.norm, 0, p.t, after)?;
+        let experts = p.start_experts(&beside.experts, of_experts)?;
+        p.norm(&layer.norm_ff, 0, p.t, After::Nothing)?;
         p.feed_forward_to(&layer.ff, of_dense, *dense)?;
-        p.norm(&beside.norm, 0, p.t, After::Nothing)?;
-        p.experts(&beside.experts, of_experts)?;
+        experts.wait(p.gpu)?;
         p.gpu.launch("gm_sum_normed", p.t, 1024, args![
             *dense, beside.after_dense.ptr, p.b.y.ptr, beside.after_experts.ptr, c.n_embd as i32, c.rms_eps,
         ])
