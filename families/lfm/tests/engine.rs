@@ -100,7 +100,9 @@ fn write(version: Version, merged: HashMap<String, Vec<f32>>) -> PathBuf {
     if version == D1 {
         b.file.kv("lfm3.attention.causal", Value::Bool(false));
     }
-    b.vocabulary("lfm2", VOCAB, &[(280, "<|audio|>")]);
+    let speech = ["<|audio_out|>", "<|audio_start|>", "<|mixed_start|>", "<|text_end|>"];
+    let specials = ["<|audio|>"].into_iter().chain(speech).enumerate();
+    b.vocabulary("lfm2", VOCAB, &specials.map(|(i, name)| (280 + i, name)).collect::<Vec<_>>());
 
     b.matrix("token_embd.weight", D, VOCAB, false);
     b.values(if newer { "output_norm.weight" } else { "token_embd_norm.weight" }, &[D], 1.0, 0.1);
@@ -349,5 +351,17 @@ fn hearing() {
         let encoder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("small-{kind}.gguf"));
         tiny::write_hearing(&encoder, kind, D).unwrap();
         monopoly_testing::hearing(|options| load(Lfm3, options), &encoder, VOCAB);
+    }
+}
+
+#[test]
+fn speaking() {
+    let _alone = alone();
+    for kind in ["lfm3a", "lfm2a"] {
+        let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("voice-{kind}"));
+        std::fs::create_dir_all(&folder).unwrap();
+        let encoder = folder.join("small.gguf");
+        tiny::write_voice(&encoder, kind, D).unwrap();
+        monopoly_testing::speaking(|options| load(Lfm3, options), &encoder, [6, 12], 284, 280);
     }
 }

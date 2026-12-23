@@ -448,6 +448,20 @@ Before that, the spectrogram takes 30 to 50 ms on the CPU. Prompts have the same
 an MP3 file with 44,100 samples a second. All five write down the speech as llama.cpp does, but for a word here and there in
 the MP3, which each program converts to 16,000 samples a second in its own way.
 
+## Speaking, against llama.cpp
+
+Compared in December 2026 with LFM3-Audio and LFM3-Omni. A moment of speech lasts 80 ms and has 12 codes, from which a second
+network makes the sound.
+
+- **Codes:** from the same 71 outputs of the model, choosing the best code each time and in the same order, Monopoly chooses the
+  codes that llama.cpp chooses on the CPU, but for 1 to 3 of 852 that are exact ties. The samples differ by 0.15 to 0.5%.
+- **Speed:** LFM3-Audio reads aloud at 4.8 ms for a moment, 17 times as fast as it is spoken. llama-server takes 7.7 ms,
+  10 times. LFM2.5-Audio takes about 4.6 ms. Streamed by the server, the first sound comes about 9 ms after the request.
+- **Content:** LFM3-Audio writes down what the three models say word for word right in short sentences, and LFM3's
+  German too. In longer answers it gets a few names and short words wrong.
+- **LFM2.5-Audio** could not be compared with llama.cpp, which does not speak with it. It was written after Liquid AI's own code,
+  and both kinds are checked against plain code on the CPU with small random models.
+
 ## Videos, against llama.cpp
 
 Compared in December 2026 on films of 10 to 60 seconds. Both programs let FFmpeg decode them. Monopoly only takes the frames

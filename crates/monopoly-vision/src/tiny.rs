@@ -284,11 +284,16 @@ fn write_gemma(file: &mut Writer, tiny: &Tiny, width: usize) {
 
 /// Write a sound encoder of a kind, by its name in the file, for a text model with embeddings of `width` values.
 pub fn write_hearing(path: &Path, name: &str, width: usize) -> Result<()> {
+    let mut file = Writer::default();
+    hearing(&mut file, name, width);
+    file.write(path)
+}
+
+fn hearing(file: &mut Writer, name: &str, width: usize) {
     const D: usize = 64;
     const HIDDEN: usize = 96;
     const BANDS: usize = 16;
     const CHANNELS: usize = 32;
-    let mut file = Writer::default();
     file.kv("general.architecture", Value::Str("clip".into()));
     file.kv("clip.audio.projector_type", Value::Str(name.into()));
     file.kv("clip.has_audio_encoder", Value::Bool(true));
@@ -312,7 +317,7 @@ pub fn write_hearing(path: &Path, name: &str, width: usize) -> Result<()> {
     let spread = |k: usize| 3.0 / (k as f32).sqrt();
     if name == "gemma4ua" {
         tensor("mm.a.input_projection.weight".into(), &[640, width], 0.0, spread(640));
-        return file.write(path);
+        return;
     }
     // with a bias, for the encoders that have them
     let matrix = |tensor: &mut dyn FnMut(String, &[usize], f32, f32), name: &str, k: usize, n: usize, bias: bool| {
@@ -393,7 +398,7 @@ pub fn write_hearing(path: &Path, name: &str, width: usize) -> Result<()> {
     if gemma {
         matrix(&mut tensor, "a.pre_encode.out", D, D, true);
         matrix(&mut tensor, "mm.a.input_projection", D, width, false);
-        return file.write(path);
+        return;
     }
     if lfm {
         tensor("a.post_ln.weight".into(), &[D], 1.0, 0.5);
@@ -408,5 +413,158 @@ pub fn write_hearing(path: &Path, name: &str, width: usize) -> Result<()> {
         matrix(&mut tensor, "mm.a.mlp.5", width, HIDDEN, true);
         matrix(&mut tensor, "mm.a.mlp.6", HIDDEN, width, true);
     }
+}
+
+/// Codes of a codebook of a small voice, with the end, and how many codebooks it has.
+pub const VOICE: (usize, usize) = (40, 8);
+
+/// Write a sound encoder with a voice, of the kind "lfm3a" or "lfm2a". The latter has other files beside it, so it
+/// should have a folder of its own.
+pub fn write_voice(path: &Path, name: &str, width: usize) -> Result<()> {
+    enum Of<'a> {
+        Norm(usize),
+        Matrix(usize, usize),
+        /// Values around 0 with this much between the least and the largest.
+        Any(&'a [usize], f32),
+    }
+    use Of::{Any, Matrix, Norm};
+    /// Values of a row that becomes codes, of one that becomes sound, of a head, and between the matrices of a layer.
+    const D: usize = 128;
+    const W: usize = 96;
+    const HEAD: usize = 32;
+    const HIDDEN: usize = 160;
+    const WAVES: usize = 1282;
+    let (codes, codebooks) = VOICE;
+    let mut rng = Rng::new(9);
+    let mut put = |file: &mut Writer, before: &str, tensors: &[(&str, Of)]| {
+        for (name, of) in tensors {
+            let (dims, mean, spread) = match *of {
+                Norm(n) => (vec![n], 1.0, 0.5),
+                Matrix(k, n) => (vec![k, n], 0.0, 3.0 / (k as f32).sqrt()),
+                Any(dims, spread) => (dims.to_vec(), 0.0, spread),
+            };
+            let value = |_| (mean + spread * (rng.uniform() - 0.5) as f32).to_le_bytes();
+            let values = (0..dims.iter().product()).flat_map(value).collect();
+            file.tensor(format!("{before}{name}"), &dims, F32, values);
+        }
+    };
+    let mut file = Writer::default();
+    hearing(&mut file, name, width);
+    if name == "lfm3a" {
+        file.kv("clip.gen.audio.sampling.temp", Value::F32(1.0));
+        file.kv("clip.gen.audio.sampling.top_k", Value::U32(8));
+        file.kv("clip.gen.audio.sampling.penalty_repeat", Value::F32(1.3));
+        file.kv("clip.gen.audio.sampling.penalty_last_n", Value::U32(3));
+        // the last layer has a convolution
+        let layers = [("code.blk.0", D), ("code.blk.1", D), ("wav.tfm.blk.0", W), ("wav.tfm.blk.1", W)];
+        for (i, (of, d)) in layers.into_iter().enumerate() {
+            let before = format!("a.gen.{of}.");
+            put(&mut file, &before, &[
+                ("ln1.weight", Norm(d)),
+                ("ln2.weight", Norm(d)),
+                ("attn_post_norm.weight", Norm(d)),
+                ("ffn_post_norm.weight", Norm(d)),
+                ("ffn_gate.weight", Matrix(d, HIDDEN)),
+                ("ffn_up.weight", Matrix(d, HIDDEN)),
+                ("ffn_down.weight", Matrix(HIDDEN, d)),
+            ]);
+            let mixer: &[_] = if i == 3 {
+                &[
+                    ("conv_pw1.weight", Matrix(d, 3 * d)),
+                    ("conv_dw.weight", Any(&[7, W], 1.0)),
+                    ("conv_pw2.weight", Matrix(d, d)),
+                ]
+            } else {
+                &[
+                    ("attn_q.weight", Matrix(d, d)),
+                    ("attn_k.weight", Matrix(d, HEAD)),
+                    ("attn_v.weight", Matrix(d, HEAD)),
+                    ("attn_gate.weight", Matrix(d, d / HEAD)),
+                    ("attn_out.weight", Matrix(d, d)),
+                    ("attn_q_norm.weight", Norm(HEAD)),
+                    ("attn_k_norm.weight", Norm(HEAD)),
+                ]
+            };
+            put(&mut file, &before, mixer);
+        }
+        put(&mut file, "a.gen.", &[
+            ("code.embd.weight", Any(&[D, codes, codebooks], 1.0)),
+            ("code.mask_embd", Any(&[D], 1.0)),
+            ("code.proj_in.weight", Matrix(width, codebooks * D)),
+            ("code.proj_in.bias", Any(&[codebooks * D], 0.4)),
+            ("code.output_norm.weight", Norm(D)),
+            ("code.head_norm.weight", Any(&[D, codebooks], 2.0)),
+            ("code.out_embd.weight", Any(&[width, codes * codebooks], 0.5)),
+            ("wav.quant.first.codebook.weight", Any(&[4, codes - 1], 2.0)),
+            ("wav.quant.first.out_proj.weight", Any(&[4 * codebooks, 48], 0.5)),
+            ("wav.quant.first.out_proj.bias", Any(&[48], 0.4)),
+            ("wav.tfm.in_proj.weight", Matrix(48, W)),
+            ("wav.tfm.in_proj.bias", Any(&[W], 0.4)),
+            ("wav.tfm.output_norm.weight", Norm(W)),
+            ("wav.tfm.out_proj.weight", Matrix(W, WAVES)),
+            ("wav.tfm.out_proj.bias", Any(&[WAVES], 0.4)),
+        ]);
+        return file.write(path);
+    }
+    file.kv("clip.projector_type", Value::Str(name.into()));
+    let (mut talker, mut sound) = (Writer::default(), Writer::default());
+    for l in 0..2 {
+        put(&mut talker, &format!("depthformer.layers.{l}."), &[
+            ("operator_norm.weight", Norm(D)),
+            ("ffn_norm.weight", Norm(D)),
+            ("feed_forward.w1.weight", Matrix(D, HIDDEN)),
+            ("feed_forward.w3.weight", Matrix(D, HIDDEN)),
+            ("feed_forward.w2.weight", Matrix(HIDDEN, D)),
+            ("operator.qkv_proj.weight", Matrix(D, D + 2 * HEAD)),
+            ("operator.out_proj.weight", Matrix(D, D)),
+            ("operator.attention.q_layernorm.weight", Norm(HEAD)),
+            ("operator.attention.k_layernorm.weight", Norm(HEAD)),
+        ]);
+        let before = format!("blk.{l}.");
+        put(&mut sound, &before, &[
+            ("attn_norm.weight", Norm(W)),
+            ("ffn_norm.weight", Norm(W)),
+            ("ffn_gate.weight", Matrix(W, HIDDEN)),
+            ("ffn_up.weight", Matrix(W, HIDDEN)),
+            ("ffn_down.weight", Matrix(HIDDEN, W)),
+        ]);
+        let mixer: &[_] = if l == 0 {
+            &[
+                ("shortconv.in_proj.weight", Matrix(W, 3 * W)),
+                ("shortconv.conv.weight", Any(&[3, W], 1.0)),
+                ("shortconv.out_proj.weight", Matrix(W, W)),
+            ]
+        } else {
+            &[
+                ("attn_q.weight", Matrix(W, W)),
+                ("attn_k.weight", Matrix(W, HEAD)),
+                ("attn_v.weight", Matrix(W, HEAD)),
+                ("attn_output.weight", Matrix(W, W)),
+                ("attn_q_norm.weight", Norm(HEAD)),
+                ("attn_k_norm.weight", Norm(HEAD)),
+            ]
+        };
+        put(&mut sound, &before, mixer);
+    }
+    for c in 0..codebooks {
+        put(&mut talker, &format!("depth_embeddings.{c}."), &[
+            ("embedding.weight", Any(&[D, codes], 1.0)),
+            ("embedding_norm.weight", Norm(D)),
+            ("to_logits.weight", Matrix(D, codes)),
+        ]);
+    }
+    put(&mut talker, "", &[
+        ("depth_linear.weight", Matrix(width, codebooks * D)),
+        ("depth_linear.bias", Any(&[codebooks * D], 0.4)),
+        ("audio_embedding.embedding.weight", Any(&[width, codes * codebooks], 0.5)),
+        ("emb.emb.weight", Any(&[W, (codes - 1) * codebooks], 4.0)),
+    ]);
+    put(&mut sound, "", &[
+        ("token_embd_norm.weight", Norm(W)),
+        ("dense_2.weight", Matrix(W, WAVES)),
+        ("dense_2.bias", Any(&[WAVES], 0.4)),
+    ]);
+    talker.write(&path.with_file_name("vocoder-small.gguf"))?;
+    sound.write(&path.with_file_name("tokenizer-small.gguf"))?;
     file.write(path)
 }

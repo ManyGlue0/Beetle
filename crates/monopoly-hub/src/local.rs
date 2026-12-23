@@ -62,8 +62,8 @@ fn walk(folder: &Path, depth: usize, known: &dyn Fn(&str) -> bool, found: &mut V
 /// The model that starts with this file.
 fn open(path: &Path, known: &dyn Fn(&str) -> bool) -> Option<Local> {
     let whole = path.file_name()?.to_str()?.strip_suffix(".gguf")?;
-    // parts of models: image encoders, and heads that guess tokens
-    if ["mmproj", "mtp-"].iter().any(|start| whole.starts_with(start)) {
+    // parts of models: encoders, heads that guess tokens, and voices
+    if ["mmproj", "mtp-", "vocoder-", "tokenizer-"].iter().any(|start| whole.starts_with(start)) {
         return None;
     }
     let (stem, parts) = split_name(whole).ok()?.unwrap_or((whole, 1));

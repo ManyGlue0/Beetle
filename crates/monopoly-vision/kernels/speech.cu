@@ -60,7 +60,7 @@ __device__ __forceinline__ float turned(const __half* row, const float* w, const
 }
 }  // namespace
 
-// Y = X W^T + bias (if any) for T rows of K values, K a multiple of 256: to f16 (`halves`) or to f32 (`floats`), where it is
+// Y = X W^T + bias (if any) for T rows of K values, K a multiple of 8: to f16 (`halves`) or to f32 (`floats`), where it is
 // added with `add`. Rows of Y are ldy apart. Grid ceil(N / 8), 256 threads: a warp for each row of W, since with so few rows
 // of X there is little to do but to wait for W.
 MP_KERNEL void say_mm(const __half* __restrict__ X, int K, const __half* __restrict__ W, const float* __restrict__ bias, int N, int T, int ldy,

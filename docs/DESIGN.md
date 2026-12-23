@@ -60,7 +60,8 @@ crates/
   monopoly-server    the OpenAI-compatible API, structured output, access rules.
   monopoly-engine    the engine of families that keep everything in VRAM: loading, streams, prompts, recorded
                      passes, drafts and adapters. A family brings its sizes and its layers.
-  monopoly-vision    the encoders of images, videos and sound, with a description of what sets each apart.
+  monopoly-vision    the encoders of images, videos and sound, with a description of what sets each apart, and the
+                     voices of models that speak.
   monopoly-hub       model catalogue, downloads of models and datasets, local model lookup.
   monopoly-train     from data in many forms to examples, and the training loop. The passes are the family's.
   monopoly-families  the list of the families.
@@ -243,8 +244,7 @@ Before the first release, each family with text, images, drafts and LoRA adapter
 
 9. **Muse Glimmer 1.5** and 1.0. Dense, with a sliding window in most layers, and a DFlash2 drafter like Inkling's, or a
    DFlash. Done.
-10. **LFM 2 to 3**, and Liquid AI's d1: short convolutions and attention, dense or with experts. Done, except for the
-    spoken answers of some: they come with milestone 16.
+10. **LFM 2 to 3**, and Liquid AI's d1: short convolutions and attention, dense or with experts. Done.
 11. **Dense layers on the CPU**, for all dense families, when a model does not fit in VRAM. Done.
 12. **Gemma 4**, all sizes: dense or with experts, embeddings per layer in the small ones, and drafters in files of their
     own. Done.
@@ -252,7 +252,7 @@ Before the first release, each family with text, images, drafts and LoRA adapter
     on the SSD. Done.
 14. **Audio input**, in the server, in `chat`, and in the questions for the d1-Omni models. Done.
 15. **Video input**, as a series of pictures, in the same places. FFmpeg decodes the files. Done.
-16. **Spoken answers**, for the models that can speak.
+16. **Spoken answers**, for the models that can speak: LFM3-Audio, LFM3-Omni and LFM2.5-Audio. Done.
 17. **The release.** Programs for Windows and Linux that run on RTX 20 to 50 cards, a one-line installer, and
     `docs/PERFORMANCE.md` with speeds against other engines.
 

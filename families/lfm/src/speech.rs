@@ -134,3 +134,57 @@ impl Speaker for Voice {
         self.tone.map_or([tone(0.8, 64), tone(1.0, 4)], |tone| [tone, tone])
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::{Reasoning, Tools};
+
+    const TONE: Tone = Tone { temperature: 1.0, top_k: 128, penalty: 1.1, window: 4096, seed: 0 };
+
+    fn voice(lfm3: bool, reasoning: Reasoning) -> Voice {
+        let tools = if lfm3 { Tools::Tags } else { Tools::Enclosed };
+        Voice { style: Style { tools, reasoning, sound: "" }, tone: lfm3.then_some(TONE) }
+    }
+
+    /// The prompts are what the templates for it in LFM3's files give, and the examples of LFM2.5's makers.
+    #[test]
+    fn reading_aloud() {
+        let text = |voice: Voice, name, language| voice.say("Hi!", name, language).unwrap().text;
+        let turns = |system: &str, opening: &str| {
+            format!(
+                "<|startoftext|><|im_start|>system\n{system}<|im_end|>\n<|im_start|>user\nHi!<|im_end|>\n\
+                 <|im_start|>assistant\n{opening}<|audio_start|>"
+            )
+        };
+        let english = turns("Perform TTS in American English using a female voice.", "");
+        assert_eq!(text(voice(true, Reasoning::Own), None, None), english);
+        let german = turns("Perform TTS in German using a male voice.", "<think></think>");
+        for language in ["de", "DE", "German"] {
+            assert_eq!(text(voice(true, Reasoning::Switched), Some("Male"), Some(language)), german);
+        }
+        let lfm2 = turns("Perform TTS. Use the UK male voice.", "");
+        assert_eq!(text(voice(false, Reasoning::Own), Some("uk-male"), None), lfm2);
+        let wrong = [(true, "uk-male", None), (true, "male", Some("xx")), (false, "us-male", Some("en"))];
+        for (lfm3, name, language) in wrong {
+            assert!(voice(lfm3, Reasoning::Own).say("Hi!", Some(name), language).is_err());
+        }
+    }
+
+    #[test]
+    fn conversations() {
+        let lfm3 = voice(true, Reasoning::Own);
+        let system = |voice: &Voice, name, language, text| voice.system(name, language, text).unwrap();
+        assert_eq!(system(&lfm3, None, None, "Be brief."), "Be brief.");
+        let french = system(&lfm3, Some("male"), Some("fr"), "Be brief.");
+        assert_eq!(french, "Speak in French using a male voice.\nBe brief.");
+        let lfm2 = voice(false, Reasoning::Own);
+        assert_eq!(system(&lfm2, None, None, ""), "Respond with interleaved text and audio.");
+        let opening = |voice: Voice| {
+            let mut p = Prompt::default();
+            voice.open(&mut p);
+            p.text
+        };
+        assert_eq!((opening(lfm3).as_str(), opening(lfm2).as_str()), ("<|mixed_start|>", ""));
+    }
+}

@@ -91,6 +91,7 @@ pub fn pull(text: &str, folders: &[PathBuf], images: bool, then: Then) -> Result
     files.extend(drafter.cloned());
     if images {
         files.push(encoder(&entry, &all)?);
+        files.extend(["vocoder-", "tokenizer-"].iter().filter_map(|part| voice(part, &all)));
     }
 
     let size: u64 = files.iter().map(|f| f.size).sum();
@@ -195,6 +196,12 @@ fn encoder(entry: &Entry, files: &[RemoteFile]) -> Result<RemoteFile> {
     let named = files.iter().find(|f| Some(&f.path) == entry.encoder.as_ref());
     let any = || files.iter().find(|f| f.path.starts_with("mmproj") && f.path.ends_with("F16.gguf"));
     named.or_else(any).cloned().with_context(|| format!("{} has no image encoder", entry.repo))
+}
+
+/// The file with a part of a model's voice, if that is not in the encoder's: the largest up to 8 bits.
+fn voice(part: &str, files: &[RemoteFile]) -> Option<RemoteFile> {
+    let of_it = files.iter().filter(|f| f.path.starts_with(part) && f.path.ends_with(".gguf"));
+    of_it.max_by_key(|f| (!f.path.ends_with("F16.gguf") && !f.path.ends_with("F32.gguf"), f.size)).cloned()
 }
 
 pub fn download(hub: &Hub, repo: Repo, files: &[RemoteFile], folder: &Path) -> Result<()> {

@@ -92,6 +92,9 @@ Then:
   `crates/monopoly-vision/src/hearing.rs`; what differs between them is a `Kind`.
 - **Videos:** the encoder's `Kind` says which frames are looked at, how large they are and whether two become one, and a
   `Viewer` in the chat format says what is written between them (`families/gemma`).
+- **Speech:** the tokens that say when text and speech follow as `Network::SPEECH`, and `ChatFormat::speaker` for the prompts,
+  voices and languages (`families/lfm/src/speech.rs`). The part that makes codes from the model's output and sound from the
+  codes is in `crates/monopoly-vision/src/speaking.rs`.
 - **Drafts:** `drafter_shape` and `drafter`. A head that guesses one token after the other is a `Chain`; a DFlash or DFlash2 file,
   which guesses a block at once, is a `DFlash`, and `dflash::beside` finds it next to the model. Anything else
   implements `Drafter`.
@@ -105,7 +108,7 @@ Then:
   `Pass::feed_forward` and `Pass::experts` see to it. The family only lists `cpu-layers` among its options.
 - **Experts on the SSD:** `Family::streamed` names them; see step 4.
 - **Tests:** `monopoly-testing` writes small models with `Build` and has what all families check, such as `adapters`,
-  `on_the_disk`, `on_the_cpu` and `hearing`.
+  `on_the_disk`, `on_the_cpu`, `hearing` and `speaking`.
 
 `families/muse/src/model.rs` shows all of it. Steps 1, 2 and 6 to 9 are the same as for any family.
 

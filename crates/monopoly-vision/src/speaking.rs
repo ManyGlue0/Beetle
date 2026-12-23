@@ -144,7 +144,7 @@ impl Layers {
         }
         let Self { inner, heads, kv, size, .. } = layers;
         ensure!(!layers.all.is_empty() && heads > 0, "there are no {} layers with attention", names.before);
-        let whole = [width, inner].iter().all(|n| n.is_multiple_of(256)) && width <= 2048;
+        let whole = [width, inner].iter().all(|n| n.is_multiple_of(32)) && width <= 2048;
         ensure!(whole && rows <= MOST.0 && cells <= MOST.1, "{rows} rows of {width} and {inner} values, {cells} cells");
         ensure!(size > 0 && size <= 64 && size % 2 == 0 && heads * size == width, "{heads} heads of {size} values");
         ensure!(kv > 0 && heads.is_multiple_of(kv), "{heads} heads with {kv} of keys and values");
@@ -470,7 +470,7 @@ impl Speaking {
         talker: Packed<Talker>,
         decoder: Packed<Decoder>,
     ) -> Result<Self> {
-        ensure!((2..=MOST.2).contains(&sizes.codes) && sizes.model.is_multiple_of(256), "{sizes:?}");
+        ensure!((2..=MOST.2).contains(&sizes.codes) && sizes.model.is_multiple_of(32), "{sizes:?}");
         let (talker, decoder) = (Part::new(gpu, Home::Vram, talker)?, Part::new(gpu, Home::Vram, decoder)?);
         let (a, b) = (&talker.tensors.layers, &decoder.tensors.layers);
         let (width, inner) = (a.width.max(b.width), a.inner.max(b.inner));
@@ -654,6 +654,7 @@ impl Speaking {
     pub fn take(&self, gpu: &Gpu, mouth: &mut Mouth) -> Result<Frame> {
         let codes: Vec<i32> = gpu.read(mouth.codes.ptr, self.sizes.codebooks)?;
         let codes: Vec<u16> = codes.into_iter().map(|c| c as u16).collect();
+        mouth.frames += 1;
         if usize::from(codes[0]) + 1 == self.sizes.codes {
             // what is said after this starts anew
             mouth.decoded = 0;
@@ -661,7 +662,6 @@ impl Speaking {
         }
         let windows: Vec<f32> = gpu.read(self.work.windows.ptr, STEPS * WINDOW)?;
         let samples = windows.chunks_exact(WINDOW).flat_map(|window| mouth.wave.add(window)).collect();
-        mouth.frames += 1;
         mouth.decoded += 1;
         Ok(Frame { codes, samples, end: false })
     }
@@ -708,7 +708,7 @@ struct Rows<'a> {
 
 impl Rows<'_> {
     fn product(&self, m: &Linear, x: u64, to: To) -> Result<()> {
-        ensure!(m.k.is_multiple_of(256), "rows of {} values", m.k);
+        ensure!(m.k.is_multiple_of(32), "rows of {} values", m.k);
         let (halves, floats, add) = match to {
             To::Halves(y) => (y, 0, 0),
             To::Floats(y) => (0, y, 0),

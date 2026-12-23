@@ -11,8 +11,8 @@ GLM-5.3-Flash, with 89 GiB of experts streamed from an SSD, is as fast as in GLM
 and experts in RAM if VRAM is short. DeepSeek V4 Flash, 81 GiB and streamed from an SSD too, gives the same tokens as
 DeepSeek-SSD, reads prompts faster and writes about as fast or a little faster. The dense models from Qwen3.5 to 3.8,
 Muse Glimmer, LFM from 2 to 3, Gemma 4 and Mistral 5 Nano are new here, with images, parallel requests and LoRA
-adapters, and all but LFM with drafts. Layers that do not fit in VRAM run on the CPU. So is d1 new, which answers
-questions with probabilities instead of writing.
+adapters, and all but LFM with drafts. Layers that do not fit in VRAM run on the CPU. Some of these models take sounds and
+videos too, and three of LFM's speak. So is d1 new, which answers questions with probabilities instead of writing.
 
 The plan is in [docs/DESIGN.md](docs/DESIGN.md), and [docs/ADDING-A-FAMILY.md](docs/ADDING-A-FAMILY.md) tells how to
 add a family.
@@ -29,7 +29,7 @@ Monopoly brings four engines together, and adds to them:
 | Muse Glimmer 1.0 and 1.5 | written for Monopoly |
 | Gemma 4: E2B, E4B, 12B, 26B-A4B and 31B | written for Monopoly |
 | Mistral 5 Nano | written for Monopoly |
-| LFM 2, 2.5 and 3, dense, with experts, with images and with ears; the decision models d1-2B, d1-3B, d1-Omni-2B and d1-omni-600M | written for Monopoly |
+| LFM 2, 2.5 and 3, dense, with experts, with images, with ears and with a voice; the decision models d1-2B, d1-3B, d1-Omni-2B and d1-omni-600M | written for Monopoly |
 
 ## Building
 
@@ -88,6 +88,19 @@ Gemma the assistant of its size (`mtp-*.gguf`). One in the model's folder or the
 `--drafter` names another, and `--draft 0` does without. Mistral 5 Nano has one too (`mtp-*.gguf`), but on a card with 24 GB
 its experts need the room more, and it writes faster without.
 
+LFM3-Audio, LFM3-Omni and LFM2.5-Audio also speak:
+
+```
+monopoly pull lfm3-audio-2b --images
+monopoly say lfm3-audio-2b "Good morning! The coffee is ready." --voice male -o morning.wav
+monopoly chat lfm3-audio-2b --voice
+```
+
+`say` reads a text aloud, or writes the speech to a WAV file with `-o`. In `chat`, `--voice` has the answers spoken while they
+are written, and `/save FILE` keeps the last one. The LFM3 models have a female and a male voice and speak 18 languages, which
+`--lang de` chooses; LFM2.5-Audio speaks English with four voices, from `us-female` to `uk-male`, and has one voice of its own
+in `chat`. FFmpeg plays the sound, so it has to be installed for all but `-o`.
+
 `--lora FILE` loads an adapter, in llama.cpp's format, that changes how Qwen3.5 to 3.8, Muse, LFM, Gemma or Inkling write.
 `monopoly train` makes one for Inkling from your own examples or from a dataset on Hugging Face: see [docs/TRAINING.md](docs/TRAINING.md).
 
@@ -105,14 +118,17 @@ d1-Omni-2B also numbers, places in a picture, and several answers at once. The q
 
 ## The server
 
-`monopoly serve` speaks the OpenAI API at `http://127.0.0.1:8080/v1`: `/chat/completions`, `/completions` and `/models`,
-whole or streamed.
+`monopoly serve` speaks the OpenAI API at `http://127.0.0.1:8080/v1`: `/chat/completions`, `/completions`, `/audio/speech` and
+`/models`, whole or streamed.
 
 - **Reasoning** comes as `reasoning_content`. A request sets how much with `reasoning_effort` and limits it with
   `thinking_token_budget`. Reasoning that goes in circles is closed, so that the model answers.
 - **Images** as `image_url` parts with a base64 `data:` URL. Other URLs are refused: the server fetches nothing.
 - **Sounds** as `input_audio` parts, with the file in base64, for models that can hear.
 - **Videos** as `video_url` parts, also with a `data:` URL, if FFmpeg is installed. They can have about 190 MB.
+- **Speech:** `/audio/speech` reads a text aloud as `wav`, `pcm`, `mp3`, `opus`, `aac` or `flac`; the last four need FFmpeg.
+  Chat answers are spoken with `"modalities": ["text", "audio"]`, and a later request can name one by its `id` instead of
+  sending it back. The server remembers the last 1000.
 - **Tools**, with `tool_choice` as `auto`, `none`, `required` or a function.
 - **Structured output** with `response_format`: `json_object` or `json_schema`.
 - **Prompt cache:** a request that goes on from an earlier one reads only what is new.

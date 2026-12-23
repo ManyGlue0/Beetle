@@ -716,6 +716,13 @@ impl Store {
                     self.expected.retain(|e| class_of[e.at] != class);
                     continue;
                 }
+                // one that is still on its way to VRAM is soon free: do not take one that is of use instead
+                if slot.state == State::Ready && !slot.copied.reached()? {
+                    if !wait {
+                        break;
+                    }
+                    slot.copied.sync()?;
+                }
                 let Some(id) = self.read(next.at, next.expert, true)? else { break };
                 // it does not count as a guess
                 self.stats.early -= 1;

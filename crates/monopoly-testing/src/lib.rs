@@ -14,7 +14,7 @@ use monopoly_runtime::{Image, ImageReader, Input, Model, Placed, Row};
 
 pub use checks::{
     adapters, chunks_and_steps, every_logit, going_back, hearing, lead, leads_to, on_the_cpu, on_the_disk, recorded,
-    streams,
+    speaking, streams,
 };
 
 /// A GGUF file in the making.

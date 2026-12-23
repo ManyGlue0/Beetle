@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use monopoly_core::sampling::Rng;
-use monopoly_core::{Gguf, Header, codecs};
+use monopoly_core::{Gguf, Header, Sampling, codecs};
 use monopoly_engine::{Engine, Network, Options};
-use monopoly_runtime::{Model, Placed, Row, Sound};
+use monopoly_runtime::{Aloud, Answer, Input, Model, Placed, Row, Sound, Tone};
 
 use crate::{GREEDY, ROUNDING, adapter, apart, ask, begin, go_on, input, text};
 
@@ -193,6 +193,97 @@ pub fn hearing<N: Network>(load: impl Fn(Options) -> Engine<N>, encoder: &Path, 
         let off = apart(&want, &ask(&mut load(chunk), 0, &one).2);
         assert!(off < ROUNDING, "in chunks of {chunk}: {off}");
     }
+}
+
+/// An answer of `n` tokens and moments of speech, and its samples.
+fn say<N: Network>(e: &mut Engine<N>, row: Row, prompt: &Input, n: usize) -> (Answer, usize) {
+    let (mut answer, mut samples) = (Answer::default(), 0);
+    let mut token = e.begin(row, prompt, true, &mut |_| true).unwrap().unwrap().token;
+    loop {
+        let said = e.spoken(row.stream);
+        samples += said.samples.len();
+        if said.codes.is_empty() { answer.write(token) } else { answer.speak(token, &said.codes) }
+        if answer.len() == n {
+            return (answer, samples);
+        }
+        e.decode(&[row], &mut |_, next| {
+            token = next;
+            true
+        })
+        .unwrap();
+    }
+}
+
+/// Spoken answers, with a voice that chooses its codes by chance: they are the same each time, whatever the stream did
+/// before and others do, and are known when the conversation goes on. `turns`: tokens and moments of a turn. No token
+/// below `vocabulary` stands for something else than text, and `text_end` is the one after the last text.
+pub fn speaking<N: Network>(
+    load: impl Fn(Options) -> Engine<N>,
+    encoder: &Path,
+    turns: [usize; 2],
+    text_end: u32,
+    vocabulary: usize,
+) {
+    let load = |record| load(Options { images: Some(encoder.to_owned()), record, streams: 2, ..Options::default() });
+    let tone = Tone { temperature: 1.0, top_k: 0, penalty: 1.0, window: 0, seed: 1 };
+    let only = Row { aloud: Some(Aloud::Only(tone)), ..GREEDY };
+    let goes_on = Sampling { ban: Some(text_end), ..Sampling::GREEDY };
+    let both = Row { aloud: Some(Aloud::WithText(tone)), sampling: &goes_on, ..GREEDY };
+    let (one, other) = (input(&text(40, 1, vocabulary)), input(&text(70, 2, vocabulary)));
+    let mut e = load(true);
+    let (said, samples) = say(&mut e, only, &one, 30);
+    assert!(said.is_spoken() && samples > 0);
+    // something is written in between, on the same stream and then on the other
+    ask(&mut e, 0, &other);
+    go_on(&mut e, 0, 5);
+    assert_eq!(say(&mut e, only, &one, 30), (said.clone(), samples));
+    ask(&mut e, 1, &other);
+    let written = go_on(&mut e, 1, 20);
+    assert_eq!(say(&mut e, Row { stream: 1, ..only }, &one, 30), (said.clone(), samples));
+    assert_eq!(say(&mut load(false), only, &one, 30), (said, samples));
+
+    let (mixed, _) = say(&mut e, both, &one, turns[0] + turns[1] + 1);
+    let speech: Vec<bool> = {
+        let spans = mixed.input().images;
+        let within = |i: usize| spans.iter().any(|p| (p.first..p.first + p.image.tokens()).contains(&i));
+        (0..mixed.len()).map(within).collect()
+    };
+    let first = speech.iter().position(|&s| s).unwrap();
+    assert!(first == turns[0] && speech[first..].iter().take_while(|&&s| s).count() <= turns[1], "{speech:?}");
+    // both at once
+    let mut tokens = [vec![], vec![]];
+    let row = Row { stream: 1, ..GREEDY };
+    ask(&mut e, 1, &other);
+    e.begin(both, &one, true, &mut |_| true).unwrap();
+    e.spoken(0);
+    while tokens[1].len() < 20 {
+        e.decode(&[both, row], &mut |i, token| {
+            tokens[i].push(token);
+            tokens[1].len() < 20
+        })
+        .unwrap();
+    }
+    assert_eq!(tokens[1], written);
+    assert!(tokens[0].iter().zip(&mixed.input().tokens[1..]).all(|(a, b)| a == b));
+
+    // the next prompt has all of the answer in it
+    let mut e = load(true);
+    let (mixed, _) = say(&mut e, both, &one, 25);
+    let mut next = one.clone();
+    let answer = Answer::from_bytes(&mixed.to_bytes()).unwrap().input();
+    next.tokens.extend(&answer.tokens);
+    next.images.extend(answer.images.into_iter().map(|p| Placed { first: p.first + one.len(), ..p }));
+    next.tokens.extend(text(20, 3, vocabulary));
+    next.check_images(e.readers()).unwrap();
+    // what was said last has not been read yet
+    let (reused, _, got) = ask(&mut e, 0, &next);
+    assert_eq!(reused, one.len() + 24);
+    let off = apart(&ask(&mut load(true), 0, &next).2, &got);
+    assert!(off < ROUNDING, "read at once: {off}");
+
+    let forms = vec![u32::MAX; vocabulary.div_ceil(32)];
+    let formed = Row { allowed: Some(&forms), ..only };
+    assert!(e.begin(formed, &one, false, &mut |_| true).is_err());
 }
 
 /// Experts from the disk, with room in VRAM and RAM for the fewest that work, do not change a bit.

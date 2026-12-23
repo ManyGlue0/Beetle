@@ -6,14 +6,16 @@ use axum::http::Method;
 use monopoly_core::chat::{Effort, Message, Prompt};
 use monopoly_core::{Header, Value as Meta};
 use monopoly_runtime::{
-    AnswerParser, Asked, Begun, Decisions, Drafted, ImageReader, Input, Markers, Reading, Row, Scores,
+    AnswerParser, Asked, Begun, Decisions, Drafted, ImageReader, Input, Markers, Reading, Row, Scores, Spoken,
 };
 use tower::ServiceExt;
 
 use super::*;
 
-const SPECIALS: [&str; 7] =
-    ["<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>", "</think>", "<tool_call>", "</tool_call>"];
+mod speech;
+
+const SPECIALS: [&str; 8] =
+    ["<|moment|>", "<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>", "</think>", "<tool_call>", "</tool_call>"];
 
 const CONTEXT: usize = 2000;
 
@@ -42,10 +44,13 @@ fn tokenizer() -> Tokenizer {
 }
 
 /// Writes the last message of a prompt, or the whole of one without messages, and then ends the turn. "3 times" in
-/// front of a message repeats the reasoning in it.
+/// front of a message repeats the reasoning in it. An answer that is spoken has a moment of speech for each token,
+/// after it or in its place.
 struct Echo {
     tokenizer: Arc<Tokenizer>,
     streams: Vec<(Vec<u32>, VecDeque<u32>)>,
+    /// The speech of each stream that has not been asked for, and is still to come.
+    voices: Vec<(Spoken, VecDeque<Spoken>)>,
     /// The streams of every pass.
     passes: mpsc::UnboundedSender<Vec<usize>>,
 }
@@ -58,6 +63,11 @@ impl Echo {
             row.sampling.ban != Some(t) && row.allowed.is_none_or(bit)
         };
         while let Some(token) = script.pop_front() {
+            if Some(token) == self.tokenizer.id(speech::MOMENT) {
+                let (new, rest) = &mut self.voices[row.stream];
+                *new = rest.pop_front().unwrap();
+                return token;
+            }
             if allowed(token) {
                 return token;
             }
@@ -105,6 +115,10 @@ impl Model for Echo {
             self.streams[row.stream].1 = self.tokenizer.encode_prompt(&script, &[])?.into();
             let end = self.tokenizer.id("<|im_end|>").unwrap();
             self.streams[row.stream].1.push_back(end);
+            if let Some(aloud) = &row.aloud {
+                let (script, voice) = &mut (&mut self.streams[row.stream].1, &mut self.voices[row.stream].1);
+                (**script, **voice) = speech::speak(aloud, script, &self.tokenizer);
+            }
         } else {
             let script = &mut self.streams[row.stream].1;
             while script.pop_front() != prompt.last().copied() {}
@@ -120,6 +134,10 @@ impl Model for Echo {
             each(i, token);
         }
         Ok(())
+    }
+
+    fn spoken(&mut self, stream: usize) -> Spoken {
+        std::mem::take(&mut self.voices[stream].0)
     }
 
     /// Finds the first answer as likely as the prompt is long.
@@ -229,8 +247,8 @@ fn start_as(
     let (service, queue) = Service::new(options, CONTEXT, format.clone(), tokenizer.clone());
     let (passes, seen) = mpsc::unbounded_channel();
     std::thread::spawn(move || {
-        let streams = vec![Default::default(); streams];
-        let mut model = Echo { tokenizer: tokenizer.clone(), streams, passes };
+        let (voices, streams) = (vec![Default::default(); streams], vec![Default::default(); streams]);
+        let mut model = Echo { tokenizer: tokenizer.clone(), streams, voices, passes };
         let ending = AtomicBool::new(false);
         let (model, markers) = (&mut model, format.markers());
         Worker { model, tokenizer: &tokenizer, markers, log: false, ending: &ending }.run(&queue);

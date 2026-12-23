@@ -133,7 +133,7 @@ enum Command {
         /// A name from the catalogue, as `list` shows them, or a repository on Hugging Face, owner/name. After a colon
         /// the quantization, as in qwen4-35b:UD-Q4_K_XL; the largest that suits this machine if not given
         model: String,
-        /// Its encoder of images and sound too
+        /// Its encoder of images and sound too, and its voice
         #[arg(long)]
         images: bool,
         /// Only tell which files it would be

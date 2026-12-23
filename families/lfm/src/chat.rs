@@ -47,14 +47,14 @@ const THINK_END: &str = "</think>";
 /// What differs between the versions.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Style {
-    tools: Tools,
-    reasoning: Reasoning,
+    pub(crate) tools: Tools,
+    pub(crate) reasoning: Reasoning,
     /// What stands for a sound.
-    sound: &'static str,
+    pub(crate) sound: &'static str,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Tools {
+pub(crate) enum Tools {
     /// LFM2: the list and each result are between tokens of their own.
     Enclosed,
     /// LFM2.5. `escaped`: strings in calls are written with escapes.
@@ -64,7 +64,7 @@ enum Tools {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Reasoning {
+pub(crate) enum Reasoning {
     /// The model does not reason, or decides by itself.
     Own,
     /// The prompt always opens it.
