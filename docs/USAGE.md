@@ -2,7 +2,8 @@
 
 [Models](#models) · [What goes where](#what-goes-where) · [Chatting](#chatting) ·
 [Pictures, sounds and videos](#pictures-sounds-and-videos) · [Speech](#speech) · [Drafts](#drafts) ·
-[LoRA adapters](#lora-adapters) · [Decisions](#decisions) · the server has [a page of its own](SERVER.md)
+[LoRA adapters](#lora-adapters) · [Decisions](#decisions) · [Updating and removing](#updating-and-removing) ·
+the server has [a page of its own](SERVER.md)
 
 `monopoly --help` lists the commands, and `monopoly run --help` the options, with those that only some families have
 apart.
@@ -105,3 +106,13 @@ smallest and fastest, but understands less, speech above all. `--video FILE` sho
 or d1-Omni-2B. `--request FILE.json` takes a request as the server does, with more kinds of questions: scores, and with
 d1-2B and d1-Omni-2B also numbers, places in a picture, and several answers at once. The question itself can be spoken
 for d1-Omni-2B.
+
+## Updating and removing
+
+The command that installed Monopoly also updates it; close Monopoly first. The models stay where they are.
+
+To remove it, delete its folder, and `.monopoly` in your home folder, which has the downloaded models:
+
+- **Windows:** `%LOCALAPPDATA%\Programs\Monopoly`, and its entry in your `Path`, under "Edit environment variables for your
+  account".
+- **Linux:** `~/.local/share/monopoly`, and the link `~/.local/bin/monopoly`.

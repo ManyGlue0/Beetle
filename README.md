@@ -6,7 +6,8 @@ VRAM run too: part of them on the CPU, or their experts straight from the SSD.
 
 ![A chat with Gemma 4 26B in the terminal, at the speed of an RTX 3090](https://raw.githubusercontent.com/ManyGlue0/Monopoly/main/docs/images/chat.gif)
 
-RTX 3090 (24 GB), Windows 11, tokens per second written, without and with drafts:
+How fast it writes, in tokens per second on an RTX 3090 (24 GB). The second number is with drafts, for which a small model
+guesses ahead and the large one checks the guesses:
 
 | | Size | llama.cpp | Monopoly |
 |---|--:|--:|--:|
@@ -38,21 +39,42 @@ Linux:
 curl -fsSL https://raw.githubusercontent.com/ManyGlue0/Monopoly/main/install.sh | sh
 ```
 
-You need an RTX 20 or GTX 16 card or later, and driver 570 or later; no CUDA toolkit. Both only touch your own user's
-folders. The programs are also on the [releases page](https://github.com/ManyGlue0/Monopoly/releases/latest), to unpack
-and start by hand.
+You need an RTX 20 or GTX 16 card or later, and driver 570 or later; no CUDA toolkit. So far it has only run on an RTX 3090,
+so please [report](https://github.com/ManyGlue0/Monopoly/issues) how it does on yours.
+
+The same command updates it, and [removing it](docs/USAGE.md#updating-and-removing) is deleting two folders. The programs are
+also on the [releases page](https://github.com/ManyGlue0/Monopoly/releases/latest), to unpack and start by hand. They are
+not signed, so Windows may ask before it starts one.
 
 ## Start
 
 ```
-monopoly chat gemma-4-12b                      # asks whether to download it, then talks with you
-monopoly serve qwen4-35b --images              # an OpenAI API at http://127.0.0.1:8080/v1
+monopoly chat gemma-4-12b                      # asks whether to download it, then talks with you; /exit leaves
+monopoly chat D:/models/some-model.gguf        # the same with a file that you have
+monopoly list                                  # the models you have, and those to download
+monopoly serve gemma-4-12b --images            # an OpenAI API at http://127.0.0.1:8080/v1, with pictures
 monopoly say lfm3-audio-2b "Good morning!"     # speaks
-monopoly plan qwen4-35b                        # what of it goes to VRAM, RAM and the SSD
+monopoly plan gemma-4-12b                      # what of it goes to VRAM, RAM and the SSD
 ```
 
-Nothing has to be set up: Monopoly picks the largest file that suits your card, and works out what goes where. GGUF files
-that you already have, from LM Studio for example, work too. [docs/USAGE.md](docs/USAGE.md) tells more.
+Nothing has to be set up: Monopoly picks the largest file that suits your card, and works out what goes where. Models go to
+`.monopoly/models` in your home folder. GGUF files that you already have, from LM Studio for example, work too, if
+they are of a family below. [docs/USAGE.md](docs/USAGE.md) tells more.
+
+To use it in another program, start `monopoly serve`, and give that program the address `http://127.0.0.1:8080/v1` as an
+OpenAI server. If it insists on a key, any will do. [docs/SERVER.md](docs/SERVER.md) has an example to try.
+
+## Which model for my card?
+
+| VRAM | Fast, all in VRAM | Slower, partly in RAM |
+|---|---|---|
+| 6 GB | `gemma-4-e4b`, `gemma-4-e2b`, `lfm3-1.7b` | `lfm2.5-8b` |
+| 8 GB | the same, and `lfm2.5-8b` | `gemma-4-12b`, `lfm2.5-24b` |
+| 12 and 16 GB | the same, and `gemma-4-12b` | `lfm2.5-24b`, `gemma-4-26b`, `qwen4-35b`, `inkling-2-mini` |
+| 24 GB | the same, and `qwen4-35b`, `gemma-4-26b`, `gemma-4-31b`, `qwen3.8-27b`, `muse-glimmer-1.5`, `lfm2.5-24b`, `inkling-2-mini` | `mistral-5-nano` |
+
+This is what Monopoly's planner says for files of about 4 bits per weight, with 32 GB of RAM and 1 GB of VRAM left to the
+desktop. `deepseek-v4-flash` and `glm-5.3-flash` need a fast SSD, with about 90 and 105 GB free.
 
 ## Models
 
@@ -60,17 +82,16 @@ that you already have, from LM Studio for example, work too. [docs/USAGE.md](doc
 |---|---|---|
 | **Qwen4** | `qwen4-35b` | pictures, videos, drafts |
 | **Qwen3.5 to 3.8**, dense | `qwen3.8-27b`, `qwen3.5-0.8b` | pictures, videos, drafts, LoRA |
-| **Gemma 4** | `gemma-4-e2b`, `-e4b`, `-12b`, `-26b`, `-31b` | pictures, videos, drafts, LoRA; sounds up to 12B |
+| **Gemma 4** | `gemma-4-e2b`, `gemma-4-e4b`, `gemma-4-12b`, `gemma-4-26b`, `gemma-4-31b` | pictures, videos, drafts, LoRA; sounds up to 12B |
 | **Mistral 5 Nano** | `mistral-5-nano` | pictures, drafts, experts from the SSD |
 | **Muse Glimmer** | `muse-glimmer-1.5`, `muse-glimmer` | pictures, videos, drafts, LoRA |
-| **LFM 2 to 3** | `lfm3-1.7b`, `lfm3-vl-2b`, `lfm3-omni-2b`, `lfm3-audio-2b`, `lfm2.5-1.2b`, `-8b`, `-24b`, `-vl-3b`, `-audio-1.5b`, `lfm2-1.2b` | pictures, sounds, videos, **speech**, LoRA |
+| **LFM 2 to 3** | `lfm3-1.7b`, `lfm3-vl-2b`, `lfm3-omni-2b`, `lfm3-audio-2b`, `lfm2.5-1.2b`, `lfm2.5-8b`, `lfm2.5-24b`, `lfm2.5-vl-3b`, `lfm2.5-audio-1.5b`, `lfm2-1.2b` | by model: pictures, sounds, videos, **speech**, LoRA |
 | **Inkling 2** | `inkling-2-mini` | pictures, drafts, LoRA and [training it](docs/TRAINING.md) |
 | **GLM-5.3-Flash** | `glm-5.3-flash` | experts from the SSD |
 | **DeepSeek V4 Flash** | `deepseek-v4-flash` | experts from the SSD |
 | **d1**, decisions with probabilities | `d1-2b`, `d1-3b`, `d1-omni-2b`, `d1-omni-600m` | pictures, sounds, videos |
 
-"Drafts" means speculative decoding: a small model or head guesses the next tokens and the large one checks them at once,
-which makes writing faster and changes nothing about it.
+"Drafts" means speculative decoding, which makes writing faster and is on by itself where it helps.
 
 ## Documentation
 
