@@ -6,8 +6,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-/// How long a thread looks for new work before it sleeps.
-const SPIN: Duration = Duration::from_millis(2);
+/// How long a thread looks for new work before it sleeps. That is longer than the GPU needs between two layers, or from
+/// one pass to the next.
+const SPIN: Duration = Duration::from_millis(10);
 
 pub struct Pool {
     shared: Arc<Shared>,

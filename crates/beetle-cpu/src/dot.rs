@@ -164,6 +164,26 @@ impl Rows {
 }
 
 impl Rows {
+    /// The products of the rows from `first` on with `x`, one for each place of `out`. Faster than one after the other.
+    #[inline]
+    pub fn dot_rows(&self, first: usize, x: &Activations, out: &mut [f32]) {
+        assert!(first + out.len() <= self.n, "{} rows from {first} on of {}", out.len(), self.n);
+        #[cfg(target_arch = "x86_64")]
+        if let (Layout::Stored(fmt), true) = (self.layout, crate::has_avx2()) {
+            assert!(x.values.len() == self.k && !x.sums.is_empty());
+            let [bytes, _] = self.row_bytes;
+            // SAFETY: `new` was promised that many rows, the CPU has the instructions, and all have k values
+            let done = unsafe {
+                let rows = std::slice::from_raw_parts(self.values.add(first * bytes), out.len() * bytes);
+                avx2::dots(fmt, rows, self.k, std::slice::from_ref(x), out)
+            };
+            if done {
+                return;
+            }
+        }
+        out.iter_mut().enumerate().for_each(|(i, out)| *out = self.dot(first + i, x));
+    }
+
     /// The products of row `i` with all of `xs`, which is faster than one after the other.
     #[inline]
     pub fn dots(&self, i: usize, xs: &[Activations], out: &mut [f32]) {
@@ -261,6 +281,9 @@ mod tests {
                     .collect();
                 let exact: Vec<f32> = (0..k).map(|i| (i as f32).sin()).collect();
                 let unrounded = rows.activations(&values, &scales).with(&exact);
+                let mut together = [0.0; 3];
+                rows.dot_rows(1, &x, &mut together);
+                assert_eq!(together, [1, 2, 3].map(|i| rows.dot(i, &x)), "format {fmt}, several rows");
                 for i in 0..n {
                     if codecs::is_float(fmt) {
                         let weights = codecs::dequant_row(fmt, rows.row(i)[0], k);

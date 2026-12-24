@@ -40,7 +40,7 @@ impl HostFn {
 }
 
 /// How long the thread looks for new work before it sleeps.
-const SPIN: Duration = Duration::from_millis(2);
+const SPIN: Duration = Duration::from_millis(10);
 
 /// A thread that runs functions between launches. A kernel (`bt_call_host`) asks for each in memory that both sides
 /// see, and waits there for the answer. Unlike CUDA's own host functions, this does not go through the driver.
@@ -89,15 +89,21 @@ impl Desk {
         Ok(Self { shared, flags, asked: AtomicBool::new(false), thread: Some(thread) })
     }
 
-    /// Expect these calls from launches that have been queued.
-    pub fn expect(&self, calls: &[HostFn]) {
+    /// Expect these calls from what `launch` queues. The thread knows them before, as the GPU may ask for the first one
+    /// while the driver is still busy with the launch.
+    pub fn expect(&self, calls: &[HostFn], launch: impl FnOnce() -> Result<()>) -> Result<()> {
         if calls.is_empty() {
-            return;
+            return launch();
         }
-        let mut queue = self.shared.calls.lock().unwrap();
-        queue.extend(calls.iter().cloned());
-        self.shared.waiting.store(queue.len(), Ordering::Release);
+        self.change(|queue| queue.extend(calls.iter().cloned()));
         self.shared.wake.notify_one();
+        launch().inspect_err(|_| self.change(|queue| queue.truncate(queue.len().saturating_sub(calls.len()))))
+    }
+
+    fn change(&self, f: impl FnOnce(&mut VecDeque<HostFn>)) {
+        let mut queue = self.shared.calls.lock().unwrap();
+        f(&mut queue);
+        self.shared.waiting.store(queue.len(), Ordering::Release);
     }
 }
 
@@ -200,13 +206,13 @@ impl Gpu {
         ensure!(!desk.asked.load(Ordering::Relaxed), "the CPU still has something else to do");
         desk.asked.store(!wait, Ordering::Relaxed);
         let [question, answer] = [0, FLAGS / 2].map(|i| desk.flags.dev + i as u64);
-        self.launch("bt_call_host", 1, 1, args![question, answer, i32::from(wait)])?;
+        let launch = || self.launch("bt_call_host", 1, 1, args![question, answer, i32::from(wait)]);
         if self.recording.load(Ordering::Relaxed) {
+            launch()?;
             self.recorded.lock().unwrap().push(f.clone());
-        } else {
-            desk.expect(std::slice::from_ref(f));
+            return Ok(());
         }
-        Ok(())
+        desk.expect(std::slice::from_ref(f), launch)
     }
 
     pub fn event(&self) -> Result<Event> {

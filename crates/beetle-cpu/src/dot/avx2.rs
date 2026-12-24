@@ -15,7 +15,32 @@ use super::{Activations, Layout, NVFP4_VALUES};
 /// Most activations for `dots`.
 pub const TOGETHER: usize = 8;
 /// How many bytes ahead of the products rows are fetched from RAM.
-const AHEAD: usize = 4096;
+const AHEAD: usize = 1024;
+
+/// An array from one of four. The closure of `map` would not be compiled for AVX2 with the rest.
+macro_rules! each {
+    ($i:pat in $of:expr => $e:expr) => {{
+        let [a, b, c, d] = $of;
+        [
+            {
+                let $i = a;
+                $e
+            },
+            {
+                let $i = b;
+                $e
+            },
+            {
+                let $i = c;
+                $e
+            },
+            {
+                let $i = d;
+                $e
+            },
+        ]
+    }};
+}
 
 /// 32 values: with a scale and an offset for each half.
 struct Group {
@@ -189,26 +214,57 @@ unsafe fn looked_up(table: &[i8; 16], p: *const u8) -> __m256i {
     _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(_mm_loadu_si128(table.as_ptr().cast())), nibbles(p))
 }
 
-/// Four times 8 bytes from tables.
+/// Four times 8 bytes from a table.
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn eights(of: impl Fn(usize) -> u64) -> __m256i {
-    let two = |l: usize| _mm_set_epi64x(of(l + 1) as i64, of(l) as i64);
-    _mm256_set_m128i(two(2), two(0))
+unsafe fn eights<const N: usize>(table: &[u64; N], index: impl Fn(usize) -> usize) -> __m256i {
+    let at = |l: usize| table.as_ptr().add(index(l)).cast::<f64>();
+    let two = |l: usize| _mm_castpd_si128(_mm_loadh_pd(_mm_load_sd(at(l)), at(l + 1)));
+    _mm256_inserti128_si256(_mm256_castsi128_si256(two(0)), two(2), 1)
 }
 
-/// Every byte as 8 bytes, 0xff where it has a bit.
-static MASKS: [u64; 256] = {
-    let mut masks = [0; 256];
-    let mut i = 0;
-    while i < 8 * 256 {
-        if i / 8 & (1 << (i % 8)) != 0 {
-            masks[i / 8] |= 0xff << (8 * (i % 8));
-        }
-        i += 1;
-    }
-    masks
-};
+/// Eight times 4 bytes from a table.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn fours<const N: usize>(table: &[u32; N], index: impl Fn(usize) -> usize) -> __m256i {
+    let of = |i: usize| *table.get_unchecked(index(i)) as i32;
+    let four = |i: usize| _mm_setr_epi32(of(i), of(i + 1), of(i + 2), of(i + 3));
+    _mm256_set_m128i(four(4), four(0))
+}
+
+/// The masks of the negative values of four groups from a bit for each.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn negative(bits: __m128i) -> [__m256i; 4] {
+    let (bits, bit) = (_mm256_broadcastsi128_si256(bits), _mm256_set1_epi64x(0x8040_2010_0804_0201_u64 as i64));
+    let first = _mm256_setr_epi64x(0, 0x0101_0101_0101_0101, 0x0202_0202_0202_0202, 0x0303_0303_0303_0303);
+    each!(j in [0, 4, 8, 12] => {
+        let bytes = _mm256_shuffle_epi8(bits, _mm256_add_epi8(first, _mm256_set1_epi8(j)));
+        _mm256_cmpeq_epi8(_mm256_and_si256(bytes, bit), bit)
+    })
+}
+
+/// The signs of eight values each from the first seven: an even number of them is negative.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn with_eighth(seven: __m128i) -> __m128i {
+    let odd = _mm_setr_epi8(0, -128, -128, 0, -128, 0, 0, -128, -128, 0, 0, -128, 0, -128, -128, 0);
+    let high = _mm_and_si128(_mm_srli_epi16(seven, 4), _mm_set1_epi8(7));
+    _mm_or_si128(seven, _mm_xor_si128(_mm_shuffle_epi8(odd, seven), _mm_shuffle_epi8(odd, high)))
+}
+
+/// The same for four groups with 28 bits each, the lowest ones of 32.
+#[inline]
+#[target_feature(enable = "avx2")]
+unsafe fn sevens(groups: __m128i) -> __m128i {
+    let (by, seven) = (_mm256_setr_epi32(0, 7, 14, 21, 0, 7, 14, 21), _mm256_set1_epi32(127));
+    let both = _mm256_broadcastsi128_si256(groups);
+    let two = |v: __m256i| _mm256_and_si256(_mm256_srlv_epi32(v, by), seven);
+    let first = two(_mm256_permutevar8x32_epi32(both, _mm256_setr_epi32(0, 0, 0, 0, 2, 2, 2, 2)));
+    let second = two(_mm256_permutevar8x32_epi32(both, _mm256_setr_epi32(1, 1, 1, 1, 3, 3, 3, 3)));
+    let words = _mm256_packs_epi32(first, second);
+    with_eighth(_mm_packus_epi16(_mm256_castsi256_si128(words), _mm256_extracti128_si256(words, 1)))
+}
 
 // Formats whose blocks are groups with one scale.
 
@@ -218,8 +274,8 @@ struct Block {
     min: f32,
 }
 
-/// Products of a row with several activations, which are added to `out`. `block` decodes a block of `size` bytes, and
-/// its values are not negative if `POSITIVE`.
+/// Products of a row with several activations, or of several rows with one. `block` decodes a block of `size` bytes,
+/// and its values are not negative if `POSITIVE`.
 #[inline]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dots_of_groups<const POSITIVE: bool>(
@@ -227,6 +283,23 @@ unsafe fn dots_of_groups<const POSITIVE: bool>(
     xs: &[Activations],
     out: &mut [f32],
     block: impl Fn(*const u8) -> Block,
+) {
+    if xs.len() > 1 {
+        return row_of_groups::<POSITIVE>((row, k, size), xs, out, &block);
+    }
+    for (i, out) in out.iter_mut().enumerate() {
+        let row = row.add(i * (k / 32 * size));
+        row_of_groups::<POSITIVE>((row, k, size), xs, std::slice::from_mut(out), &block);
+    }
+}
+
+#[inline]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn row_of_groups<const POSITIVE: bool>(
+    (row, k, size): (*const u8, usize, usize),
+    xs: &[Activations],
+    out: &mut [f32],
+    block: &impl Fn(*const u8) -> Block,
 ) {
     let ones = _mm256_set1_epi16(1);
     let (mut sums, mut offsets) = ([_mm256_setzero_ps(); TOGETHER], [0f32; TOGETHER]);
@@ -280,7 +353,8 @@ const SIGNED: Kind = 2;
 /// Not negative and without minimums; `signs` has the signs.
 const APART: Kind = 3;
 
-/// Products of a row with several activations, which are added to `out`. `four` decodes half a block of `size` bytes.
+/// Products of a row with several activations, or of several rows with one. `four` decodes half a block of `size`
+/// bytes.
 #[inline]
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn dots_of_blocks<const KIND: Kind>(
@@ -289,12 +363,26 @@ unsafe fn dots_of_blocks<const KIND: Kind>(
     out: &mut [f32],
     four: impl Fn(*const u8, usize) -> Four,
 ) {
+    if let [x] = xs {
+        // one after the other, each a row of its own: by far the most common case with experts
+        for (i, out) in out.iter_mut().enumerate() {
+            let row = row.add(i * (k / 256 * size));
+            let mut sum = _mm256_setzero_ps();
+            for at in 0..k / 128 {
+                let b = row.add(at / 2 * size);
+                if at % 2 == 0 {
+                    fetch_ahead(b, size);
+                }
+                sum = _mm256_add_ps(sum, product::<KIND>(&four(b, at % 2), x, at));
+            }
+            *out = total(sum);
+        }
+        return;
+    }
     let mut sums = [_mm256_setzero_ps(); TOGETHER];
     for block in 0..k / 256 {
         let b = row.add(block * size);
-        for line in 0..size.div_ceil(64) {
-            _mm_prefetch::<_MM_HINT_T0>(b.wrapping_add(AHEAD + 64 * line).cast());
-        }
+        fetch_ahead(b, size);
         for half in 0..2 {
             let w = four(b, half);
             let at = 2 * block + half;
@@ -304,6 +392,13 @@ unsafe fn dots_of_blocks<const KIND: Kind>(
         }
     }
     out.iter_mut().zip(sums).for_each(|(out, sum)| *out = total(sum));
+}
+
+#[inline]
+unsafe fn fetch_ahead(b: *const u8, size: usize) {
+    for line in 0..size.div_ceil(64) {
+        _mm_prefetch::<_MM_HINT_T0>(b.wrapping_add(AHEAD + 64 * line).cast());
+    }
 }
 
 #[inline]
@@ -358,36 +453,11 @@ unsafe fn scales_mins(b: *const u8, half: usize) -> (__m256, __m256) {
     (of(scales, b), of(mins, b.add(2)))
 }
 
-/// An array from one of four. The closure of `map` would not be compiled for AVX2 with the rest.
-macro_rules! each {
-    ($i:pat in $of:expr => $e:expr) => {{
-        let [a, b, c, d] = $of;
-        [
-            {
-                let $i = a;
-                $e
-            },
-            {
-                let $i = b;
-                $e
-            },
-            {
-                let $i = c;
-                $e
-            },
-            {
-                let $i = d;
-                $e
-            },
-        ]
-    }};
-}
-
-/// The products of a row with up to `TOGETHER` activations, for the formats that have a function for that; false for
-/// others.
+/// The products of a row with up to `TOGETHER` activations, or of as many rows as `out` has places with one, for the
+/// formats that have a function for that; false for others.
 ///
 /// # Safety
-/// The CPU must have AVX2, FMA and F16C, and `row` and all of `xs` must have `k` values.
+/// The CPU must have AVX2, FMA and F16C, and the rows and all of `xs` must have `k` values.
 #[target_feature(enable = "avx2,fma,f16c")]
 pub unsafe fn dots(fmt: u32, row: &[u8], k: usize, xs: &[Activations], out: &mut [f32]) -> bool {
     let (m4, row) = (_mm256_set1_epi8(15), row.as_ptr());
@@ -442,12 +512,16 @@ pub unsafe fn dots(fmt: u32, row: &[u8], k: usize, xs: &[Activations], out: &mut
     let scaled = |d: f32, scales: [i32; 8]| {
         _mm256_mul_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(load(scales.as_ptr().cast())))
     };
-    // (a + 0.5) / 4 and (a + 0.5) / 2 from 4 bits a
-    let halves = |d: f32, low: [i32; 4], high: [i32; 4]| {
-        let scale = |a: i32| 2 * a + 1;
-        let [a, b, c, e] = low.map(scale);
-        let [f, g, h, i] = high.map(scale);
-        scaled(d * 0.125, [a, b, c, e, f, g, h, i])
+    // d (a + 0.5) / 4
+    let halves = |d: f32, scales: __m256i| {
+        let (quarter, eighth) = (_mm256_set1_ps(d * 0.25), _mm256_set1_ps(d * 0.125));
+        _mm256_fmadd_ps(_mm256_cvtepi32_ps(scales), quarter, eighth)
+    };
+    // the low four bits of four bytes, and then the high ones
+    let both_halves = |bytes: u32| {
+        let bytes = _mm256_broadcastsi128_si256(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(bytes as i32)));
+        let shifts = _mm256_setr_epi32(0, 0, 0, 0, 4, 4, 4, 4);
+        _mm256_and_si256(_mm256_srlv_epi32(bytes, shifts), _mm256_set1_epi32(15))
     };
     let groups = [0, 1, 2, 3];
     match fmt {
@@ -532,84 +606,75 @@ pub unsafe fn dots(fmt: u32, row: &[u8], k: usize, xs: &[Activations], out: &mut
             Four { q, signs: none, scales, mins: of(_mm256_srli_epi32(both, 4), b.add(82)) }
         }),
         IQ2_XXS => dots_of_blocks::<APART>((row, k, 66), xs, out, |b, half| {
-            let both = each!(j in groups => u64_at(b.add(2 + 32 * half + 8 * j)));
-            let q = each!(v in both => eights(|l| *IQ2XXS_GRID.get_unchecked((v >> (8 * l) & 255) as usize)));
-            let signs = each!(v in both => eights(|l| *SEVEN.get_unchecked((v >> (32 + 7 * l) & 127) as usize)));
-            let scales = each!(v in both => (v >> 60) as i32);
-            Four { q, signs, scales: halves(f16(b), scales, scales), mins: zero }
+            let b = b.add(2 + 32 * half);
+            let q = each!(j in groups => eights(&IQ2XXS_GRID, |l| usize::from(*b.add(8 * j + l))));
+            // above the indices of a group are the signs, and the scale in the highest 4 bits
+            let all = _mm256_permutevar8x32_epi32(load(b), _mm256_setr_epi32(1, 3, 5, 7, 1, 3, 5, 7));
+            let rest = _mm256_castsi256_si128(all);
+            let d = f16(b.sub(2 + 32 * half));
+            Four { q, signs: negative(sevens(rest)), scales: halves(d, _mm256_srli_epi32(all, 28)), mins: zero }
         }),
         IQ2_XS => dots_of_blocks::<APART>((row, k, 74), xs, out, |b, half| {
-            let both = each!(j in groups => u64_at(b.add(2 + 32 * half + 8 * j)));
-            let q = each!(v in both => eights(|l| *IQ2XS_GRID.get_unchecked((v >> (16 * l) & 511) as usize)));
-            let signs = each!(v in both => eights(|l| *SEVEN.get_unchecked((v >> (16 * l + 9) & 127) as usize)));
-            let scales = each!(j in groups => i32::from(*b.add(66 + 4 * half + j)));
-            let (low, high) = (each!(s in scales => s & 15), each!(s in scales => s >> 4));
-            Four { q, signs, scales: halves(f16(b), low, high), mins: zero }
+            let at = b.add(2 + 32 * half);
+            let word = |i: usize| usize::from(at.add(2 * i).cast::<u16>().read_unaligned());
+            let q = each!(j in groups => eights(&IQ2XS_GRID, |l| word(4 * j + l) & 511));
+            let rest = _mm256_srli_epi16(load(at), 9);
+            let seven = _mm_packus_epi16(_mm256_castsi256_si128(rest), _mm256_extracti128_si256(rest, 1));
+            let scales = both_halves(u32_at(b.add(66 + 4 * half)));
+            Four { q, signs: negative(with_eighth(seven)), scales: halves(f16(b), scales), mins: zero }
         }),
         IQ2_S => dots_of_blocks::<APART>((row, k, 82), xs, out, |b, half| {
-            let q = each!(j in groups => {
-                let (low, high) = (u32_at(b.add(2 + 16 * half + 4 * j)), u32::from(*b.add(66 + 4 * half + j)));
-                eights(|l| *IQ2S_GRID.get_unchecked((low >> (8 * l) & 255 | (high >> (2 * l) & 3) << 8) as usize))
-            });
-            let signs = each!(j in groups => signs(b.add(34 + 16 * half + 4 * j)));
-            let scales = each!(j in groups => i32::from(*b.add(74 + 4 * half + j)));
-            let (low, high) = (each!(s in scales => s & 15), each!(s in scales => s >> 4));
-            Four { q, signs, scales: halves(f16(b), low, high), mins: zero }
+            let (at, more) = (b.add(2 + 16 * half), u32_at(b.add(66 + 4 * half)) as usize);
+            let index = |i: usize| usize::from(*at.add(i)) | (more >> (2 * i) & 3) << 8;
+            let q = each!(j in groups => eights(&IQ2S_GRID, |l| index(4 * j + l)));
+            let signs = negative(_mm_loadu_si128(b.add(34 + 16 * half).cast()));
+            Four { q, signs, scales: halves(f16(b), both_halves(u32_at(b.add(74 + 4 * half)))), mins: zero }
         }),
         IQ3_XXS => dots_of_blocks::<APART>((row, k, 98), xs, out, |b, half| {
-            let q = each!(j in groups => {
-                let v = u64_at(b.add(2 + 32 * half + 8 * j));
-                let four = |i: usize| *IQ3XXS_GRID.get_unchecked((v >> (8 * i) & 255) as usize) as i32;
-                let two = |i: usize| _mm_setr_epi32(four(i), four(i + 1), four(i + 2), four(i + 3));
-                _mm256_set_m128i(two(4), two(0))
-            });
-            let rest = each!(j in groups => u32_at(b.add(66 + 16 * half + 4 * j)));
-            let signs = each!(v in rest => eights(|l| *SEVEN.get_unchecked((v >> (7 * l) & 127) as usize)));
-            let scales = each!(v in rest => (v >> 28) as i32);
-            Four { q, signs, scales: halves(2.0 * f16(b), scales, scales), mins: zero }
+            let at = b.add(2 + 32 * half);
+            let q = each!(j in groups => fours(&IQ3XXS_GRID, |i| usize::from(*at.add(8 * j + i))));
+            let rest = _mm_loadu_si128(b.add(66 + 16 * half).cast());
+            let scales = _mm256_srli_epi32(_mm256_broadcastsi128_si256(rest), 28);
+            Four { q, signs: negative(sevens(rest)), scales: halves(2.0 * f16(b), scales), mins: zero }
         }),
         IQ3_S => dots_of_blocks::<APART>((row, k, 110), xs, out, |b, half| {
-            let q = each!(j in groups => {
-                let (v, high) = (u64_at(b.add(2 + 32 * half + 8 * j)), u64::from(*b.add(66 + 4 * half + j)));
-                let index = |i: usize| (v >> (8 * i) & 255 | (high >> i & 1) << 8) as usize;
-                let four = |i: usize| *IQ3S_GRID.get_unchecked(index(i)) as i32;
-                let two = |i: usize| _mm_setr_epi32(four(i), four(i + 1), four(i + 2), four(i + 3));
-                _mm256_set_m128i(two(4), two(0))
-            });
-            let signs = each!(j in groups => signs(b.add(74 + 16 * half + 4 * j)));
-            let scales = each!(j in groups => i32::from(*b.add(106 + 2 * half + j / 2) >> (4 * (j % 2)) & 15));
-            Four { q, signs, scales: halves(8.0 * f16(b), scales, scales), mins: zero }
+            // the indices are a byte and one more bit
+            let (low, high) = (load(b.add(2 + 32 * half)), signs(b.add(66 + 4 * half)));
+            let high = _mm256_and_si256(high, _mm256_set1_epi8(1));
+            let indices = [_mm256_unpacklo_epi8(low, high), _mm256_unpackhi_epi8(low, high)];
+            let indices = indices.as_ptr().cast::<u16>();
+            let q = each!(first in [0, 16, 8, 24] => fours(&IQ3S_GRID, |i| usize::from(*indices.add(first + i))));
+            let signs = negative(_mm_loadu_si128(b.add(74 + 16 * half).cast()));
+            let two = u32::from(b.add(106 + 2 * half).cast::<u16>().read_unaligned());
+            let shifts = _mm256_setr_epi32(0, 4, 8, 12, 0, 4, 8, 12);
+            let scales = _mm256_srlv_epi32(_mm256_set1_epi32(two as i32), shifts);
+            let scales = _mm256_and_si256(scales, _mm256_set1_epi32(15));
+            Four { q, signs, scales: halves(8.0 * f16(b), scales), mins: zero }
         }),
         // -1, 0 and 1, here with 1 added to all
         IQ1_S => dots_of_blocks::<SMALL>((row, k, 50), xs, out, |b, half| {
-            let rest = each!(j in groups => u32::from(b.add(34 + 8 * half + 2 * j).cast::<u16>().read_unaligned()));
+            let (at, rest) = (b.add(2 + 16 * half), u64_at(b.add(34 + 8 * half)));
+            let one = _mm256_set1_epi8(1);
             let q = each!(j in groups => {
-                let (low, high) = (u32_at(b.add(2 + 16 * half + 4 * j)), rest[j]);
-                let of = |l: usize| (low >> (8 * l) & 255 | (high >> (3 * l) & 7) << 8) as usize;
-                _mm256_add_epi8(eights(|l| *IQ1S_GRID.get_unchecked(of(l))), _mm256_set1_epi8(1))
+                let high = (rest >> (16 * j)) as usize;
+                let index = |l: usize| usize::from(*at.add(4 * j + l)) | (high >> (3 * l) & 7) << 8;
+                _mm256_add_epi8(eights(&IQ1S_GRID, index), one)
             });
-            let [a, b_, c, d] = each!(v in rest => 2 * (v >> 12 & 7) as i32 + 1);
-            let scales = scaled(f16(b), [a, b_, c, d, a, b_, c, d]);
+            let rest = _mm_cvtepu16_epi32(_mm_cvtsi64_si128(rest as i64));
+            let rest = _mm256_broadcastsi128_si256(rest);
+            // three bits of scale: 2 a + 1
+            let scale = _mm256_and_si256(_mm256_srli_epi32(rest, 11), _mm256_set1_epi32(14));
+            let scale = _mm256_cvtepi32_ps(_mm256_or_si256(scale, _mm256_set1_epi32(1)));
+            let scales = _mm256_mul_ps(_mm256_set1_ps(f16(b)), scale);
             // the values are 1/8 more than whole, or less where the highest bit is set
-            let [a, b_, c, d] = each!(v in rest => if v & 0x8000 != 0 { 1.125 } else { 0.875 });
-            let mins = _mm256_mul_ps(scales, _mm256_setr_ps(a, b_, c, d, a, b_, c, d));
-            Four { q, signs: none, scales, mins }
+            let less = _mm256_castsi256_ps(_mm256_slli_epi32(rest, 16));
+            let part = _mm256_blendv_ps(_mm256_set1_ps(0.875), _mm256_set1_ps(1.125), less);
+            Four { q, signs: none, scales, mins: _mm256_mul_ps(scales, part) }
         }),
         _ => return false,
     }
     true
 }
-
-/// `MASKS` of the signs that IQ2_XXS, IQ2_XS and IQ3_XXS store as 7 bits: the number of negative ones is even.
-static SEVEN: [u64; 128] = {
-    let mut masks = [0; 128];
-    let mut i = 0;
-    while i < 128 {
-        masks[i] = MASKS[KSIGNS_IQ2XS[i] as usize];
-        i += 1;
-    }
-    masks
-};
 
 /// All bits of the values whose bit in the four bytes at `p` is set.
 #[inline]

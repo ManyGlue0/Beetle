@@ -389,9 +389,11 @@ impl Gpu {
     /// Run a recorded graph, in order with the launches.
     pub fn replay(&self, graph: &Graph) -> Result<()> {
         self.not_recording()?;
-        graph.graph.launch()?;
-        self.desk.get().into_iter().for_each(|desk| desk.expect(&graph.calls));
-        Ok(())
+        let launch = || Ok(graph.graph.launch()?);
+        match self.desk.get() {
+            Some(desk) => desk.expect(&graph.calls, launch),
+            None => launch(),
+        }
     }
 
     fn not_recording(&self) -> Result<()> {

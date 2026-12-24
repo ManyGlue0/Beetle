@@ -1,7 +1,7 @@
 //! The routed experts of a layer: from the activations of some tokens and the experts chosen for each to the output of
 //! every one of them.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::dot::{Activations, Rows};
 use crate::gating::Gating;
@@ -27,8 +27,9 @@ pub struct Layer {
 }
 
 impl Projection {
-    fn dot(&self, expert: usize, row: usize, x: &Activations) -> f32 {
-        self.rows.dot(self.first + expert * self.step + row, x)
+    /// The products of the rows from `row` on of an expert.
+    fn dots(&self, expert: usize, row: usize, x: &Activations, out: &mut [f32]) {
+        self.rows.dot_rows(self.first + expert * self.step + row, x, out);
     }
 }
 
@@ -131,12 +132,9 @@ impl Experts {
         assert!(ids.iter().all(|&e| e < self.n_expert), "there is no such expert");
         assert!(layer.gate.is_none_or(|gate| gate.rows.same_activations(&layer.up.rows)));
         assert_eq!(layer.gate.is_some(), self.gating.is_gated());
-        let activations = |rows: &Rows, values: &[i8], scales: &[f32], k: usize| -> Vec<Activations> {
-            let tokens = scales.len() * k / values.len();
-            values.chunks_exact(k).zip(scales.chunks_exact(tokens)).map(|(v, s)| rows.activations(v, s)).collect()
-        };
         let factor = |i: usize, e: usize| layer.factors[i].get(e).copied().unwrap_or(1.0);
-        let x = activations(&layer.up.rows, values, scales, d);
+        let tokens = values.chunks_exact(d).zip(scales.chunks_exact(d / 32));
+        let x: Vec<Activations> = tokens.map(|(v, s)| layer.up.rows.activations(v, s)).collect();
 
         // first the hidden values, a group of one expert at a time
         let size = self.gating.group();
@@ -151,9 +149,11 @@ impl Experts {
                 let (e, x) = (ids[slot], &x[slot / used]);
                 let factor = factor(0, e);
                 if let Some(gate) = layer.gate {
-                    gates.iter_mut().enumerate().for_each(|(i, v)| *v = gate.dot(e, first + i, x) * factor);
+                    gate.dots(e, first, x, gates);
+                    gates.iter_mut().for_each(|v| *v *= factor);
                 }
-                values.iter_mut().enumerate().for_each(|(i, v)| *v = layer.up.dot(e, first + i, x) * factor);
+                layer.up.dots(e, first, x, values);
+                values.iter_mut().for_each(|v| *v *= factor);
                 self.gating.hidden(gates, values);
                 // SAFETY: each group belongs to one piece
                 unsafe { h_scales_out.write(g, self.gating.quantize(values, h_out.part(size * g, size))) };
@@ -161,16 +161,24 @@ impl Experts {
         });
 
         // then the outputs, each piece a range of the rows of every expert
-        let x = activations(&layer.down.rows, &h, &h_scales, hidden);
+        let x: Vec<OnceLock<Activations>> = ids.iter().map(|_| OnceLock::new()).collect();
+        self.pool.share(x.len(), 1, &|slots| {
+            for slot in slots {
+                let per = hidden / size;
+                let (values, scales) = (&h[slot * hidden..][..hidden], &h_scales[slot * per..][..per]);
+                x[slot].get_or_init(|| layer.down.rows.activations(values, scales));
+            }
+        });
         self.pool.share(d, piece(d, self.pool.threads()), &|rows| {
-            let mut sums = vec![0f32; rows.len()];
+            let (mut sums, mut products) = (vec![0f32; rows.len()], vec![0f32; rows.len()]);
             for (slot, x) in x.iter().enumerate() {
-                let e = ids[slot];
+                let (e, x) = (ids[slot], x.get().expect("each has just been made"));
                 let factor = factor(1, e) * shares.map_or(1.0, |shares| shares[slot]);
                 let last = !self.add_up || slot % used == used - 1;
                 let token = if self.add_up { slot / used } else { slot };
-                for (sum, i) in sums.iter_mut().zip(rows.clone()) {
-                    *sum += factor * layer.down.dot(e, i, x);
+                layer.down.dots(e, rows.start, x, &mut products);
+                for ((sum, product), i) in sums.iter_mut().zip(&products).zip(rows.clone()) {
+                    *sum += factor * product;
                     if last {
                         // SAFETY: each row belongs to one piece
                         unsafe { out.write(token * d + i, *sum) };
