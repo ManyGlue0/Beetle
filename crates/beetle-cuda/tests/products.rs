@@ -95,7 +95,7 @@ fn dense_batches_match_single_products() {
             check("split along K", t);
         }
         for width in [8, 16, 32, 64, 128] {
-            ops::matmul_with(&b.gpu, &w, b.q.q8(), b.y(), t, None, width).unwrap();
+            ops::matmul_with(&b.gpu, &[(*w, b.y())], b.q.q8(), t, None, width).unwrap();
             check(&format!("tiles of {width}"), t);
         }
     }
@@ -134,6 +134,38 @@ fn several_matrices_match_one_at_a_time() {
             for &(w, y) in products {
                 let e = error(&b.gpu.read(y, w.n).unwrap(), &b.product(w, 0));
                 assert!(e < 1e-5, "format {fmt}, rows {sizes:?}: {e}");
+            }
+        }
+    }
+}
+
+/// The same with several rows of activations, in tiles, whole and in slices, with rows of the results that are apart.
+#[test]
+fn several_matrices_in_tiles_match_single_products() {
+    let t = 37;
+    let b = Bench::new(t);
+    for &fmt in QUANTIZED {
+        let w = b.matrix(fmt, N);
+        let want: Vec<Vec<f32>> = (0..t).map(|row| b.product(*w, row)).collect();
+        for sizes in [vec![200], vec![64, 1, 65], vec![1, 2, 3, 128], vec![40; 5]] {
+            let mut end = 0;
+            let place = |&n: &usize| {
+                end += n;
+                (w.rows(end - n, n), Rows { ptr: b.y.at((end - n) * 4), stride: N })
+            };
+            let products: Vec<_> = sizes.iter().map(place).collect();
+            for t in [2, 8, 16, t] {
+                for scratch in [None, Some(&b.scratch)] {
+                    ops::matmuls(&b.gpu, &products, b.q.q8(), t, scratch).unwrap();
+                    let got = b.result(t);
+                    for (got, want) in got.chunks(N).zip(&want) {
+                        let e = error(&got[..end], &want[..end]);
+                        let cut = scratch.is_some();
+                        assert!(e < 1e-5, "format {fmt}, rows {sizes:?}, {t} tokens, slices {cut}: {e}");
+                    }
+                    assert!(got.chunks(N).all(|row| row[end..].iter().all(|v| v.is_nan())), "rows past the last");
+                    b.clear();
+                }
             }
         }
     }

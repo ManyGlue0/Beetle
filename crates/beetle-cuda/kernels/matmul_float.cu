@@ -209,16 +209,6 @@ BT_KERNEL void bt_sum_parts(const float* __restrict__ parts, int S, long long ps
     y[o] = s;
 }
 
-// The tiles that bt_mm_q cut into slices: y of tile whole + i = sum of parts[i slices .. (i + 1) slices][BN][BM].
-BT_KERNEL void bt_sum_tiles(const float* __restrict__ parts, int slices, int whole, int n_tiles, int BM, int BN, float* __restrict__ y, int ldy, int N, int T) {
-    const int size = BM * BN, i = blockIdx.x * blockDim.x + threadIdx.x, o = i % size, tile = whole + i / size, across = (T + BN - 1) / BN;
-    const int row = tile / across * BM + o % BM, token = tile % across * BN + o / BM;
-    if (tile >= n_tiles || row >= N || token >= T) return;
-    float s = 0.0f;
-    for (int z = 0; z < slices; ++z) s += parts[((size_t)(i / size) * slices + z) * size + o];
-    y[(size_t)token * ldy + row] = s;
-}
-
 // The expert lists of a batch: ids [n] (n = tokens x n_used, entry i = token i / n_used's slot i % n_used) grouped
 // by expert into ent (entry indices, expert-major), and the tiles of at most BN entries of one expert: tiles[k] =
 // (expert, begin, end, 0), *n_tiles of them. One block of 1024 threads; n_expert <= 1024.

@@ -51,19 +51,11 @@ __device__ __forceinline__ void mma_f16(float (&c)[4], const int (&a)[4], int b0
 #endif
 }
 
-// The part of 16 rows of 32 int8 or 16 halves each, from `rows` on, that a thread needs for a product: words t of rows g and g + 8,
-// and then words t + 4 of them, in the registers next to each other in which the MMA wants them.
-__device__ __forceinline__ void ld_rows(int (&a)[4], const int (*rows)[8]) {
-    const int lane = threadIdx.x & 31;
-    const uint32_t p = (uint32_t)__cvta_generic_to_shared(rows[lane & 15] + 4 * (lane >> 4));
+// The part of 16 rows of 32 int8 or 16 halves each that a thread needs for a product: words t of rows g and g + 8, and then
+// words t + 4 of them, in the registers next to each other in which the MMA wants them. `half`: half lane / 16 of row lane % 16.
+__device__ __forceinline__ void ld_rows(int (&a)[4], const void* half) {
+    const uint32_t p = (uint32_t)__cvta_generic_to_shared(half);
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3]) : "r"(p));
-}
-
-// A group of 32 int8 of a token is stored with its words permuted: position 2t holds word t (values 4t..4t+3)
-// and 2t + 1 word t + 4 (values 16 + 4t..), so lane t of an MMA quad loads its two fragment words with one 8-byte load.
-__device__ __forceinline__ void st_group(int* dst, const int (&q)[8]) {
-    reinterpret_cast<int4*>(dst)[0] = make_int4(q[0], q[4], q[1], q[5]);
-    reinterpret_cast<int4*>(dst)[1] = make_int4(q[2], q[6], q[3], q[7]);
 }
 
 constexpr bool TENSOR_CORES = __CUDA_ARCH__ >= 800;
@@ -160,53 +152,81 @@ struct Pair<23> {
 // A stage in shared memory: GK groups of BM rows of weights and of BN tokens' activations. The scales and offsets that a
 // thread needs for a product are next to each other, for one load of 8 or 16 bytes: loads are what the threads wait for.
 //
+// Shared memory has 32 banks of 4 bytes, and takes the accesses of 8 neighbouring threads of 16 bytes, or 16 of 8 bytes, at
+// once if each goes to a bank of its own. Neighbours store different groups, whose places are a multiple of 128 bytes apart:
+// the same banks. So groups permute the pieces of every 128 bytes, each in its own way (the xors in `*_at`).
+//
 // Wide tiles have the offsets APART: sum_k m xd sum(x) over the groups k is a small product of matrices itself, and with
 // both factors as halves, which have more digits than the activations had, the tensor cores do 16 groups of it at once.
 template <int FM, int BM, int BN, int GK>
 struct Stage {
     static constexpr bool APART = TENSOR_CORES && BN == 128 && has_min(FM) && !two_min(FM);
     static constexpr bool TWO = two_sc(FM), MIN = has_min(FM) && !APART, MIN2 = two_min(FM);
-    // of rows g and g + 8: the scale of each, that of the second halves, and the offset, or those of both halves
-    static constexpr int M = TWO ? 4 : 2, W = MIN2 ? 8 : TWO || MIN ? 4 : 2;
-    // of tokens 2 t and 2 t + 1: the scale of each, and that times the sum of the group's int8 values, or its first half's
-    static constexpr int X = MIN ? 4 : 2;
+    // of row g, and then of g + 8: the scale or those of both halves, and the offset or those
+    static constexpr int M = TWO ? 2 : 1, R = MIN2 ? 4 : TWO || MIN ? 2 : 1, W = 2 * R;
+    // of token 2 t, and then of 2 t + 1: the scale, and that times the sum of the group's int8 values, or its first half's
+    static constexpr int X = MIN ? 4 : 2, PAIRS = BN * X / 2 < 32 ? 32 / X : BN / 2;
     static_assert(!(TWO && MIN) || MIN2, "no room for the offset");
     int w[GK][BM][8];
     int x[GK][BN][8];
     alignas(16) float ws[GK][BM / 2][W];
-    alignas(16) float xs[GK][BN / 2][X];
+    alignas(16) float xs[GK][PAIRS][X];
     float2 xs1[GK][MIN2 ? BN / 2 : 1];  // and of the second halves
     // APART: -m of each row, and xd times the sum, of the groups of the last 16 / GK stages; words in the order of w and x
     alignas(16) __half ms[APART ? BM : 1][16];
     alignas(16) __half xm[APART ? BN : 1][16];
     static constexpr float UNIT = 32.0f;  // the mean instead of the sum, which could be too large for a half
 
-    __device__ __forceinline__ void put_offset(int k, int r, float m) { ms[r][k] = __float2half_rn(-UNIT * m); }
+    // 16 bytes of a row of weights
+    __device__ __forceinline__ const int* w_at(int gk, int r, int half) const {
+        const int at = 32 * r + 16 * ((half ^ (r >> 2)) & 1);
+        return w[gk][0] + ((at ^ ((gk & 2) << 3) ^ (((gk >> 2) ^ gk) & 1) << 6) >> 2);
+    }
+    // The scales and offsets of row r % 8 of 16 (second 0) or of the one 8 further, as the first or the last half of what a
+    // thread loads: which one depends on the group too.
+    __device__ __forceinline__ const float* ws_at(int gk, int r, int second) const {
+        const int at = ((r >> 4) * 8 + (r & 7)) * W + ((second ^ (gk >> 1)) & 1) * R;
+        return ws[gk][0] + (at ^ (((gk >> 2) ^ gk) & 1) << 4);
+    }
+    // 16 bytes of a token: a group is stored with its words permuted. Position 2t holds word t (values 4t..4t+3) and 2t + 1
+    // word t + 4 (values 16 + 4t..), so lane t of an MMA quad loads its two fragment words with one 8-byte load.
+    __device__ __forceinline__ const int* x_at(int gk, int c, int half) const {
+        return x[gk][0] + ((8 * c + 4 * half) ^ (GK == 8 ? gk << 2 : (gk & 2) << 3 | (gk & 1) << 2));
+    }
+    __device__ __forceinline__ static int across_pairs(int gk) { return GK == 8 ? gk << 2 : gk << 3; }
+    __device__ __forceinline__ const float* xs_at(int gk, int pair) const { return xs[gk][0] + ((pair * X) ^ across_pairs(gk)); }
+    __device__ __forceinline__ const __half* ms_at(int r, int half) const { return ms[r] + 8 * ((half ^ (r >> 2)) & 1); }
+
+    __device__ __forceinline__ void put_offset(int k, int r, float m) {
+        const_cast<__half*>(ms_at(r, k >> 3))[k & 7] = __float2half_rn(-UNIT * m);
+    }
     __device__ __forceinline__ void put_sum(int k, int c, float sum) {
         const int word = k >> 1;
         xm[c][2 * (word < 4 ? 2 * word : 2 * word - 7) + (k & 1)] = __float2half_rn(sum * (1.0f / UNIT));
     }
 
+    template <class V>
+    __device__ __forceinline__ static void put(const void* to, V v) { *static_cast<V*>(const_cast<void*>(to)) = v; }
     __device__ __forceinline__ void put_weights(int gk, int r, const cdc::G32& g) {
-        reinterpret_cast<int4*>(w[gk][r])[0] = make_int4(g.q[0], g.q[1], g.q[2], g.q[3]);
-        reinterpret_cast<int4*>(w[gk][r])[1] = make_int4(g.q[4], g.q[5], g.q[6], g.q[7]);
-        float* const s = &ws[gk][(r >> 4) * 8 + (r & 7)][(r >> 3) & 1];
-        s[0] = g.s0;
-        if (TWO) s[2] = g.s1;
-        if (MIN) s[M] = g.m0;
-        if (MIN2) s[M + 2] = g.m1;
+        put(w_at(gk, r, 0), make_int4(g.q[0], g.q[1], g.q[2], g.q[3]));
+        put(w_at(gk, r, 1), make_int4(g.q[4], g.q[5], g.q[6], g.q[7]));
+        const float* s = ws_at(gk, r, r >> 3);
+        if (R == 4) put(s, make_float4(g.s0, g.s1, g.m0, g.m1));
+        else if (R == 2) put(s, make_float2(g.s0, TWO ? g.s1 : g.m0));
+        else put(s, g.s0);
     }
     __device__ __forceinline__ void put_tokens(int gk, int c, int4 u, int4 v, float d, int k) {
-        const int x8[8] = {u.x, u.y, u.z, u.w, v.x, v.y, v.z, v.w};
-        st_group(x[gk][c], x8);
-        float* const s = &xs[gk][c >> 1][c & 1];
-        s[0] = d;
+        put(x_at(gk, c, 0), make_int4(u.x, v.x, u.y, v.y));
+        put(x_at(gk, c, 1), make_int4(u.z, v.z, u.w, v.w));
+        const float* s = xs_at(gk, c >> 1) + (c & 1) * (X / 2);
+        if (!MIN) put(s, d);
         if (MIN || APART) {
+            const int x8[8] = {u.x, u.y, u.z, u.w, v.x, v.y, v.z, v.w};
             int s0 = 0, s1 = 0;
 #pragma unroll
             for (int i = 0; i < 4; ++i) s0 = __dp4a(0x01010101, x8[i], s0), s1 = __dp4a(0x01010101, x8[i + 4], s1);
             if (APART) return put_sum(k, c, d * (float)(s0 + s1));
-            s[2] = d * (float)(MIN2 ? s0 : s0 + s1);
+            put(s, make_float2(d, d * (float)(MIN2 ? s0 : s0 + s1)));
             if (MIN2) reinterpret_cast<float*>(&xs1[gk][c >> 1])[c & 1] = d * (float)s1;
         }
     }
@@ -232,17 +252,20 @@ template <class S>
 struct RowPart {
     int q[4];
     float s0a, s0b, s1a, s1b, ma, mb, m1a, m1b;
-    const int *wa, *wb;
+    const int *wa[2], *wb[2];
     __device__ __forceinline__ void load(const S& s, int gk, int r) {
-        const int g = (threadIdx.x & 31) >> 2;
-        wa = s.w[gk][r + g], wb = s.w[gk][r + g + 8];
-        if (TENSOR_CORES) ld_rows(q, &s.w[gk][r]);
+        const int lane = threadIdx.x & 31, g = lane >> 2;
+        if (TENSOR_CORES) ld_rows(q, s.w_at(gk, r + (lane & 15), lane >> 4));
+        else for (int h = 0; h < 2; ++h) wa[h] = s.w_at(gk, r + g, h), wb[h] = s.w_at(gk, r + g + 8, h);
+        // rows g and g + 8, or the other way round
         float v[8];
-        ld_floats<S::W>(v, s.ws[gk][r / 2 + g]);
-        s0a = v[0], s0b = v[1];
-        s1a = S::TWO ? v[2] : s0a, s1b = S::TWO ? v[3] : s0b;
-        ma = S::MIN ? v[S::M] : 0.0f, mb = S::MIN ? v[S::M + 1] : 0.0f;
-        m1a = S::MIN2 ? v[S::M + 2] : 0.0f, m1b = S::MIN2 ? v[S::M + 3] : 0.0f;
+        const int swapped = (gk >> 1) & 1;
+        ld_floats<S::W>(v, s.ws_at(gk, r + g, swapped));
+        const float *a = v + (swapped ? S::R : 0), *b = v + (swapped ? 0 : S::R);
+        s0a = a[0], s0b = b[0];
+        s1a = S::TWO ? a[1] : s0a, s1b = S::TWO ? b[1] : s0b;
+        ma = S::MIN ? a[S::M] : 0.0f, mb = S::MIN ? b[S::M] : 0.0f;
+        m1a = S::MIN2 ? a[S::M + 1] : 0.0f, m1b = S::MIN2 ? b[S::M + 1] : 0.0f;
     }
 };
 
@@ -250,16 +273,20 @@ template <class S>
 struct TokenPart {
     int2 b;
     float2 d, m, m1;
-    const int *x0, *x1;
-    __device__ __forceinline__ void load(const S& s, int gk, int c) {
-        const int g = (threadIdx.x & 31) >> 2, t = threadIdx.x & 3;
-        b = *reinterpret_cast<const int2*>(&s.x[gk][c + g][2 * t]);
+    const int *x0[2], *x1[2];
+    // Tokens from c + 8 j on, c a multiple of 32 or 0. Where the first 8 are, and how much further the others, are found
+    // separately: with j known to the compiler, only the first takes registers.
+    __device__ __forceinline__ void load(const S& s, int gk, int c, int j) {
+        const int g = (threadIdx.x & 31) >> 2, t = threadIdx.x & 3, low = 4 * S::X - 1, mask = S::across_pairs(gk);
+        b = reinterpret_cast<const int2*>(s.x_at(gk, g, t >> 1) + 8 * c)[(t & 1) + 32 * j];
         float v[8];
-        ld_floats<S::X>(v, s.xs[gk][c / 2 + t]);
-        d = make_float2(v[0], v[1]);
-        m = S::MIN ? make_float2(v[2], v[3]) : make_float2(0.0f, 0.0f);
+        ld_floats<S::X>(v, s.xs[gk][c / 2] + ((t * S::X) ^ (mask & low)) + ((j * 4 * S::X) ^ (mask & ~low)));
+        c += 8 * j;
+        d = make_float2(v[0], v[S::X / 2]);
+        m = S::MIN ? make_float2(v[1], v[3]) : make_float2(0.0f, 0.0f);
         m1 = S::MIN2 ? s.xs1[gk][c / 2 + t] : make_float2(0.0f, 0.0f);
-        x0 = s.x[gk][c + 2 * t], x1 = s.x[gk][c + 2 * t + 1];
+        if (!TENSOR_CORES)
+            for (int h = 0; h < 2; ++h) x0[h] = s.x_at(gk, c + 2 * t, h), x1[h] = s.x_at(gk, c + 2 * t + 1, h);
     }
 };
 
@@ -301,10 +328,10 @@ __device__ __forceinline__ void add_product(float (&a)[4], const RowPart<S>& w, 
     int l[4] = {0, 0, 0, 0}, h[4] = {0, 0, 0, 0};
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        l[0] = __dp4a(w.wa[i], x.x0[2 * i], l[0]), h[0] = __dp4a(w.wa[i + 4], x.x0[2 * i + 1], h[0]);
-        l[1] = __dp4a(w.wa[i], x.x1[2 * i], l[1]), h[1] = __dp4a(w.wa[i + 4], x.x1[2 * i + 1], h[1]);
-        l[2] = __dp4a(w.wb[i], x.x0[2 * i], l[2]), h[2] = __dp4a(w.wb[i + 4], x.x0[2 * i + 1], h[2]);
-        l[3] = __dp4a(w.wb[i], x.x1[2 * i], l[3]), h[3] = __dp4a(w.wb[i + 4], x.x1[2 * i + 1], h[3]);
+        l[0] = __dp4a(w.wa[0][i], x.x0[i >> 1][2 * i & 3], l[0]), h[0] = __dp4a(w.wa[1][i], x.x0[i >> 1][(2 * i & 3) + 1], h[0]);
+        l[1] = __dp4a(w.wa[0][i], x.x1[i >> 1][2 * i & 3], l[1]), h[1] = __dp4a(w.wa[1][i], x.x1[i >> 1][(2 * i & 3) + 1], h[1]);
+        l[2] = __dp4a(w.wb[0][i], x.x0[i >> 1][2 * i & 3], l[2]), h[2] = __dp4a(w.wb[1][i], x.x0[i >> 1][(2 * i & 3) + 1], h[2]);
+        l[3] = __dp4a(w.wb[0][i], x.x1[i >> 1][2 * i & 3], l[3]), h[3] = __dp4a(w.wb[1][i], x.x1[i >> 1][(2 * i & 3) + 1], h[3]);
     }
     a[0] += x.d.x * (w.s0a * (float)l[0] + w.s1a * (float)h[0]) - w.ma * x.m.x - w.m1a * x.m1.x;
     a[1] += x.d.y * (w.s0a * (float)l[1] + w.s1a * (float)h[1]) - w.ma * x.m.y - w.m1a * x.m1.y;
@@ -312,6 +339,26 @@ __device__ __forceinline__ void add_product(float (&a)[4], const RowPart<S>& w, 
     a[3] += x.d.y * (w.s0b * (float)l[3] + w.s1b * (float)h[3]) - w.mb * x.m.y - w.m1b * x.m1.y;
 #endif
 }
+
+// Matrices of one format and width whose products with the same activations are one launch: the tiles of the first come
+// before those of the second, and so on. `end`: how many tiles there are up to the last of a matrix.
+struct Part {
+    const uint8_t* w;
+    float* y;
+    int n, ldy, end, unused;
+};
+struct Parts {
+    Part a, b, c, d;
+    // Which matrix a tile belongs to. The tile is then counted from the first of that one.
+    __device__ __forceinline__ int find(int& tile) const {
+        const int m = tile < a.end ? 0 : tile < b.end ? 1 : tile < c.end ? 2 : 3;
+        tile -= m == 0 ? 0 : m == 1 ? a.end : m == 2 ? b.end : c.end;
+        return m;
+    }
+    // Something of matrix m. With an index in its place the compiler copies all of them to local memory.
+    template <class V>
+    __device__ __forceinline__ V of(int m, V Part::*v) const { return m == 0 ? a.*v : m == 1 ? b.*v : m == 2 ? c.*v : d.*v; }
+};
 
 // The tokens of this block, and with tiles its expert: per column the row of its activations and of its output.
 template <int BN>
@@ -346,8 +393,8 @@ __host__ __device__ constexpr int threads(int BN) { return BN == 128 ? 512 : 256
 // BM rows of weights with BN tokens. With few tokens, reading the weights is most of the work: fewer rows, in longer
 // stages, let a thread's neighbours read what is next to its own. The next stage is read while this one is computed.
 template <int FM, int BN, int BM>
-__device__ __forceinline__ void mm_q(const uint8_t* __restrict__ W, int N, int K, const int8_t* __restrict__ xq, const float* __restrict__ xd,
-                                     float* __restrict__ y, int ldy, int T, const int* __restrict__ ent, int adiv, const int4* __restrict__ tiles,
+__device__ __forceinline__ void mm_q(const Parts& parts, int K, const int8_t* __restrict__ xq, const float* __restrict__ xd,
+                                     int T, const int* __restrict__ ent, int adiv, const int4* __restrict__ tiles,
                                      const int* __restrict__ n_tiles, int whole, int slices, int kslice, float* __restrict__ part_y) {
     constexpr int GK = 512 / BM, THREADS = threads(BN), XP = (BN * GK + THREADS - 1) / THREADS;
     // a warp has WR times 16 rows, WN times 8 tokens and one of PARTS parts of the groups
@@ -358,7 +405,11 @@ __device__ __forceinline__ void mm_q(const uint8_t* __restrict__ W, int N, int K
 
     const int tid = threadIdx.x, warp = tid >> 5, g = (tid & 31) >> 2, t = tid & 3;
     // of the dense tiles: which one this is, and which slice of its K
-    const int cut = tiles ? -1 : (int)blockIdx.x - whole, tile = cut < 0 ? blockIdx.x : whole + cut / slices, slice = cut < 0 ? 0 : cut % slices;
+    const int cut = tiles ? -1 : (int)blockIdx.x - whole, slice = cut < 0 ? 0 : cut % slices;
+    int tile = cut < 0 ? blockIdx.x : whole + cut / slices;
+    const int m = tiles ? 0 : parts.find(tile), N = parts.of(m, &Part::n), ldy = parts.of(m, &Part::ldy);
+    const uint8_t* __restrict__ W = parts.of(m, &Part::w);
+    float* __restrict__ y = parts.of(m, &Part::y);
     const int across = (T + BN - 1) / BN, row0 = (tiles ? blockIdx.x : tile / across) * BM;
     int expert;
     const int ncol = cols.fill(T, tile % across, ent, adiv, tiles, n_tiles, expert);
@@ -439,7 +490,7 @@ __device__ __forceinline__ void mm_q(const uint8_t* __restrict__ W, int N, int K
 #pragma unroll
                 for (int j = 0; j < WN; ++j) {
                     TokenPart<S> x;
-                    x.load(st, gk, wc0 + 8 * j);
+                    x.load(st, gk, wc0, j);
 #pragma unroll
                     for (int k = 0; k < WR; ++k) add_product(acc[k][j], a[k], x);
                 }
@@ -448,7 +499,7 @@ __device__ __forceinline__ void mm_q(const uint8_t* __restrict__ W, int N, int K
         if (S::APART && (last || k0 + GK == 16)) {
             int a[WR][4];
 #pragma unroll
-            for (int k = 0; k < WR; ++k) ld_rows(a[k], reinterpret_cast<const int(*)[8]>(st.ms[wr0 + 16 * k]));
+            for (int k = 0; k < WR; ++k) ld_rows(a[k], st.ms_at(wr0 + 16 * k + (tid & 15), (tid >> 4) & 1));
 #pragma unroll
             for (int j = 0; j < WN; ++j) {
                 const int2 b = reinterpret_cast<const int2*>(st.xm[wc0 + 8 * j + g])[t];
@@ -485,18 +536,17 @@ __device__ __forceinline__ void mm_q(const uint8_t* __restrict__ W, int N, int K
 
 // bt_mm_q_F_BN: `threads(BN)` threads; a tile has BN tokens and 64 rows for up to 32 tokens, or 128 for more. K is a multiple
 // of 64. Output row r is y + r ldy.
-// Dense (tiles null): grid (blocks), a tile for each, all token tiles of the first rows before those of the next: blocks that
+// Dense (tiles null): up to four matrices, grid (blocks), a tile for each, all token tiles of the first rows before those of the next: blocks that
 // run at the same time read the same weights, which are then still in the L2 cache. Activation row = output row = token. The
 // tiles from `whole` on take `slices` blocks each, for kslice values of K, a multiple of 128, and leave their sums in part_y,
 // [block - whole][BN][BM], for bt_sum_tiles. That fills the GPU where the last few tiles would leave most of it idle.
-// MoE: grid (row tiles, tiles); tile y < *n_tiles is (expert, begin, end) into the grouped list ent; column c reads
+// MoE: one matrix, grid (row tiles, tiles); tile y < *n_tiles is (expert, begin, end) into the grouped list ent; column c reads
 // activation row ent[c] / adiv and writes output row ent[c].
 #define BT_MM_Q_TILE(FM, BN) \
     BT_KERNEL void __launch_bounds__(mmq::threads(BN)) \
-        bt_mm_q_##FM##_##BN(const uint8_t* __restrict__ W, int N, int K, const int8_t* __restrict__ xq, const float* __restrict__ xd, \
-                            float* __restrict__ y, int ldy, int T, const int* __restrict__ ent, int adiv, \
-                            const int4* __restrict__ tiles, const int* __restrict__ n_tiles, int whole, int slices, int kslice, \
-                            float* __restrict__ part_y) { \
-        mmq::mm_q<FM, BN, (BN <= 32 ? 64 : 128)>(W, N, K, xq, xd, y, ldy, T, ent, adiv, tiles, n_tiles, whole, slices, kslice, part_y); \
+        bt_mm_q_##FM##_##BN(mmq::Parts parts, int K, const int8_t* __restrict__ xq, const float* __restrict__ xd, int T, \
+                            const int* __restrict__ ent, int adiv, const int4* __restrict__ tiles, const int* __restrict__ n_tiles, \
+                            int whole, int slices, int kslice, float* __restrict__ part_y) { \
+        mmq::mm_q<FM, BN, (BN <= 32 ? 64 : 128)>(parts, K, xq, xd, T, ent, adiv, tiles, n_tiles, whole, slices, kslice, part_y); \
     }
 #define BT_MM_Q(FM) BT_MM_Q_TILE(FM, 8) BT_MM_Q_TILE(FM, 16) BT_MM_Q_TILE(FM, 32) BT_MM_Q_TILE(FM, 64) BT_MM_Q_TILE(FM, 128)

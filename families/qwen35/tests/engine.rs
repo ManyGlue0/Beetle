@@ -8,7 +8,9 @@ use std::sync::OnceLock;
 use beetle_core::{Gguf, Header, Sampling, Value};
 use beetle_qwen35::{Engine, Options, Qwen35};
 use beetle_runtime::{Family, Free, Place, Image, Model, Row};
-use beetle_testing::{Build, GREEDY, ROUNDING, adapters, alone, apart, around, ask, begin, go_on, input, picture};
+use beetle_testing::{
+    Build, GREEDY, ROUNDING, adapters, alone, apart, around, ask, begin, go_on, input, leads_to, picture,
+};
 
 const D: usize = 384;
 const HEADS: usize = 4;
@@ -222,14 +224,9 @@ fn conversations_go_on_without_the_reasoning() {
         let (known, again) = begin(&mut e, 0, &second);
         assert_eq!(known, 40);
         assert!(apart(&fresh, &e.logits().unwrap()) < ROUNDING);
-        let go_on = go_on(&mut e, 0, 10);
-        if again == best {
-            assert_eq!(go_on, after);
-        } else {
-            // the two best are as good as equal, and with the kernels of an RTX 20 the other one is ahead
-            let [a, b] = [best, again].map(|token| fresh[token as usize]);
-            assert!(a - b < ROUNDING * a, "{best} is {a} and {again} {b}");
-        }
+        // the same text, unless rounding decides between two tokens
+        let [want, got] = [(best, after), (again, go_on(&mut e, 0, 10))].map(|(t, more)| [vec![t], more].concat());
+        same_text(&mut load(false, Options::default()), &second, &want, &got);
         // the copy is now further on, with all of the question
         assert_eq!(e.reusable(0, &input(&[&second[..60], &[3, 4]].concat())), 60);
     }
@@ -295,6 +292,14 @@ fn plain(mixed: bool, prompt: &[u32], n: usize) -> Vec<u32> {
     [vec![first], go_on(&mut e, 0, n - 1)].concat()
 }
 
+/// `got` after `start` is the text `want`, unless rounding decides between two tokens.
+fn same_text(plain: &mut Engine, start: &[u32], want: &[u32], got: &[u32]) {
+    assert_eq!(want.len(), got.len());
+    if let Some(i) = (0..want.len()).find(|&i| want[i] != got[i]) {
+        leads_to(plain, &[start, &want[..i]].concat(), got[i]);
+    }
+}
+
 /// A pass over a token and drafts, of which any number can be right, leaves the state of reading the right ones.
 #[test]
 fn wrong_drafts_leave_no_trace() {
@@ -318,7 +323,13 @@ fn wrong_drafts_leave_no_trace() {
                 })
                 .unwrap();
                 let what = format!("{accepted} right drafts after {length} tokens, mixed {mixed}");
-                assert_eq!(got, right[1..accepted + 2], "{what}");
+                // rounding can decide between two tokens, also for a draft that is one of them
+                let read = got.len() - 1;
+                assert_eq!(got[..read], right[1..=read], "{what}");
+                leads_to(&mut never, &[&start[..], &right[..=read]].concat(), got[read]);
+                if read < accepted {
+                    continue;
+                }
                 assert_eq!(e.tokens(0), [&start[..], &right[..=accepted]].concat(), "{what}");
                 // the next logits, against a state that never saw a draft
                 let all = [e.tokens(0), &got[accepted..]].concat();
@@ -340,7 +351,7 @@ fn drafting_does_not_change_the_text() {
     // the same as the best token
     let first = Sampling { temperature: 0.7, top_k: 1, ..Sampling::GREEDY };
     for mixed in [false, true] {
-        let want = plain(mixed, &prompt, 60);
+        let (want, mut single) = (plain(mixed, &prompt, 60), load(mixed, Options::default()));
         let head = Header::read(model(mixed)).unwrap();
         assert!(head.tensor("blk.5.nextn.eh_proj.weight").is_some());
         for (drafts, record) in [(1, true), (3, false), (3, true), (7, true)] {
@@ -356,7 +367,7 @@ fn drafting_does_not_change_the_text() {
                     })
                     .unwrap();
                 }
-                assert_eq!(out, want, "{drafts} drafts, recorded {record}, mixed {mixed}");
+                same_text(&mut single, &prompt, &want, &out);
                 let drafted = e.drafted(0);
                 assert!(drafted.passes > 0 && drafted.drafts == drafts * drafted.passes, "{drafted:?}");
             }

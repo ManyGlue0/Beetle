@@ -398,6 +398,24 @@ fn slices(sms: usize, tiles: usize, k: usize, room: usize) -> (usize, usize) {
     if left == 0 || best == 1 { (tiles, 1) } else { (tiles - left, best) }
 }
 
+/// Tokens of the narrow tiles, whose time is that of reading the weights.
+const FEW: usize = 16;
+
+/// The same for narrow tiles, of `bytes` of weights each, which are all cut alike. Two of their blocks fit on a
+/// multiprocessor. The fewer run at once, the less of the memory's bandwidth they get: n blocks n / (n + half as many
+/// as there are multiprocessors) of it, so the last ones take long. Adding up takes as long as reading 3 MB (all
+/// measured on an RTX 3090).
+fn slices_of_all(sms: usize, tiles: usize, bytes: usize, k: usize, room: usize) -> (usize, usize) {
+    let time = |slices: usize| {
+        let rounds = (tiles * slices).div_ceil(2 * sms) as f64;
+        let adding = if slices > 1 { 3e6 / bytes as f64 } else { 0.0 };
+        tiles as f64 + sms as f64 / 2.0 * rounds / slices as f64 + adding
+    };
+    let most = 8.min(k / 512).min(room / tiles).max(1);
+    let best = (1..=most).min_by(|&a, &b| time(a).total_cmp(&time(b))).unwrap();
+    if best == 1 { (tiles, 1) } else { (0, best) }
+}
+
 /// Rows a block of the kernel for tiles of so many tokens takes (`BT_MM_Q_TILE`).
 fn rows_per_tile(width: usize) -> usize {
     if width <= 32 { 64 } else { 128 }
@@ -422,65 +440,131 @@ fn shared_from(fmt: u32) -> usize {
     }
 }
 
-/// The same for the kernel for tiles, with enough rows for all of the GPU.
-fn tiled_from(fmt: u32) -> usize {
-    match fmt {
-        12 | 13 | 23 => 4,
-        2 | 8 | 16 | 18 | 21 | 39 | 42 | 108 => 6,
-        6 | 7 | 20 => 8,
+/// The same for the kernel for tiles, with enough rows for most of the GPU. Several matrices that are too small to
+/// fill it one by one are always faster together, which only the tiles can do.
+fn tiled_from(products: &[(Weights, Rows)], sms: usize) -> usize {
+    let tiles = |(w, _): &(Weights, Rows)| w.n.div_ceil(rows_per_tile(SHORT));
+    if products.len() > 1 && products.iter().all(|p| tiles(p) < sms) {
+        return 2;
+    }
+    if products.iter().map(tiles).sum::<usize>() < 3 * sms / 4 {
+        return SHORT + 1;
+    }
+    match products[0].0.fmt {
+        12 | 13 | 23 => 2,
+        16 | 18 | 19 | 21 => 4,
+        17 | 22 | 29 | 42 => 5,
+        2 | 20 | 39 | 108 => 6,
+        6..=8 => 8,
         _ => SHORT + 1,
+    }
+}
+
+/// As in `mmq::Part`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct TilePart {
+    w: u64,
+    y: u64,
+    n: i32,
+    stride: i32,
+    end: i32,
+    unused: i32,
+}
+
+/// Matrices that go into one launch of the kernels for tiles.
+const TOGETHER_IN_TILES: usize = 4;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct TileParts([TilePart; TOGETHER_IN_TILES]);
+
+// SAFETY: it is laid out like the struct of the kernel
+unsafe impl Param for TileParts {}
+
+impl TileParts {
+    /// The matrices of some products, and how many tiles they have.
+    fn new(products: &[(Weights, Rows)], tiles: impl Fn(usize) -> usize) -> (Self, usize) {
+        let (mut parts, mut end) = (Self::default(), 0);
+        for (part, (w, y)) in parts.0.iter_mut().zip(products) {
+            end += tiles(w.n);
+            *part = TilePart { w: w.ptr, y: y.ptr, n: w.n as i32, stride: y.stride as i32, end: end as i32, unused: 0 };
+        }
+        (parts, end)
     }
 }
 
 /// Y = X W^T for `t` tokens: row i of `y` is W times the `w.k` activations from `q.at(i * w.k)`. With `scratch`, a
 /// product too small to fill the GPU is split along K and its parts are summed.
 pub fn matmul(gpu: &Gpu, w: &Weights, q: Q8, y: Rows, t: usize, scratch: Option<&DevBuf>) -> Result<()> {
-    if !has_matmul(w) {
-        ensure!(!codecs::is_float(w.fmt), "matmul takes quantized weights, not format {}", w.fmt);
-        return (0..t).try_for_each(|i| {
-            matvec(gpu, w, 0, q.at(i * w.k), y.ptr + (i * y.stride * 4) as u64, false)
-        });
-    }
-    let tiled = t >= tiled_from(w.fmt) && w.n.div_ceil(rows_per_tile(SHORT)) > gpu.info.sm_count;
-    if !tiled && t <= SHORT && t >= shared_from(w.fmt) && threads_per_row(gpu, w.n, w.k, 1) == 32 {
-        let args = args![w.ptr, w.n as i32, w.k as i32, q.values, q.scales, y.ptr, y.stride as i32, t as i32];
-        return gpu.launch(&format!("bt_mv_qr_{}", w.fmt), w.n.div_ceil(32), 256, args);
-    }
-    if !tiled && t <= SHORT {
-        return short(gpu, w, w.n, q, y, t, None);
-    }
-    let width = tile_width(t);
-    matmul_with(gpu, w, q, y, t, scratch, width)
+    matmuls(gpu, &[(*w, y)], q, t, scratch)
 }
 
-/// `matmul` with 8, 16, 32, 64 or 128 tokens to a tile.
+/// `matmul` of several quantized matrices with the same activations, with one launch for those of the same format.
+pub fn matmuls(gpu: &Gpu, products: &[(Weights, Rows)], q: Q8, t: usize, scratch: Option<&DevBuf>) -> Result<()> {
+    let mut left = products.to_vec();
+    while let Some(&(first, _)) = left.first() {
+        let (alike, others): (Vec<_>, Vec<_>) =
+            left.into_iter().partition(|(w, _)| (w.fmt, w.k) == (first.fmt, first.k));
+        alike.chunks(TOGETHER_IN_TILES).try_for_each(|products| matmuls_alike(gpu, products, q, t, scratch))?;
+        left = others;
+    }
+    Ok(())
+}
+
+fn matmuls_alike(gpu: &Gpu, products: &[(Weights, Rows)], q: Q8, t: usize, scratch: Option<&DevBuf>) -> Result<()> {
+    let first = &products[0].0;
+    if !has_matmul(first) {
+        ensure!(!codecs::is_float(first.fmt), "matmul takes quantized weights, not format {}", first.fmt);
+        return products.iter().try_for_each(|(w, y)| {
+            (0..t).try_for_each(|i| matvec(gpu, w, 0, q.at(i * w.k), y.ptr + (i * y.stride * 4) as u64, false))
+        });
+    }
+    if t > SHORT || (t > 1 && t >= tiled_from(products, gpu.info.sm_count)) {
+        return matmul_with(gpu, products, q, t, scratch, tile_width(t));
+    }
+    products.iter().try_for_each(|(w, y)| {
+        if t >= shared_from(w.fmt) && threads_per_row(gpu, w.n, w.k, 1) == 32 {
+            let args = args![w.ptr, w.n as i32, w.k as i32, q.values, q.scales, y.ptr, y.stride as i32, t as i32];
+            return gpu.launch(&format!("bt_mv_qr_{}", w.fmt), w.n.div_ceil(32), 256, args);
+        }
+        short(gpu, w, w.n, q, *y, t, None)
+    })
+}
+
+/// `matmuls` of up to four matrices of one format and width, with 8, 16, 32, 64 or 128 tokens to a tile.
 pub fn matmul_with(
     gpu: &Gpu,
-    w: &Weights,
+    products: &[(Weights, Rows)],
     q: Q8,
-    y: Rows,
     t: usize,
     scratch: Option<&DevBuf>,
     width: usize,
 ) -> Result<()> {
-    let (rows, tiles) = (rows_per_tile(width), w.n.div_ceil(rows_per_tile(width)) * t.div_ceil(width));
+    let (first, rows) = (products[0].0, rows_per_tile(width));
+    let alike = products.iter().all(|(w, _)| (w.fmt, w.k) == (first.fmt, first.k));
+    ensure!(alike && products.len() <= TOGETHER_IN_TILES, "{} matrices of several kinds at once", products.len());
+    let (to, tiles) = TileParts::new(products, |n| n.div_ceil(rows) * t.div_ceil(width));
     let room = scratch.map_or(0, |s| s.bytes / (rows * width * 4));
-    let (whole, slices) = slices(gpu.info.sm_count, tiles, w.k, room);
-    let slice = w.k.div_ceil(slices).next_multiple_of(128);
-    let slices = w.k.div_ceil(slice);
+    let (whole, slices) = if width <= FEW {
+        slices_of_all(gpu.info.sm_count, tiles, rows * codecs::row_bytes(first.fmt, first.k), first.k, room)
+    } else {
+        slices(gpu.info.sm_count, tiles, first.k, room)
+    };
+    let slice = first.k.div_ceil(slices).next_multiple_of(128);
+    let slices = first.k.div_ceil(slice);
     let parts = scratch.map_or(0, |s| s.ptr);
     let args = args![
-        w.ptr, w.n as i32, w.k as i32, q.values, q.scales, y.ptr, y.stride as i32, t as i32,
-        0u64, 1i32, 0u64, 0u64, whole as i32, slices as i32, slice as i32, parts,
+        to, first.k as i32, q.values, q.scales, t as i32, 0u64, 1i32, 0u64, 0u64, whole as i32, slices as i32,
+        slice as i32, parts,
     ];
     let left = tiles - whole;
-    gpu.launch(&format!("bt_mm_q_{}_{width}", w.fmt), whole + left * slices, threads_per_tile(width), args)?;
+    gpu.launch(&format!("bt_mm_q_{}_{width}", first.fmt), whole + left * slices, threads_per_tile(width), args)?;
     if left == 0 {
         return Ok(());
     }
     gpu.launch("bt_sum_tiles", left * rows * width / 256, 256, args![
-        parts, slices as i32, whole as i32, tiles as i32, rows as i32, width as i32, y.ptr, y.stride as i32,
-        w.n as i32, t as i32,
+        parts, slices as i32, whole as i32, tiles as i32, rows as i32, width as i32, to, t as i32,
     ])
 }
 
@@ -492,9 +576,10 @@ pub fn matmul_experts(gpu: &Gpu, w: &Weights, n: usize, q: Q8, y: Rows, g: &Grou
     if g.t <= SHORT && g.width <= SHORT {
         return short(gpu, w, n, q, y, 0, Some((g, share)));
     }
+    let (to, _) = TileParts::new(&[(Weights { n, ..*w }, y)], |_| 0);
     let args = args![
-        w.ptr, n as i32, w.k as i32, q.values, q.scales, y.ptr, y.stride as i32, 0i32,
-        g.entries, share as i32, g.tiles, g.count, i32::MAX, 1i32, w.k as i32, 0u64,
+        to, w.k as i32, q.values, q.scales, 0i32, g.entries, share as i32, g.tiles, g.count, i32::MAX, 1i32,
+        w.k as i32, 0u64,
     ];
     let grid = (n.div_ceil(rows_per_tile(g.width)), g.most);
     gpu.launch(&format!("bt_mm_q_{}_{}", w.fmt, g.width), grid, threads_per_tile(g.width), args)

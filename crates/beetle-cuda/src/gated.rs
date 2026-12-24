@@ -151,10 +151,10 @@ impl Step<'_> {
             ops::matvecs(self.gpu, &products, x, self.q8)?;
             return self.change(all);
         }
-        all.iter().try_for_each(|&(w, y)| {
-            if !codecs::is_float(w.fmt) {
-                return self.product_of(w, y);
-            }
+        let (float, quantized): (Vec<_>, Vec<_>) = all.iter().partition(|(w, _)| codecs::is_float(w.fmt));
+        let quantized: Vec<(Weights, Rows)> = quantized.into_iter().map(|(w, y)| (**w, y)).collect();
+        ops::matmuls(self.gpu, &quantized, self.q8, self.t, Some(self.parts))?;
+        float.into_iter().try_for_each(|(w, y)| {
             ops::matmul_float(self.gpu, w, Rows { ptr: x, stride: w.k }, y, self.t, Some(self.parts))
         })?;
         self.change(all)

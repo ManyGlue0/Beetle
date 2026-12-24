@@ -20,7 +20,7 @@ use crate::config::Config;
 /// In the norms after a block, unlike those before one.
 const AFTER_EPS: f32 = 1e-8;
 /// How long a pass takes without drafts, in units of what each adds.
-const PASS: f32 = 44.0;
+const PASS: f32 = 90.0;
 
 pub struct Model {
     cfg: Config,
