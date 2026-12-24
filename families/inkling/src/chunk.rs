@@ -680,31 +680,41 @@ pub fn normalize(gpu: &Gpu, c: &Config, n: usize, vectors: &[(u64, u64, u64, Q8)
 
 /// Matrices times `n` vectors of `width` values: matrix, input, output, values between output rows.
 pub fn products(gpu: &Gpu, n: usize, all: &[(&Table, Q8, u64, usize)], width: usize) -> Result<()> {
-    let tiles = all.iter().map(|(w, ..)| w.rows.div_ceil(64)).sum::<usize>();
+    products_of(gpu, n, &all.iter().map(|&(w, x, out, stride)| (w, w.rows, x, out, stride)).collect::<Vec<_>>(), width)
+}
+
+/// The same with only the first so many rows of each matrix.
+pub fn products_of(
+    gpu: &Gpu,
+    n: usize,
+    all: &[(&Table, usize, Q8, u64, usize)],
+    width: usize,
+) -> Result<()> {
+    let tiles = all.iter().map(|(_, rows, ..)| rows.div_ceil(64)).sum::<usize>();
     let (count, vectors, width) = (all.len() as i32, n as i32, width as i32);
     let grid = (tiles, n.div_ceil(64));
     if all.len() <= 4 && all.iter().all(|(w, ..)| w.format == Format::Q8) {
         let mut products = [ProductQ8Rows::default(); 4];
-        for (p, &(w, x, out, stride)) in products.iter_mut().zip(all) {
+        for (p, &(w, rows, x, out, stride)) in products.iter_mut().zip(all) {
             let Q8 { values, scales } = x;
-            let (weights, weight_scales, rows) = (w.values(), w.scales(), w.rows as i32);
+            let (weights, weight_scales, rows) = (w.values(), w.scales(), rows as i32);
             *p = ProductQ8Rows { weights, weight_scales, values, scales, out, rows, stride: stride as i32 };
         }
-        if n <= 6 {
+        if n <= FEW {
             // every row of a matrix is read once for all tokens
-            let blocks = all.iter().map(|(w, ..)| w.rows).sum::<usize>().div_ceil(8);
-            let a = ProductsQ8Few { products, n: count, width, vectors };
-            return gpu.launch("ink_mv_q8q_b", blocks, 256, args![a]);
+            let blocks = all.iter().map(|(_, rows, ..)| rows).sum::<usize>().div_ceil(8);
+            let a = ProductsQ8Few { products, n: count, width };
+            return gpu.launch(&format!("ink_mv_q8_{n}"), blocks, 256, args![a]);
         }
         let a = ProductsQ8Rows { products, n: count, vectors, width };
         return gpu.launch("ink_gemm_q8", grid, 128, args![a]);
     }
     let mut a = ProductsRows { n: count, vectors, width, ..ProductsRows::default() };
     ensure!(all.len() <= a.products.len(), "{} products are more than the kernel does", all.len());
-    for (p, &(w, x, out, stride)) in a.products.iter_mut().zip(all) {
+    for (p, &(w, rows, x, out, stride)) in a.products.iter_mut().zip(all) {
         let Q8 { values, scales } = x;
         let (weights, weight_scales, format) = (w.values(), w.scales(), w.format.code());
-        let (rows, stride) = (w.rows as i32, stride as i32);
+        let (rows, stride) = (rows as i32, stride as i32);
         *p = ProductRows { weights, weight_scales, values, scales, out, rows, stride, format, unused: 0 };
     }
     gpu.launch("ink_gemm_gen", grid, 128, args![a])

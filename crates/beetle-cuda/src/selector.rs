@@ -33,6 +33,22 @@ pub struct Guesses {
     /// What the logits were made from.
     pub hidden: u64,
     pub count: usize,
+    /// Where to write how likely each is among the best tokens for its place (f32), unless 0.
+    pub chances: u64,
+}
+
+/// The `BEST` best of the first `vocabulary` tokens for each of `n` rows, best first: their ids (i32) and logits, those
+/// multiplied by `scale` and ending at `cap` unless that is 0.
+pub fn best(
+    gpu: &Gpu,
+    logits: Rows,
+    vocabulary: usize,
+    n: usize,
+    (scale, cap): (f32, f32),
+    (ids, values): (u64, u64),
+) -> Result<()> {
+    let args = args![logits.ptr, logits.stride as i32, vocabulary as i32, scale, cap, ids, values];
+    gpu.launch("bt_best", n, 512, args)
 }
 
 impl Selector {
@@ -58,10 +74,10 @@ impl Selector {
     /// Choose the tokens after the one at `tokens` (i32), and write them behind it.
     pub fn choose(&self, gpu: &Gpu, g: Guesses, tokens: u64) -> Result<()> {
         let (ids, values, gates, n) = (self.ids.ptr, self.values.ptr, self.gates.ptr, g.count);
-        gpu.launch("bt_best", n, 512, args![
-            g.logits.ptr, g.logits.stride as i32, g.vocabulary as i32, g.scale, g.cap, ids, values,
-        ])?;
+        best(gpu, g.logits, g.vocabulary, n, (g.scale, g.cap), (ids, values))?;
         gpu.launch("bt_selector_gate", (RANK / 8, n), 256, args![self.gate.ptr, g.hidden, gates, self.width as i32])?;
-        gpu.launch("bt_select", 1, 512, args![ids, values, gates, self.before.ptr, self.after.ptr, tokens, n as i32])
+        gpu.launch("bt_select", 1, 512, args![
+            ids, values, gates, self.before.ptr, self.after.ptr, tokens, n as i32, g.chances,
+        ])
     }
 }

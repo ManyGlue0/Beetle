@@ -191,8 +191,13 @@ kernel with gigabytes of VRAM free. So after each allocation we make sure that 1
 giving it back (`grow_commit`).
 
 The head that drafts stays with layers in RAM if there is room for a quarter of their experts: a draft that finds its
-experts in VRAM costs little. Before the pass that checks the drafts, the CPU leaves out those the head itself is not sure
-of (`worth_checking`).
+experts in VRAM costs little.
+
+**Drafts by confidence.** A drafter that writes a whole block at once (Inkling's, and DFlash2 for Muse and LFM3) costs
+about the same for one guess as for all of them, but each guess that is checked makes the pass longer: by a fifth for
+Inkling in VRAM, and by two thirds with layers in RAM, where more tokens need more experts. So the drafter guesses as many
+as it can and also says how likely each one is. The CPU reads that before it starts the pass and leaves out the guesses
+that are not worth their time (`worth_checking`), for Inkling sometimes all of them. The head of Qwen4 works the same way.
 
 **From the GPU to the CPU and back.** The step stays one recorded graph. A kernel copies the activations to pinned
 memory, another sets a flag there and waits for the answer, and a thread of the CPU sees the flag. That takes some 20 us

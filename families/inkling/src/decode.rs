@@ -7,6 +7,7 @@ use beetle_cuda::ops::Q8;
 use beetle_cuda::{DevBuf, Gpu, args};
 
 use crate::args::*;
+use crate::chunk::products;
 use crate::config::{CHOSEN, Config, EXPERT, HEADS, HEADS_KV, QUERIES, RELATIVE, TAPS, Visit, WIDTH};
 use crate::format::Format;
 use crate::lora::Target;
@@ -326,17 +327,12 @@ impl Step<'_> {
 
     /// Matrices times vectors of `width` values: matrix, input, output.
     fn products(&self, all: &[(&Table, Q8, u64)], width: usize) -> Result<()> {
+        if all.len() <= 4 && all.iter().all(|(w, ..)| w.format == Format::Q8) {
+            let rows = all.iter().map(|&(w, x, out)| (w, x, out, w.rows)).collect::<Vec<_>>();
+            return products(self.gpu, 1, &rows, width);
+        }
         let blocks = all.iter().map(|(w, ..)| w.rows).sum::<usize>().div_ceil(8);
         let (n, width) = (all.len() as i32, width as i32);
-        if all.len() <= 4 && all.iter().all(|(w, ..)| w.format == Format::Q8) {
-            let mut a = ProductsQ8 { n, width, ..ProductsQ8::default() };
-            for (p, &(w, x, out)) in a.products.iter_mut().zip(all) {
-                let Q8 { values, scales } = x;
-                let (weights, weight_scales) = (w.values(), w.scales());
-                *p = ProductQ8 { weights, weight_scales, values, scales, out, rows: w.rows as i32 };
-            }
-            return self.gpu.launch("ink_mv_q8q", blocks, 256, args![a]);
-        }
         let mut a = Products { n, width, ..Products::default() };
         ensure!(all.len() <= a.products.len(), "{} products are more than the kernel does", all.len());
         for (p, &(w, x, out)) in a.products.iter_mut().zip(all) {

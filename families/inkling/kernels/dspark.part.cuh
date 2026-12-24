@@ -180,68 +180,117 @@ INK_EXTERN void __launch_bounds__(768) ink_ds_mix4(const float* __restrict__ fea
     }
 }
 
-// Markov head, step 1: joint = W [3R][NJ] . [state | w1[prev] | hidden | f_rnn] + b (first: state = 0). Grid (3R / 8), 256 threads.
-INK_EXTERN void __launch_bounds__(256) ink_ds_joint(const float* __restrict__ state, int first, const __nv_bfloat16* __restrict__ w1, const int* __restrict__ prev,
-                                                    const float* __restrict__ hidden, const float* __restrict__ frnn,
-                                                    const __nv_bfloat16* __restrict__ W, const float* __restrict__ b, float* __restrict__ joint) {
+// The Markov head goes from guess to guess and corrects the logits of each for the token before:
+//   joint = W [3R][NJ] . [state | w1[token before] | hidden | context] + b,  state = 0 at first
+//   state = c + g (state - c),  g = sigmoid(joint[0..R)),  c = tanh(joint[R..2R))
+//   logits[v] = softcap(base[v] + b2[v] + W2[v] . tanh(joint[2R..3R)))
+// What does not depend on the token before is done for all guesses at once, and only the best tokens by base + b2 are
+// compared.
+
+// parts[t] = W[.][2R..] . [hidden[t] | context] + b, t < T <= 8, rows of 3R. Grid (3R / 8), 256 threads: a warp per row.
+INK_EXTERN void __launch_bounds__(256) ink_ds_joint_rows(const float* __restrict__ hidden, const float* __restrict__ context,
+                                                         const __nv_bfloat16* __restrict__ W, const float* __restrict__ b, int T,
+                                                         float* __restrict__ parts) {
     using namespace ds;
-    __shared__ __align__(16) float x[NJ];
-    const int tok = *prev;
-    for (int i = threadIdx.x; i < NJ; i += blockDim.x) {
-        float v;
-        if (i < R) v = first ? 0.0f : state[i];
-        else if (i < 2 * R) v = __bfloat162float(w1[(size_t)tok * R + (i - R)]);
-        else if (i < 2 * R + D) v = hidden[i - 2 * R];
-        else v = frnn[i - 2 * R - D];
-        x[i] = v;
-    }
-    __syncthreads();
     const int row = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
-    const uint4* wr = reinterpret_cast<const uint4*>(W + (size_t)row * NJ);  // 8 bf16 per uint4
-    float acc = 0.0f;
-    for (int i = lane; i < NJ / 8; i += 32) {
-        const uint4 u = __ldg(wr + i);
-        const __nv_bfloat162* h2 = reinterpret_cast<const __nv_bfloat162*>(&u);
+    const uint4* wr = reinterpret_cast<const uint4*>(W + (size_t)row * NJ + 2 * R);  // 8 bf16 per uint4
+    float acc[8] = {}, same = 0.0f;
+    // 9 rounds over the hidden rows, 9 over the context
+    for (int i = lane; i < D / 8; i += 32) {
+        const uint4 u = __ldg(wr + i), v = __ldg(wr + D / 8 + i);
+        const __nv_bfloat162* hu = reinterpret_cast<const __nv_bfloat162*>(&u);
+        const __nv_bfloat162* hv = reinterpret_cast<const __nv_bfloat162*>(&v);
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            const float2 f = __bfloat1622float2(h2[k]);
-            acc = fmaf(f.x, x[8 * i + 2 * k], fmaf(f.y, x[8 * i + 2 * k + 1], acc));
+            const float2 f = __bfloat1622float2(hu[k]), g = __bfloat1622float2(hv[k]);
+            const float2 c = __ldg(reinterpret_cast<const float2*>(context) + 4 * i + k);
+            same = fmaf(g.x, c.x, fmaf(g.y, c.y, same));
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                if (t >= T) continue;
+                const float2 x = __ldg(reinterpret_cast<const float2*>(hidden + (size_t)t * D) + 4 * i + k);
+                acc[t] = fmaf(f.x, x.x, fmaf(f.y, x.y, acc[t]));
+            }
         }
     }
-    acc = warp_sum(acc);
-    if (lane == 0) joint[row] = acc + b[row];
+    same = warp_sum(same) + b[row];
+#pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        if (t >= T) continue;
+        const float v = warp_sum(acc[t]);
+        if (lane == 0) parts[t * 3 * R + row] = v + same;
+    }
 }
 
-// Markov head, step 2: state = cand + gate (state - cand), markov = tanh(c2). 256 threads.
-INK_EXTERN void ink_ds_rnn(float* __restrict__ state, int first, const float* __restrict__ joint, float* __restrict__ markov) {
-    using namespace ds;
-    const int i = threadIdx.x;
-    const float g = 1.0f / (1.0f + __expf(-joint[i])), c = tanhf(joint[R + i]);
-    state[i] = c + g * ((first ? 0.0f : state[i]) - c);
-    markov[i] = tanhf(joint[2 * R + i]);
+// logits[t][v] += b2[v], v < V. Grid (ceil(V / 256), T), 256 threads.
+INK_EXTERN void ink_ds_add_bias(float* __restrict__ logits, int stride, const float* __restrict__ b2, int V) {
+    const int v = blockIdx.x * 256 + threadIdx.x;
+    if (v < V) logits[(size_t)blockIdx.y * stride + v] += b2[v];
 }
 
-// Markov head, step 3: col[v] = softcap(base[v] + b2[v] + W2[v] . markov), v < V. Grid (ceil(V / 8)), 256 threads.
-INK_EXTERN void __launch_bounds__(256) ink_ds_bias(const __nv_bfloat16* __restrict__ W2, const float* __restrict__ b2, const float* __restrict__ markov,
-                                                   const float* __restrict__ base, float cap, int V, float* __restrict__ col) {
+// joint = W[.][0..2R) . [state | w1[token]] + part. Grid (3R / 8), 256 threads.
+INK_EXTERN void __launch_bounds__(256) ink_ds_joint(const float* __restrict__ state, int first, const __nv_bfloat16* __restrict__ w1,
+                                                    const int* __restrict__ token, const __nv_bfloat16* __restrict__ W,
+                                                    const float* __restrict__ part, float* __restrict__ joint) {
     using namespace ds;
-    __shared__ float mk[R];
-    mk[threadIdx.x] = markov[threadIdx.x];
-    __syncthreads();
-    const int v = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
-    if (v >= V) return;
-    const uint4 u = __ldg(reinterpret_cast<const uint4*>(W2 + (size_t)v * R) + lane);  // 8 bf16: dims 8 lane ..
-    const __nv_bfloat162* h2 = reinterpret_cast<const __nv_bfloat162*>(&u);
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    const uint4* wr = reinterpret_cast<const uint4*>(W + (size_t)row * NJ) + lane;
+    const uint4 u = __ldg(wr), v = __ldg(wr + 32);
+    const uint4 e = __ldg(reinterpret_cast<const uint4*>(w1 + (size_t)*token * R) + lane);
+    const __nv_bfloat162* hu = reinterpret_cast<const __nv_bfloat162*>(&u);
+    const __nv_bfloat162* hv = reinterpret_cast<const __nv_bfloat162*>(&v);
+    const __nv_bfloat162* he = reinterpret_cast<const __nv_bfloat162*>(&e);
     float acc = 0.0f;
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        const float2 f = __bfloat1622float2(h2[k]);
-        acc = fmaf(f.x, mk[8 * lane + 2 * k], fmaf(f.y, mk[8 * lane + 2 * k + 1], acc));
+        const float2 g = __bfloat1622float2(hv[k]), x = __bfloat1622float2(he[k]);
+        acc = fmaf(g.x, x.x, fmaf(g.y, x.y, acc));
+        if (!first) {
+            const float2 f = __bfloat1622float2(hu[k]), y = reinterpret_cast<const float2*>(state)[4 * lane + k];
+            acc = fmaf(f.x, y.x, fmaf(f.y, y.y, acc));
+        }
+    }
+    acc = warp_sum(acc);
+    if (lane == 0) joint[row] = acc + part[row];
+}
+
+// The new state, and of the BEST tokens ids with base + b2 in values the likeliest one, with its share of their softmax to
+// chance. One block of 512 threads, a warp per token.
+INK_EXTERN void ink_ds_pick(float* __restrict__ state, int first, const float* __restrict__ joint, const __nv_bfloat16* __restrict__ W2,
+                            const int* __restrict__ ids, const float* __restrict__ values, float cap, int* __restrict__ token,
+                            float* __restrict__ chance) {
+    using namespace ds;
+    constexpr int BEST = 16;
+    __shared__ float markov[R], score[BEST];
+    const int i = threadIdx.x, warp = i >> 5, lane = i & 31;
+    if (i < R) {
+        const float g = 1.0f / (1.0f + __expf(-joint[i])), c = tanhf(joint[R + i]);
+        state[i] = c + g * ((first ? 0.0f : state[i]) - c);
+        markov[i] = tanhf(joint[2 * R + i]);
+    }
+    __syncthreads();
+    const uint4 u = __ldg(reinterpret_cast<const uint4*>(W2 + (size_t)ids[warp] * R) + lane);
+    const __nv_bfloat162* h = reinterpret_cast<const __nv_bfloat162*>(&u);
+    float acc = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const float2 f = __bfloat1622float2(h[k]);
+        acc = fmaf(f.x, markov[8 * lane + 2 * k], fmaf(f.y, markov[8 * lane + 2 * k + 1], acc));
     }
     acc = warp_sum(acc);
     if (lane == 0) {
-        const float z = base[v] + b2[v] + acc;
-        col[v] = cap > 0.0f ? cap * tanhf(z / cap) : z;
+        const float z = values[warp] + acc;
+        score[warp] = cap > 0.0f ? cap * tanhf(z / cap) : z;
+    }
+    __syncthreads();
+    if (i == 0) {
+        int best = 0;
+        for (int j = 1; j < BEST; ++j)
+            if (score[j] > score[best]) best = j;
+        float sum = 0.0f;
+        for (int j = 0; j < BEST; ++j) sum += expf(score[j] - score[best]);
+        *token = ids[best];
+        *chance = 1.0f / sum;
     }
 }
 

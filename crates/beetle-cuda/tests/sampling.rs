@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use beetle_core::sampling::{Sampling, distribution};
 use beetle_cuda::ops::Rows;
 use beetle_cuda::sampler::Sampler;
-use beetle_cuda::{Gpu, Limits, args};
+use beetle_cuda::{Gpu, Limits, args, selector};
 
 const N: usize = 20_000;
 
@@ -173,4 +173,31 @@ fn greedy_takes_the_first_of_equal_logits_and_can_be_recorded() {
     assert!(gpu.record(|| gpu.write(x.ptr, &[1f32])).is_err(), "a write cannot be recorded");
     step().unwrap();
     assert_eq!(gpu.read::<i32>(out.at(8), 1).unwrap(), [46], "recording is over after an error");
+}
+
+#[test]
+fn the_best_tokens_of_each_row() {
+    let gpu = gpu();
+    let (n, stride, rows) = (100_003, 100_100, 3);
+    let mut next = 1u32;
+    // few enough different values that some are equal
+    let logits: Vec<f32> = (0..rows * stride)
+        .map(|_| {
+            next = next.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (next >> 14) as f32 / 1000.0 - 100.0
+        })
+        .collect();
+    let (x, ids, values) = (gpu.upload(&logits).unwrap(), gpu.alloc(rows * 64).unwrap(), gpu.alloc(rows * 64).unwrap());
+    let from = Rows { ptr: x.ptr, stride };
+    selector::best(&gpu, from, n, rows, (1.0, 0.0), (ids.ptr, values.ptr)).unwrap();
+    let ids: Vec<u32> = gpu.read(ids.ptr, rows * selector::BEST).unwrap();
+    let values: Vec<f32> = gpu.read(values.ptr, rows * selector::BEST).unwrap();
+    for (r, row) in logits.chunks(stride).enumerate() {
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&a, &b| row[b].total_cmp(&row[a]).then(a.cmp(&b)));
+        for (i, &best) in order[..selector::BEST].iter().enumerate() {
+            let at = r * selector::BEST + i;
+            assert_eq!((ids[at] as usize, values[at]), (best, row[best]), "row {r}, place {i}");
+        }
+    }
 }

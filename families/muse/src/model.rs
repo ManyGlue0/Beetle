@@ -19,8 +19,9 @@ use crate::config::Config;
 
 /// In the norms after a block, unlike those before one.
 const AFTER_EPS: f32 = 1e-8;
-/// How long a pass takes without drafts, in units of what each adds.
+/// How long a pass takes without drafts, in units of what each adds, and the same with only what checking one adds.
 const PASS: f32 = 90.0;
+const CHECK: f32 = 10.0;
 
 pub struct Model {
     cfg: Config,
@@ -89,7 +90,7 @@ impl Network for Model {
     }
 
     fn drafter_shape(_: &Header, cfg: &Config, options: &Options) -> Result<Option<DrafterShape>> {
-        let shape = |path: &PathBuf| dflash::shape(path, &cfg.shape(options.kv), options.kv, PASS);
+        let shape = |path: &PathBuf| dflash::shape(path, &cfg.shape(options.kv), options.kv, (PASS, CHECK));
         options.drafter.as_ref().map(shape).transpose()
     }
 

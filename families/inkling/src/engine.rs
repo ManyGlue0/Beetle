@@ -89,7 +89,9 @@ pub(crate) enum Work {
     Together(usize),
     /// The drafter takes in one of these tokens, of a stream.
     Remember { row: usize, stream: usize },
-    /// `k` guesses for a stream, and a pass over them and the token before.
+    /// `k` guesses for a stream, among so many tokens.
+    Guess { stream: usize, k: usize, vocabulary: usize },
+    /// A pass over `k` guesses and the token before.
     Drafted { stream: usize, k: usize },
     /// Only the first `n` tokens of that pass stay.
     Keep { stream: usize, n: usize },

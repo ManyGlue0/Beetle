@@ -4,7 +4,7 @@
 //!   of the mix. One more mix of the last token is what the Markov head knows of the context.
 //! * Guess: the last token and as many mask rows as there are guesses go through 3 layers that see each other and the
 //!   memory. The model's output matrix turns them into logits, and the Markov head goes from guess to guess and
-//!   corrects each one's logits for the token before.
+//!   corrects the logits of each one's best tokens for the token before.
 //!
 //! Follows `dflash.cpp` and `dspark.cpp` of llama.cpp.
 
@@ -12,7 +12,8 @@ use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
 use beetle_core::{Gguf, Header};
-use beetle_cuda::ops::Q8;
+use beetle_cuda::ops::{Q8, Rows};
+use beetle_cuda::selector::{BEST, best};
 use beetle_cuda::{DevBuf, Gpu, PerStream, args};
 
 use super::{BLOCK, Bench, Block, F32, Layer, MAX_DRAFT, RANK, Shape, Size};
@@ -42,10 +43,13 @@ pub struct DSpark {
     /// What the Markov head knows of the last token, and a copy.
     context: PerStream,
     context_copy: PerStream,
+    /// For each guess, what the token before it does not change of what the Markov head joins.
+    parts: DevBuf,
     joined: DevBuf,
     state: DevBuf,
-    markov: DevBuf,
-    corrected: DevBuf,
+    /// The best tokens for each guess without the Markov head (i32), and their logits.
+    ids: DevBuf,
+    values: DevBuf,
 }
 
 struct DLayer {
@@ -131,10 +135,11 @@ impl DSpark {
             after_bias: l.vector("markov_w2.bias", tokens)?,
             context: PerStream::new(gpu, streams, ROW)?,
             context_copy: PerStream::new(gpu, streams, ROW)?,
+            parts: f(MAX_DRAFT * JOINT)?,
             joined: f(JOINT)?,
             state: f(RANK)?,
-            markov: f(RANK)?,
-            corrected: f(c.n_vocab)?,
+            ids: f(MAX_DRAFT * BEST)?,
+            values: f(MAX_DRAFT * BEST)?,
         };
         Ok((drafter, shape))
     }
@@ -164,7 +169,7 @@ impl DSpark {
         gpu.launch("ink_ds_mix4", 1, 768, args)
     }
 
-    pub fn guess(&self, on: &Bench, b: &Block, k: usize) -> Result<()> {
+    pub fn guess(&self, on: &Bench, b: &Block, k: usize, chances: u64) -> Result<()> {
         let (gpu, c, t) = (on.gpu, on.cfg, k + 1);
         embed(gpu, c, on.weights, b.tokens.ptr, 1, b.x.ptr)?;
         gpu.copy(b.x.at(ROW), self.masks.ptr, k * ROW)?;
@@ -183,21 +188,23 @@ impl DSpark {
             add()?;
         }
         b.head(on, &self.norm, t)?;
-        let (state, joined, markov) = (self.state.ptr, self.joined.ptr, self.markov.ptr);
-        for i in 1..=k {
-            let first = i32::from(i == 1);
-            let (token, row) = (b.tokens.at((i - 1) * 4), b.last.at(i * ROW));
-            let args = args![
-                state, first, self.before.ptr, token, row, self.context.of(on.stream), self.joint.ptr,
-                self.joint_bias.ptr, joined,
-            ];
+        let (stride, tokens, joint) = (c.n_vocab, on.vocabulary, self.joint.ptr);
+        let logits = Rows { ptr: b.logits.at(stride * F32), stride };
+        let args = args![logits.ptr, stride as i32, self.after_bias.ptr, tokens as i32];
+        gpu.launch("ink_ds_add_bias", (tokens.div_ceil(256), k), 256, args)?;
+        best(gpu, logits, tokens, k, (1.0, 0.0), (self.ids.ptr, self.values.ptr))?;
+        let context = self.context.of(on.stream);
+        let args = args![b.last.at(ROW), context, joint, self.joint_bias.ptr, k as i32, self.parts.ptr];
+        gpu.launch("ink_ds_joint_rows", JOINT / 8, 256, args)?;
+        let (state, joined) = (self.state.ptr, self.joined.ptr);
+        for i in 0..k {
+            let (first, part) = (i32::from(i == 0), self.parts.at(i * JOINT * F32));
+            let args = args![state, first, self.before.ptr, b.tokens.at(i * 4), joint, part, joined];
             gpu.launch("ink_ds_joint", JOINT / 8, 256, args)?;
-            gpu.launch("ink_ds_rnn", 1, RANK, args![state, first, joined, markov])?;
-            let (logits, tokens) = (b.logits.at(i * c.n_vocab * F32), c.n_tokens as i32);
-            let (after, bias, corrected) = (self.after.ptr, self.after_bias.ptr, self.corrected.ptr);
-            let args = args![after, bias, markov, logits, b.shape.softcap, tokens, corrected];
-            gpu.launch("ink_ds_bias", c.n_tokens.div_ceil(8), 256, args)?;
-            on.sampler.greedy(gpu, corrected, c.n_tokens, b.tokens.at(i * 4), None)?;
+            let [ids, values] = [&self.ids, &self.values].map(|b| b.at(i * BEST * F32));
+            let (token, chance) = (b.tokens.at((i + 1) * 4), chances + (i * F32) as u64);
+            let args = args![state, first, joined, self.after.ptr, ids, values, b.shape.softcap, token, chance];
+            gpu.launch("ink_ds_pick", 1, 512, args)?;
         }
         Ok(())
     }

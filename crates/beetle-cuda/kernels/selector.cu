@@ -43,17 +43,31 @@ BT_KERNEL void bt_best(const float* __restrict__ logits, int stride, int V, floa
     int id[BEST];
 #pragma unroll
     for (int k = 0; k < BEST; ++k) v[k] = -INFINITY, id[k] = 0x7fffffff;
-    for (int i = threadIdx.x; i < V; i += blockDim.x) {
-        float cv = row[i];
-        if (!(cv > v[BEST - 1])) continue;
-        int ci = i;
+    constexpr int AT_ONCE = 8;  // loads on their way together
+    for (int i = threadIdx.x; i < V; i += AT_ONCE * blockDim.x) {
+        float next[AT_ONCE], most = -INFINITY;
 #pragma unroll
-        for (int k = 0; k < BEST; ++k) {
-            if (cv > v[k]) {
-                const float tv = v[k];
-                const int ti = id[k];
-                v[k] = cv, id[k] = ci;
-                cv = tv, ci = ti;
+        for (int u = 0; u < AT_ONCE; ++u) {
+            const int at = i + u * blockDim.x;
+            next[u] = __ldg(row + min(at, V - 1));
+            if (at >= V) next[u] = -INFINITY;
+        }
+#pragma unroll
+        for (int u = 0; u < AT_ONCE; ++u) most = fmaxf(most, next[u]);
+        if (!(most > v[BEST - 1])) continue;
+#pragma unroll
+        for (int u = 0; u < AT_ONCE; ++u) {
+            float cv = next[u];
+            if (!(cv > v[BEST - 1])) continue;
+            int ci = i + u * blockDim.x;
+#pragma unroll
+            for (int k = 0; k < BEST; ++k) {
+                if (cv > v[k]) {
+                    const float tv = v[k];
+                    const int ti = id[k];
+                    v[k] = cv, id[k] = ci;
+                    cv = tv, ci = ti;
+                }
             }
         }
     }
@@ -91,9 +105,10 @@ BT_KERNEL void bt_selector_gate(const __nv_bfloat16* __restrict__ W, const float
 
 // tok[0] is given. For p = 0 .. k - 1, tok[p + 1] is the candidate j of row p with the largest
 //   after[ids[p][j]] . (before[tok[p]] * gate[p]) + values[p][j]
-// (the first of equals). One block of 512 threads, a warp per candidate.
+// (the first of equals), and chances[p], unless null, its share of the softmax over the row's candidates. One block of 512 threads, a warp per candidate.
 BT_KERNEL void bt_select(const int* __restrict__ ids, const float* __restrict__ values, const float* __restrict__ gate,
-                         const __nv_bfloat16* __restrict__ before, const __nv_bfloat16* __restrict__ after, int* __restrict__ tok, int k) {
+                         const __nv_bfloat16* __restrict__ before, const __nv_bfloat16* __restrict__ after, int* __restrict__ tok, int k,
+                         float* __restrict__ chances) {
     __shared__ float cond[RANK], score[BEST];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     for (int p = 0; p < k; ++p) {
@@ -117,6 +132,11 @@ BT_KERNEL void bt_select(const int* __restrict__ ids, const float* __restrict__ 
             for (int j = 1; j < BEST; ++j)
                 if (score[j] > score[best]) best = j;
             tok[p + 1] = ids[p * BEST + best];
+            if (chances) {
+                float sum = 0.0f;
+                for (int j = 0; j < BEST; ++j) sum += expf(score[j] - score[best]);
+                chances[p] = 1.0f / sum;
+            }
         }
         __syncthreads();
     }

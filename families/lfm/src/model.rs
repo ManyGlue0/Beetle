@@ -18,8 +18,9 @@ use beetle_vision::{Scorer, Senses};
 use crate::chat::{Chat, IMAGE_TOKENS, SOUND_TOKENS, SPEECH};
 use crate::config::{Config, Mixer};
 
-/// How long a pass takes without drafts, in units of what each adds.
+/// How long a pass takes without drafts, in units of what each adds, and the same with only what checking one adds.
 const PASS: f32 = 80.0;
+const CHECK: f32 = 10.0;
 
 pub struct Model {
     cfg: Config,
@@ -136,7 +137,7 @@ impl Network for Model {
     }
 
     fn drafter_shape(_: &Header, cfg: &Config, options: &Options) -> Result<Option<DrafterShape>> {
-        let shape = |path: &PathBuf| dflash::shape(path, &cfg.shape(options.kv), options.kv, PASS);
+        let shape = |path: &PathBuf| dflash::shape(path, &cfg.shape(options.kv), options.kv, (PASS, CHECK));
         ensure!(options.drafter.is_none() || !cfg.both_ways(), "a model that only answers questions has no drafter");
         options.drafter.as_ref().map(shape).transpose()
     }

@@ -143,8 +143,8 @@ impl Config {
 }
 
 /// How the planner sees the drafter in a file. `pass`: how long a pass takes without drafts, in units of what each
-/// draft adds.
-pub fn shape(path: &Path, model: &Shape, kv: KvFormats, pass: f32) -> Result<DrafterShape> {
+/// draft adds, and the same with only what it takes to check a draft.
+pub fn shape(path: &Path, model: &Shape, kv: KvFormats, (pass, check): (f32, f32)) -> Result<DrafterShape> {
     let file = Header::read(path)?;
     let c = Config::from_gguf(&file, model).with_context(|| path.display().to_string())?;
     let kv_values = c.heads.kv * c.heads.size;
@@ -160,11 +160,11 @@ pub fn shape(path: &Path, model: &Shape, kv: KvFormats, pass: f32) -> Result<Dra
         single: false,
         most: c.block - 1,
         usual: c.block - 1,
-        // half a block costs as much as less
-        counts: if c.block < 16 { vec![c.block - 1] } else { vec![c.block / 2 - 1, c.block - 1] },
+        // half a block costs as much as less; those that are not worth checking are left out later
+        counts: if c.block < 16 || c.second { vec![c.block - 1] } else { vec![c.block / 2 - 1, c.block - 1] },
         pass,
-        // it makes them all at once and does not tell
-        check: 0.0,
+        // without a selector it does not tell how sure it is
+        check: if c.second { check } else { 0.0 },
     })
 }
 
@@ -342,19 +342,25 @@ impl DFlash {
         }
         p.norm(&self.norm, 0, t, After::Add)?;
         // the first row is the last token's own
-        Step { q8: q.at(c.width), t: n, ..p.step() }.product(&trunk.output, self.logits.ptr)?;
+        let (vocabulary, logits) = (e.vocabulary(stream), Rows { ptr: self.logits.ptr, stride: c.vocab });
+        let head = Step { q8: q.at(c.width), t: n, ..p.step() };
+        if vocabulary == c.vocab {
+            head.product(&trunk.output, logits.ptr)?;
+        } else {
+            ops::matmul(gpu, &trunk.output.rows(0, vocabulary), head.q8, logits, n, Some(head.parts))?;
+        }
         let Some(selector) = &self.selector else {
-            let logits = Rows { ptr: self.logits.ptr, stride: c.vocab };
-            return e.sampler().greedy_rows(gpu, logits, c.vocab, n, e.drafts_at(0));
+            return e.sampler().greedy_rows(gpu, logits, vocabulary, n, e.drafts_at(0));
         };
         gpu.copy(self.tokens.ptr, b.tokens.ptr, 4)?;
         let guesses = Guesses {
-            logits: Rows { ptr: self.logits.ptr, stride: c.vocab },
-            vocabulary: c.vocab,
+            logits,
+            vocabulary,
             scale: c.soften.scale,
             cap: c.soften.cap,
             hidden: b.x.at(c.width * F32),
             count: n,
+            chances: e.chance_at(0),
         };
         selector.choose(gpu, guesses, self.tokens.ptr)?;
         gpu.copy(e.drafts_at(0), self.tokens.at(4), n * 4)
@@ -385,6 +391,7 @@ impl<N: Network> Drafter<N> for DFlash {
         }
         e.gpu().write(self.b.tokens.ptr, &rows[rows.len() - 1..])?;
         e.gpu().write(self.b.position.ptr, &[e.read(stream).len() as i32])?;
-        e.run(Work::DraftBlock { stream, n }, || self.guess(e, stream, n))
+        let vocabulary = e.vocabulary(stream);
+        e.run(Work::DraftBlock { stream, n, vocabulary }, || self.guess(e, stream, n))
     }
 }

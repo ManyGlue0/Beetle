@@ -8,7 +8,7 @@
 use anyhow::{Context, Result, ensure};
 use beetle_core::sampling::sample_allowed;
 use beetle_cuda::DevBuf;
-use beetle_runtime::{Begun, Drafted, Input, Model, Row, Span};
+use beetle_runtime::{Begun, Drafted, Input, Model, Rarity, Row, Span};
 
 use crate::draft::MAX_DRAFT;
 use crate::engine::{Engine, Work};
@@ -26,6 +26,8 @@ pub struct Stream {
     copied: usize,
     /// What came of the guesses since the last time that was asked for.
     pub drafted: Drafted,
+    /// How common the last tokens are.
+    pub rarity: Rarity,
 }
 
 impl Engine {
@@ -154,7 +156,9 @@ impl Engine {
             }
         }
         for (i, (row, token)) in rows.iter().zip(chosen).enumerate() {
-            self.streams[row.stream].next = Some(token);
+            let stream = &mut self.streams[row.stream];
+            stream.rarity.add(token);
+            stream.next = Some(token);
             each(i, token);
         }
         Ok(())
@@ -217,7 +221,10 @@ impl Model for Engine {
             self.save(s)?;
         }
         let token = self.choose(s, row.sampling, row.allowed)?;
-        self.streams[s].next = Some(token);
+        let stream = &mut self.streams[s];
+        stream.rarity = Rarity::of(&stream.tokens, self.cfg.n_tokens);
+        stream.rarity.add(token);
+        stream.next = Some(token);
         Ok(Some(Begun { reused, token }))
     }
 
@@ -239,7 +246,9 @@ impl Model for Engine {
         let next = self.streams[row.stream].next.take().expect("checked above");
         self.step(row.stream, next)?;
         let token = self.choose(row.stream, row.sampling, row.allowed)?;
-        self.streams[row.stream].next = Some(token);
+        let stream = &mut self.streams[row.stream];
+        stream.rarity.add(token);
+        stream.next = Some(token);
         each(0, token);
         Ok(())
     }

@@ -38,20 +38,6 @@ kernel_args! {
         values: [u64; 4],
         scales: [u64; 4],
     }
-    /// A product with a Q8_0 matrix.
-    struct ProductQ8 {
-        weights: u64,
-        weight_scales: u64,
-        values: u64,
-        scales: u64,
-        out: u64,
-        rows: i32,
-    }
-    struct ProductsQ8 {
-        products: [ProductQ8; 4],
-        n: i32,
-        width: i32,
-    }
     /// A product with a matrix of any format.
     struct Product {
         weights: u64,
@@ -82,7 +68,6 @@ kernel_args! {
         products: [ProductQ8Rows; 4],
         n: i32,
         width: i32,
-        vectors: i32,
     }
     struct ProductsQ8Rows {
         products: [ProductQ8Rows; 4],

@@ -10,6 +10,7 @@ pub mod gated;
 mod host;
 pub mod kept;
 pub mod kv;
+pub mod landing;
 pub mod lora;
 mod memory;
 mod nvml;

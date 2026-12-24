@@ -221,7 +221,7 @@ impl DFlash2 {
         Ok(())
     }
 
-    pub fn guess(&self, on: &Bench, b: &Block, k: usize) -> Result<()> {
+    pub fn guess(&self, on: &Bench, b: &Block, k: usize, chances: u64) -> Result<()> {
         let (gpu, c, t) = (on.gpu, on.cfg, k + 1);
         gpu.copy(self.block.ptr, b.tokens.ptr, size_of::<i32>())?;
         embed(gpu, c, on.weights, self.block.ptr, t, b.x.ptr)?;
@@ -252,11 +252,12 @@ impl DFlash2 {
         // the first row is the last token's own
         let guesses = Guesses {
             logits: Rows { ptr: b.logits.at(c.n_vocab * F32), stride: c.n_vocab },
-            vocabulary: c.n_tokens,
+            vocabulary: on.vocabulary,
             scale: 1.0,
             cap: b.shape.softcap,
             hidden: b.last.at(ROW),
             count: k,
+            chances,
         };
         self.selector.choose(gpu, guesses, b.tokens.ptr)
     }

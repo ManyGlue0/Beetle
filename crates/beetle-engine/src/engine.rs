@@ -10,6 +10,7 @@ use anyhow::{Context, Result, ensure};
 use beetle_core::sampling::{Sampling, sample_allowed};
 use beetle_core::{Gguf, Header, Lora, Tokenizer};
 use beetle_cuda::kv::KvFormats;
+use beetle_cuda::landing::Landing;
 use beetle_cuda::sampler::Sampler;
 use beetle_cuda::{DevBuf, Gpu, Graph, Limits};
 use beetle_runtime::{ChatFormat, Free, ImageEncoder, ImageRows, Place, Placed, Plan, Readers};
@@ -17,7 +18,7 @@ use beetle_store::{Buffered, Profile};
 use beetle_vision::{Encoder, Home, Placeholders, Senses};
 
 use crate::SHORT;
-use crate::draft::{Drafting, Landing, PassRows};
+use crate::draft::{Drafting, PassRows};
 use crate::load::Loader;
 use crate::offload::{Homes, Offload, expert_names};
 use crate::network::{Config, DrafterShape, Network, Shape};
@@ -51,7 +52,7 @@ pub enum Work {
     /// Reading so many tokens of the last pass into the drafter's memory.
     DraftRead { stream: usize, rows: usize },
     /// So many guesses at once.
-    DraftBlock { stream: usize, n: usize },
+    DraftBlock { stream: usize, n: usize, vocabulary: usize },
     /// So many guesses among the first tokens of the vocabulary, one after the other.
     DraftChain { stream: usize, n: usize, vocabulary: usize },
     /// A pass over so many tokens of a stream that can be taken back.
@@ -180,7 +181,7 @@ impl<N: Network> Engine<N> {
         let drafting = head.map(|d| {
             let drafter = N::drafter(&loader, &cfg, options)?;
             let (slots, drafts) = (Slots::new(&gpu, &state, most)?, gpu.alloc(short * 4)?);
-            let landing = if d.check > 0.0 { Some(Landing::new(&gpu, short, d.check)?) } else { None };
+            let landing = if d.check > 0.0 { Some((Landing::new(&gpu, short)?, d.check)) } else { None };
             let counts = match options.drafts {
                 Some(_) => vec![most],
                 None if d.counts.is_empty() => (1..=most).collect(),
@@ -325,7 +326,7 @@ impl<N: Network> Engine<N> {
     /// Where the drafter writes how sure it is of draft `i` if those before it are right, as an f32; 0 if nobody asks.
     pub fn chance_at(&self, i: usize) -> u64 {
         let landing = self.drafting.as_ref().and_then(|d| d.landing.as_ref());
-        landing.map_or(0, |landing| landing.chances.at(i * 4))
+        landing.map_or(0, |(landing, _)| landing.chances.at(i * 4))
     }
 
     /// The tokens read of a stream.

@@ -4,9 +4,10 @@
 use std::path::Path;
 
 use anyhow::Result;
+use beetle_cuda::landing::Landing;
 use beetle_cuda::ops::Rows;
 use beetle_cuda::{DevBuf, Gpu, Param, args};
-use beetle_runtime::Row;
+use beetle_runtime::{Row, worth_checking};
 
 use crate::chunk::{Chunk, FEW, History};
 use crate::config::{Config, KV, WIDTH};
@@ -14,7 +15,13 @@ use crate::draft::{Bench, Drafter, MAX_DRAFT};
 use crate::engine::{Engine, Work};
 
 /// Tokens to guess, if nothing else is asked for.
-pub const DRAFTS: usize = 3;
+pub const DRAFTS: usize = MAX_DRAFT;
+
+/// How long the pass that checks guesses takes without any, in units of what each adds: with all experts in VRAM, and
+/// with some in RAM. In VRAM it is 4.6 on an RTX 3090, but the drafter is surer of its guesses than it should be, and
+/// chats were fastest with 2 to 3.
+const PASS: f32 = 2.5;
+const PASS_RAM: f32 = 1.5;
 
 const _: () = assert!(MAX_DRAFT < FEW);
 
@@ -24,6 +31,7 @@ pub(crate) struct Drafting {
     pub count: usize,
     /// The inputs of the convolutions in a pass with drafts.
     history: DevBuf,
+    landing: Landing,
 }
 
 /// Convolutions whose states move on together.
@@ -49,7 +57,8 @@ impl Drafting {
         streams: usize,
     ) -> Result<Self> {
         let drafter = Drafter::load(gpu, path, cfg, context, streams)?;
-        Ok(Self { drafter, count, history: gpu.alloc(history_bytes(cfg))? })
+        let landing = Landing::new(gpu, MAX_DRAFT)?;
+        Ok(Self { drafter, count, history: gpu.alloc(history_bytes(cfg))?, landing })
     }
 }
 
@@ -60,8 +69,9 @@ pub(crate) fn history_bytes(cfg: &Config) -> usize {
 
 impl Engine {
     fn bench(&self, stream: usize, first: u64) -> Bench<'_> {
-        let Self { gpu, cfg, weights, room, sampler, .. } = self;
-        Bench { gpu, cfg, weights, room, sampler, stream, first }
+        let Self { gpu, cfg, weights, room, .. } = self;
+        let vocabulary = self.streams[stream].rarity.vocabulary(cfg.n_tokens);
+        Bench { gpu, cfg, weights, room, stream, vocabulary, first }
     }
 
     /// Let the drafter, if there is one, take in `n` tokens that a pass has read, from its row `row` on. `first`:
@@ -95,19 +105,28 @@ impl Engine {
         drafting.count.min(left).min(row.most.saturating_sub(1))
     }
 
-    /// A pass over the next token of a stream and `k` guesses after it. `each` gets the tokens until it returns false.
+    /// A pass over the next token of a stream and those of `k` guesses after it that are likely enough. `each` gets the
+    /// tokens until it returns false.
     pub(crate) fn step_drafted(&mut self, row: &Row, k: usize, each: &mut dyn FnMut(u32) -> bool) -> Result<()> {
-        let (s, t) = (row.stream, k + 1);
+        let s = row.stream;
         self.leave_step();
         let next = self.streams[s].next.take().expect("no token to read");
         let first = self.streams[s].tokens.len();
-        let drafter = &self.drafting.as_ref().expect("no drafter").drafter;
+        let Drafting { drafter, landing, .. } = self.drafting.as_ref().expect("no drafter");
         self.gpu.write(self.room.first.ptr, &[0i32, first as i32, 0, 0])?;
         self.gpu.write(drafter.last_token(), &[next])?;
+        landing.clear();
+        let bench = self.bench(s, self.room.first.ptr);
+        self.run(Work::Guess { stream: s, k, vocabulary: bench.vocabulary }, || {
+            drafter.guess(&bench, k, landing.chances.ptr)?;
+            landing.land(&self.gpu, self.room.tokens.at(4), k)
+        })?;
+        let pass = if self.cpu_layers() > 0 { PASS_RAM } else { PASS };
+        let k = worth_checking(&landing.wait(&self.gpu, k)?, pass, 0);
+        let t = k + 1;
         let (n, stride) = (self.cfg.n_tokens, self.cfg.n_vocab);
         let (logits, best) = (&self.together.logits, &self.together.next);
         self.run(Work::Drafted { stream: s, k }, || {
-            drafter.guess(&self.bench(s, self.room.first.ptr), k)?;
             let pass = Chunk { history: Some(self.history()), ..self.pass(s, t, None) };
             pass.run()?;
             self.logits_after(&pass, logits.ptr)?;
@@ -134,6 +153,7 @@ impl Engine {
         let mut given = 0;
         for &token in drafts[..right].iter().chain([&after]) {
             given += 1;
+            stream.rarity.add(token);
             stream.next = Some(token);
             if !each(token) || given == row.most {
                 break;

@@ -1,7 +1,7 @@
 // Generic dense kernels for weight matrices in any supported format (codecs.cuh): the decode matvec, the prefill
 // GEMM and the token-embedding gather. fmt 0 = repacked Q8_0 (qs int8 [N][K] + d half [N][K/32], the tuned
 // layout), otherwise a ggml type id with the matrix in its GGUF block layout. Used when a layer's matrices are not
-// all Q8_0 (the all-Q8_0 case keeps ink_mv_q8q / ink_gemm_q8). Included after prefill_ops.cu.
+// all Q8_0 (the all-Q8_0 case keeps ink_mv_q8_1 / ink_gemm_q8). Included after prefill_ops.cu.
 #include "codecs.cuh"
 
 namespace qg {

@@ -189,7 +189,7 @@ impl Engine {
         // SAFETY: as above
         let landed = |i: usize| unsafe { landing.add(i).read_volatile() } as u32;
         let chances: Vec<f32> = (0..n).map(|i| f32::from_bits(landed(CHANCES + i))).collect();
-        let worth = worth_checking(&chances, PASS);
+        let worth = worth_checking(&chances, PASS, 1);
         self.queue_check(s, 1 + worth)?;
         Ok((0..worth).map(landed).collect())
     }

@@ -718,44 +718,6 @@ __device__ __forceinline__ void warp_quant32(float v, int8_t* q, float* d) {
     if ((threadIdx.x & 31) == 0) *d = s;
 }
 
-// Multi-segment Q8 matvec on int8 activations (dp4a).
-struct MVSegQ {
-    const int8_t* qs;
-    const __half* d;
-    const int8_t* xq;
-    const float* xd;
-    float* y;
-    int n;
-};
-struct MVQ4 {
-    MVSegQ s[4];
-    int nseg;
-    int K;
-};
-
-INK_EXTERN void ink_mv_q8q(MVQ4 a) {
-    int row = blockIdx.x * 8 + (threadIdx.x >> 5);
-    int seg = 0;
-    while (seg < a.nseg && row >= a.s[seg].n) { row -= a.s[seg].n; ++seg; }
-    if (seg >= a.nseg) return;
-    const MVSegQ& s = a.s[seg];
-    const int K = a.K, lane = threadIdx.x & 31;
-    const int8_t* qs = s.qs + (size_t)row * K;
-    const __half* d = s.d + (size_t)row * (K / 32);
-    float acc = 0.0f;
-    for (int c = lane; c < K / 16; c += 32) {
-        const int4 q = __ldg(reinterpret_cast<const int4*>(qs) + c);
-        const int4 x = *reinterpret_cast<const int4*>(s.xq + 16 * c);
-        int is = __dp4a(q.x, x.x, 0);
-        is = __dp4a(q.y, x.y, is);
-        is = __dp4a(q.z, x.z, is);
-        is = __dp4a(q.w, x.w, is);
-        acc = fmaf((float)is, __half2float(d[c >> 1]) * s.xd[c >> 1], acc);
-    }
-    acc = warp_sum(acc);
-    if (lane == 0) s.y[row] = acc;
-}
-
 // Depth attention (as ink_mix3) that can also emit the q8_1-quantized normalized outputs.
 struct MixArgsQ {
     MixArgs m;

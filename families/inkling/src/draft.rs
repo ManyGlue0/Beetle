@@ -11,10 +11,9 @@ use std::path::Path;
 
 use anyhow::{Result, ensure};
 use beetle_cuda::ops::{Q8, Q8Buf};
-use beetle_cuda::sampler::Sampler;
 use beetle_cuda::{DevBuf, Gpu, PerStream, args};
 
-use crate::chunk::{Room, Taps, products};
+use crate::chunk::{Room, Taps, products, products_of};
 use crate::config::{Config, HEAD, HEADS_KV, KV, WIDTH};
 use crate::decode::ROW;
 use crate::state::CHUNK;
@@ -38,8 +37,9 @@ pub struct Bench<'a> {
     pub weights: &'a Weights,
     /// Whose memory is borrowed, and whose tokens a guess goes to.
     pub room: &'a Room,
-    pub sampler: &'a Sampler,
     pub stream: usize,
+    /// How many of the first tokens to choose guesses among.
+    pub vocabulary: usize,
     /// The address of two i32, of which the second is the position of the first token.
     pub first: u64,
 }
@@ -149,12 +149,13 @@ impl Drafter {
     }
 
     /// Guess `k` tokens after `last_token`, which is at the position in `on` and which the model has not read. It and
-    /// the guesses become the tokens of the room, for the model to check. Can be recorded.
-    pub fn guess(&self, on: &Bench, k: usize) -> Result<()> {
+    /// the guesses become the tokens of the room, for the model to check. How likely each is, if those before it are
+    /// right, goes to `chances` (f32). Can be recorded.
+    pub fn guess(&self, on: &Bench, k: usize, chances: u64) -> Result<()> {
         ensure!((1..=MAX_DRAFT).contains(&k), "a draft has 1 to {MAX_DRAFT} tokens");
         match &self.kind {
-            Kind::DSpark(d) => d.guess(on, &self.block, k)?,
-            Kind::DFlash2(d) => d.guess(on, &self.block, k)?,
+            Kind::DSpark(d) => d.guess(on, &self.block, k, chances)?,
+            Kind::DFlash2(d) => d.guess(on, &self.block, k, chances)?,
         }
         on.gpu.copy(on.room.tokens.ptr, self.block.tokens.ptr, (k + 1) * size_of::<i32>())
     }
@@ -289,11 +290,13 @@ impl Block {
         products(on.gpu, t, &[(&l.down, self.hidden.q8(), self.out.ptr, WIDTH)], hidden)
     }
 
-    /// The model's logits for the block's `t` rows, before the soft cap.
+    /// The model's logits for the block's `t` rows but the first, which is the last token's own, before the soft cap.
     fn head(&self, on: &Bench, norm: &DevBuf, t: usize) -> Result<()> {
         let last = self.last_q8.q8();
         crate::chunk::normalize(on.gpu, on.cfg, t, &[(self.x.ptr, norm.ptr, self.last.ptr, last)])?;
-        products(on.gpu, t, &[(&on.weights.output, last, self.logits.ptr, on.cfg.n_vocab)], WIDTH)
+        let stride = on.cfg.n_vocab;
+        let to = self.logits.at(stride * F32);
+        products_of(on.gpu, t - 1, &[(&on.weights.output, on.vocabulary, last.at(WIDTH), to, stride)], WIDTH)
     }
 
     /// Normalize the block's stream for a layer.
