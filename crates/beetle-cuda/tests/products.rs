@@ -171,6 +171,50 @@ fn several_matrices_in_tiles_match_single_products() {
     }
 }
 
+/// Rows long enough for the kernels that a pass over a few tokens uses: alone, and with matrices of other formats.
+#[test]
+fn a_few_tokens_match_single_products() {
+    const K: usize = 1024;
+    let (gpu, most) = (Gpu::new(0, &[], Limits::default()).unwrap(), 8);
+    let x = gpu.upload(&noise(most * K, 1)).unwrap();
+    let q = Q8Buf::new(&gpu, most * K).unwrap();
+    q.q8().quantize(&gpu, x.ptr, most * K).unwrap();
+    let formats: Vec<u32> = QUANTIZED.iter().copied().chain([F32, F16, BF16]).collect();
+    let rows = |i: usize| [N, 33, 1, 64][i % 4];
+    let stride: usize = (0..formats.len()).map(rows).sum();
+    let load = |(i, &fmt): (usize, &u32)| {
+        Matrix::upload(&gpu, fmt, K, &codecs::random_rows(fmt, K, rows(i), fmt as u64)).unwrap()
+    };
+    let matrices: Vec<Matrix> = formats.iter().enumerate().map(load).collect();
+    let (y, one) = (gpu.alloc(most * stride * 4).unwrap(), gpu.alloc(N * 4).unwrap());
+    let single = |w: &Matrix, t: usize| -> Vec<f32> {
+        ops::matvec(&gpu, w, x.at(t * K * 4), q.q8().at(t * K), one.ptr, false).unwrap();
+        gpu.read(one.ptr, w.n).unwrap()
+    };
+    let mut start = 0;
+    let place = |w: &Matrix| {
+        start += w.n;
+        (**w, Rows { ptr: y.at((start - w.n) * 4), stride })
+    };
+    let products: Vec<(Weights, Rows)> = matrices.iter().map(place).collect();
+    let alone = products.iter().map(|p| vec![*p]).collect::<Vec<_>>();
+    for t in 2..=most {
+        for (what, launches) in [("alone", &alone), ("together", &vec![products.clone()])] {
+            gpu.write(y.ptr, &vec![f32::NAN; most * stride]).unwrap();
+            launches.iter().for_each(|all| ops::products(&gpu, all, x.ptr, q.q8(), t, None).unwrap());
+            let got: Vec<f32> = gpu.read(y.ptr, most * stride).unwrap();
+            for ((w, to), matrix) in products.iter().zip(&matrices) {
+                for i in 0..t {
+                    let first = (to.ptr - y.ptr) as usize / 4 + i * stride;
+                    let e = error(&got[first..first + w.n], &single(matrix, i));
+                    assert!(e < 1e-5, "format {}, token {i} of {t}, {what}: {e}", w.fmt);
+                }
+            }
+            assert!(got[t * stride..].iter().all(|v| v.is_nan()), "tokens past the last");
+        }
+    }
+}
+
 /// More than fit into one launch, with a format in between that has to go on its own.
 #[test]
 fn matrices_of_several_formats_match_one_at_a_time() {

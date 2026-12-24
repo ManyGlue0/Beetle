@@ -23,7 +23,7 @@ pub use decide::{Asked, Decisions, Reading, Scores, Slot};
 pub use family::{Engine, Family, ImageEncoder, Options};
 pub use image::{Cut, Filter, Image, ImageReader, ImageRows, Input, Parts, Placed, Prepared, Readers, Span};
 pub use model::{Begun, Drafted, Model, Row};
-pub use pace::Pace;
+pub use pace::{Pace, worth_checking};
 pub use plan::{Footprint, Free, Place, Plan, SPARE_RAM, Wishes};
 pub use rarity::Rarity;
 pub use sound::{Sound, SoundReader};

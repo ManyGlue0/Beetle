@@ -1,15 +1,28 @@
 // Choosing the next token: the argmax, and sampling by the rules of beetle-core's sampling.rs.
 #include "argmax.cuh"
 
-// Argmax, pass 1: block b writes the best (value, index) of its grid-strided slice of x[0..n) to pv[b], pi[b].
-BT_KERNEL void bt_argmax_part(const float* __restrict__ x, int n, float* __restrict__ pv, int* __restrict__ pi) {
-    float v = -INFINITY;
+// Argmax, pass 1: block b writes the best (value, index) of its grid-strided slice of x[0..n) to pv[b], pi[b], and when
+// ps is set the sum of exp(value - best) over the slice to ps[b].
+BT_KERNEL void bt_argmax_part(const float* __restrict__ x, int n, float* __restrict__ pv, int* __restrict__ pi, float* __restrict__ ps) {
+    float v = -INFINITY, sum = 0.0f;
     int i = 0x7fffffff;
-    for (int k = blockIdx.x * blockDim.x + threadIdx.x; k < n; k += gridDim.x * blockDim.x) amax_merge(v, i, x[k], k);
+    const int first = blockIdx.x * blockDim.x + threadIdx.x, step = gridDim.x * blockDim.x;
+    if (ps) {
+        for (int k = first; k < n; k += step) {
+            const float best = fmaxf(v, x[k]);
+            sum = sum * __expf(v - best) + __expf(x[k] - best);
+            amax_merge(v, i, x[k], k);
+        }
+    } else {
+        for (int k = first; k < n; k += step) amax_merge(v, i, x[k], k);
+    }
+    const float own = v;
     block_argmax(v, i);
+    if (ps) sum = block_sum(own == -INFINITY ? 0.0f : sum * __expf(own - v));
     if (threadIdx.x == 0) {
         pv[blockIdx.x] = v;
         pi[blockIdx.x] = i;
+        if (ps) ps[blockIdx.x] = sum;
     }
 }
 
@@ -32,13 +45,20 @@ BT_KERNEL void bt_argmax_rows(const float* __restrict__ x, int stride, int n, in
 }
 
 // Argmax, pass 2: one block over the m partial results; the index goes to out[0] (and out2[0] when set), and
-// *pos_inc (when set) moves on by one: the next step's token and position, already in place for greedy decoding.
+// *pos_inc (when set) moves on by one: the next step's token and position, already in place for greedy decoding. With
+// the sums of pass 1 in ps, *chance is the best one's probability at temperature 1.
 BT_KERNEL void bt_argmax_final(const float* __restrict__ pv, const int* __restrict__ pi, int m, int* __restrict__ out, int* __restrict__ out2,
-                               int* __restrict__ pos_inc) {
+                               int* __restrict__ pos_inc, const float* __restrict__ ps, float* __restrict__ chance) {
     float v = -INFINITY;
     int i = 0x7fffffff;
     for (int k = threadIdx.x; k < m; k += blockDim.x) amax_merge(v, i, pv[k], pi[k]);
     block_argmax(v, i);
+    if (chance) {
+        float sum = 0.0f;
+        for (int k = threadIdx.x; k < m; k += blockDim.x) sum += pv[k] == -INFINITY ? 0.0f : ps[k] * __expf(pv[k] - v);
+        sum = block_sum(sum);
+        if (threadIdx.x == 0) *chance = 1.0f / sum;
+    }
     if (threadIdx.x == 0) {
         out[0] = i;
         if (out2) out2[0] = i;

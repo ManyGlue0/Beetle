@@ -42,3 +42,51 @@ __device__ __forceinline__ float mvf_dot(const uint8_t* __restrict__ w, const fl
     }
     return acc;
 }
+
+// y[t][n] = W[n] . x[t] for a float W (F32 / BF16) and T <= 8 token rows of f32 x (rows ldx apart; y rows ldy
+// apart): WPR warps per weight row, each a WPR-th of K (a multiple of 128 WPR), 8 / WPR rows per block. The
+// weights are read once for all the rows (a short pass: speculative verify, draft rows), where the tensor-core
+// tile of bt_mm_fm would be mostly empty. blk: the block's number.
+template <int FM, int WPR>
+__device__ __forceinline__ void mv_ft(const uint8_t* __restrict__ W, int N, int K, const float* __restrict__ x, int ldx, float* __restrict__ y, int ldy,
+                                      int T, int blk) {
+    constexpr int ES = FM == 0 ? 4 : 2, RPB = 8 / WPR;
+    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31, row = blk * RPB + w / WPR, pw = w % WPR, kp = K / WPR;
+    float acc[8];
+#pragma unroll
+    for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
+    if (row < N) {
+        const uint8_t* r = W + ((size_t)row * K + (size_t)pw * kp) * ES;
+        const float* xr = x + pw * kp;
+#pragma unroll 4
+        for (int i = 4 * lane; i < kp; i += 128) {
+            float a, b, c, d;
+            if (FM == 0) {
+                const float4 v = *reinterpret_cast<const float4*>(r + 4 * (size_t)i);
+                a = v.x; b = v.y; c = v.z; d = v.w;
+            } else {
+                const uint2 v = *reinterpret_cast<const uint2*>(r + 2 * (size_t)i);
+                a = bf2f(v.x & 0xffff); b = bf2f(v.x >> 16); c = bf2f(v.y & 0xffff); d = bf2f(v.y >> 16);
+            }
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                if (t < T) {
+                    const float4 xv = *reinterpret_cast<const float4*>(xr + (size_t)t * ldx + i);
+                    acc[t] = fmaf(a, xv.x, fmaf(b, xv.y, fmaf(c, xv.z, fmaf(d, xv.w, acc[t]))));
+                }
+            }
+        }
+    }
+    __shared__ float part[8][8];
+#pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        const float v = warp_sum(acc[t]);
+        if (lane == 0) part[w][t] = v;
+    }
+    __syncthreads();
+    if (pw == 0 && lane < T && row < N) {
+        float v = 0.0f;
+        for (int k = 0; k < WPR; ++k) v += part[w + k][lane];
+        y[(size_t)lane * ldy + row] = v;
+    }
+}

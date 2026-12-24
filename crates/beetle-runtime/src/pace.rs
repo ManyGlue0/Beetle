@@ -54,9 +54,32 @@ impl Pace {
     }
 }
 
+/// How many of a pass's drafts to check, at least one, given the drafter's own `chances` for each if those before it
+/// are right. `pass`: as in `Pace::drafts`.
+pub fn worth_checking(chances: &[f32], pass: f32) -> usize {
+    let (mut best, mut choice) = (0.0, 1);
+    let (mut tokens, mut chance) = (1.0, 1.0);
+    for (i, right) in chances.iter().enumerate() {
+        chance *= right;
+        tokens += chance;
+        let speed = tokens / (pass + (i + 1) as f32);
+        if speed > best {
+            (best, choice) = (speed, i + 1);
+        }
+    }
+    choice
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drafts_that_are_likely_wrong_are_not_checked() {
+        assert_eq!(worth_checking(&[0.9, 0.9, 0.9], 5.0), 3);
+        assert_eq!(worth_checking(&[0.9, 0.2, 0.9], 5.0), 1);
+        assert_eq!(worth_checking(&[0.0, 0.0], 5.0), 1);
+    }
 
     #[test]
     fn as_many_drafts_as_pay() {

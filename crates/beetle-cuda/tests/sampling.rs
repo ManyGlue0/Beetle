@@ -140,6 +140,18 @@ fn greedy_takes_the_first_of_equal_logits_and_can_be_recorded() {
     step().unwrap();
     assert_eq!(gpu.read::<i32>(out.ptr, 3).unwrap(), [150_007, 150_007, 42]);
 
+    // with its probability, also when only some of the logits count
+    let chance = gpu.alloc(4).unwrap();
+    for n in [n, 1000, 7] {
+        let sum: f64 = logits[..n].iter().map(|&v| (v as f64).exp()).sum();
+        let best = logits[..n].iter().copied().fold(f32::MIN, f32::max) as f64;
+        sampler.greedy_sure(&gpu, x.ptr, n, out.ptr, None, chance.ptr).unwrap();
+        let got = gpu.read::<f32>(chance.ptr, 1).unwrap()[0] as f64;
+        assert!((got / (best.exp() / sum) - 1.0).abs() < 1e-4, "{got} among {n}");
+    }
+    step().unwrap();
+    gpu.write(out.at(8), &[42i32]).unwrap();
+
     // several rows at once, of which the second has its best values at its ends
     let mut rows = [logits.clone(), logits.clone()].concat();
     rows[n] = 9.5;

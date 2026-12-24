@@ -104,7 +104,7 @@ impl Model {
             ])?;
             return step.product(&w.out, b.y.ptr);
         }
-        let of = Conv { w: &w.conv, channels, kernel: c.conv, dilation: 1 };
+        let of = Conv { w: &w.conv, channels, kernel: c.conv, dilation: 1, normed: None };
         let conv_slots = slots.map(|(pieces, n)| (pieces[0].ptr, n));
         step.conv(Rows { ptr: rows, stride }, &of_conv.all, of, conv, conv_slots)?;
         gpu.launch("ms_delta_norm", (h, t), KEYS, args![conv, channels as i32, grams, KEY_EPS])?;

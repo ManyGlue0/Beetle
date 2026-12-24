@@ -2,7 +2,7 @@
 //! and the `Step` that a family launches it and attention through, with weights, state and scratch of its own.
 
 use anyhow::Result;
-use beetle_core::codecs::{self, Q8_0R};
+use beetle_core::codecs::Q8_0R;
 
 use crate::ops::{self, Matrix, Q8, Rows, Weights};
 use crate::{DevBuf, Gpu, PerStream, args};
@@ -112,6 +112,9 @@ pub struct Conv<'a> {
     pub channels: usize,
     pub kernel: usize,
     pub dilation: usize,
+    /// Heads of queries, and then as many of keys, that the output starts with and that are normalized, and the
+    /// epsilon.
+    pub normed: Option<(usize, f32)>,
 }
 
 impl Step<'_> {
@@ -151,31 +154,40 @@ impl Step<'_> {
             ops::matvecs(self.gpu, &products, x, self.q8)?;
             return self.change(all);
         }
-        let (float, quantized): (Vec<_>, Vec<_>) = all.iter().partition(|(w, _)| codecs::is_float(w.fmt));
-        let quantized: Vec<(Weights, Rows)> = quantized.into_iter().map(|(w, y)| (**w, y)).collect();
-        ops::matmuls(self.gpu, &quantized, self.q8, self.t, Some(self.parts))?;
-        float.into_iter().try_for_each(|(w, y)| {
-            ops::matmul_float(self.gpu, w, Rows { ptr: x, stride: w.k }, y, self.t, Some(self.parts))
-        })?;
+        let products: Vec<(Weights, Rows)> = all.iter().map(|&(w, y)| (**w, y)).collect();
+        ops::products(self.gpu, &products, x, self.q8, self.t, Some(self.parts))?;
         self.change(all)
     }
 
     /// The conv of the first values of the rows of `x`, and its state after them. `slots`: where the states after the
     /// first tokens go, and how many.
     pub fn conv(&self, x: Rows, state: &PerStream, conv: Conv, y: u64, slots: Option<(u64, i32)>) -> Result<()> {
+        let (heads, eps) = conv.normed.unwrap_or_default();
         let (c, k, dil) = (conv.channels as i32, conv.kernel as i32, conv.dilation as i32);
         let (w, blocks, stride) = (conv.w.ptr, conv.channels.div_ceil(256), x.stride as i32);
+        let norm = || match heads {
+            0 => Ok(()),
+            _ => self.gpu.launch("qw_l2norm_qk", (2 * heads, self.t), 128, args![y, c, heads as i32, eps]),
+        };
         if let Tokens::OfStreams(rows) = self.tokens {
-            return self.gpu.launch("qw_conv_rows", (blocks, self.t), 256, args![
+            self.gpu.launch("qw_conv_rows", (blocks, self.t), 256, args![
                 x.ptr, stride, state.all(), state.stride() as i32, w, y, c, c, k, dil, rows,
-            ]);
+            ])?;
+            return norm();
         }
         let state = state.of(self.stream());
+        if self.t <= ops::SHORT && conv.channels % 256 == 0 && heads % 2 == 0 {
+            let (slots, n) = slots.unwrap_or_default();
+            return self.gpu.launch("qw_conv_tokens", blocks, 256, args![
+                x.ptr, stride, state, w, y, c, c, k, dil, self.t as i32, slots, n, heads as i32, eps,
+            ]);
+        }
         self.gpu.launch("qw_conv", (blocks, self.t), 256, args![x.ptr, stride, state, w, y, c, c, k, dil])?;
         if let Some((slots, n)) = slots {
             self.gpu.launch("qw_conv_slots", blocks, 256, args![x.ptr, stride, state, slots, c, k, dil, n])?;
         }
-        self.gpu.launch("qw_conv_state", blocks, 256, args![x.ptr, stride, state, c, k, dil, self.t as i32])
+        self.gpu.launch("qw_conv_state", blocks, 256, args![x.ptr, stride, state, c, k, dil, self.t as i32])?;
+        norm()
     }
 
     /// A DeltaNet over the rows at `x`, whose quantized form is in `q8`; its output at `y`.
@@ -224,10 +236,10 @@ impl Step<'_> {
         } else {
             products.extend([(&w.qkv, m.qkvz), (&w.beta_alpha, m.beta_alpha)]);
             self.products(x, &products)?;
-            let conv = Conv { w: &w.conv, channels, kernel: shape.conv, dilation: 1 };
+            let normed = Some((shape.k_heads, eps));
+            let conv = Conv { w: &w.conv, channels, kernel: shape.conv, dilation: 1, normed };
             let rows = Rows { ptr: m.qkvz, stride: w.qkv.n };
             self.conv(rows, state.conv, conv, m.conv, state.slots.map(|((_, conv), n)| (conv, n)))?;
-            gpu.launch("qw_l2norm_qk", (2 * shape.k_heads, self.t), 128, args![m.conv, channels as i32, k_heads, eps])?;
             if let Tokens::OfStreams(rows) = self.tokens {
                 gpu.launch("qw_deltanet_rows", (shape.v_heads, 4, self.t), 128, args![
                     m.conv, channels as i32, m.beta_alpha, w.beta_alpha.n as i32, w.dt_bias.ptr, w.a.ptr,

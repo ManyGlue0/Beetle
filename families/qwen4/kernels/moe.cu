@@ -1,5 +1,6 @@
 // Routing and the MoE block's nonlinearity and sum. The experts' products are shared kernels.
 #include "activations.cuh"
+#include "group.cuh"
 #include "mvf.cuh"
 #include "route.cuh"
 
@@ -33,6 +34,35 @@ BT_KERNEL void __launch_bounds__(256) qw_router(const uint8_t* __restrict__ wt, 
     if (!last) return;
     if (threadIdx.x == 0) *done = 0;
     if (threadIdx.x < 32) moe_route_warp(y, ids, wts, n_expert, n_used);
+}
+
+// The same for T <= 8 tokens: rows of x K values apart, of y ld. WPR warps take a row of W, 8 / WPR rows a block, and
+// the first T K / 256 blocks quantize the activations. The last block to finish routes all tokens and groups their
+// experts (moe_group), so n_expert <= 256.
+BT_KERNEL void __launch_bounds__(256) qw_router_tokens(const uint8_t* __restrict__ wt, const float* __restrict__ x, float* __restrict__ y, int N, int K,
+                                                       int T, int8_t* __restrict__ xq, float* __restrict__ xd, int* __restrict__ ids,
+                                                       float* __restrict__ wts, int n_expert, int n_used, unsigned* __restrict__ done,
+                                                       int* __restrict__ ent, int4* __restrict__ tiles, int* __restrict__ n_tiles) {
+    constexpr int WPR = 4;
+    const int i = blockIdx.x * 256 + threadIdx.x, w = threadIdx.x >> 5;
+    if (i < T * K) {
+        const float v = x[i];
+        const float amax = warp_max(fabsf(v));
+        const float d = amax / 127.0f;
+        xq[i] = amax == 0.0f ? 0 : (int8_t)roundf(v / d);
+        if ((threadIdx.x & 31) == 0) xd[i >> 5] = d;
+    }
+    mv_ft<0, WPR>(wt, N, K, x, K, y, N, T, blockIdx.x);
+    __shared__ bool last;
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) last = atomicAdd(done, 1u) == gridDim.x - 1;
+    __syncthreads();
+    if (!last) return;
+    if (threadIdx.x == 0) *done = 0;
+    if (w < T) moe_route_warp(y + (size_t)w * N, ids + w * n_used, wts + w * n_used, n_expert, n_used);
+    __syncthreads();
+    moe_group<256>(ids, T * n_used, n_expert, 8, ent, tiles, n_tiles);
 }
 
 // The routing of T tokens: grid T, 32 threads; logits rows ld apart, ids / wts [T][n_used].

@@ -189,7 +189,7 @@ pub fn matvec_with(gpu: &Gpu, w: &Weights, q: Q8, y: u64, add: bool, threads: us
 /// Formats that `bt_mv_q_multi` and `bt_mv_mixed` have.
 const TOGETHER: [u32; 5] = [12, 13, 14, 23, Q8_0R];
 
-/// As in `bt_mv_mixed`.
+/// As in `bt_mv_mixed`, and in `bt_mv_mixed_T` with the values between two rows of `y`.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct MixedPart {
@@ -198,7 +198,7 @@ struct MixedPart {
     n: i32,
     fmt: i32,
     end: i32,
-    unused: i32,
+    stride: i32,
 }
 
 #[repr(C)]
@@ -233,7 +233,7 @@ fn matvecs_mixed(gpu: &Gpu, products: &[(Weights, u64)], x: u64, q: Q8) -> Resul
     let (mut parts, mut blocks) = (MixedParts::default(), 0);
     for (part, (w, y)) in parts.0.iter_mut().zip(products) {
         blocks += w.n.div_ceil(if codecs::is_float(w.fmt) { 8 } else { 256 / threads });
-        *part = MixedPart { w: w.ptr, y: *y, n: w.n as i32, fmt: w.fmt as i32, end: blocks as i32, unused: 0 };
+        *part = MixedPart { w: w.ptr, y: *y, n: w.n as i32, fmt: w.fmt as i32, end: blocks as i32, stride: 0 };
     }
     gpu.launch("bt_mv_mixed", blocks, 256, args![parts, x, q.values, q.scales, k as i32, threads as i32])
 }
@@ -369,10 +369,21 @@ impl GroupRoom {
     pub fn group(&self, gpu: &Gpu, ids: u64, t: usize, used: usize, n_experts: usize, width: usize) -> Result<Groups> {
         let n = t * used;
         ensure!(n <= self.most && n_experts <= 1024, "cannot group {n} uses of {n_experts} experts");
-        let &Self { entries, tiles, count, .. } = self;
+        let [entries, tiles, count] = self.parts();
         let args = args![ids, n as i32, n_experts as i32, width as i32, entries, tiles, count];
         gpu.launch("bt_moe_group", 1, 1024, args)?;
-        Ok(Groups { entries, tiles, count, width, most: (n.div_ceil(width) + n_experts).min(n), t })
+        Ok(self.grouped(t, used, n_experts, width))
+    }
+
+    /// What `group` returns, when another kernel does its work with `moe_group`.
+    pub fn grouped(&self, t: usize, used: usize, n_experts: usize, width: usize) -> Groups {
+        let ([entries, tiles, count], n) = (self.parts(), t * used);
+        Groups { entries, tiles, count, width, most: (n.div_ceil(width) + n_experts).min(n), t }
+    }
+
+    /// Where `moe_group` puts the entries, the tiles and their number.
+    pub fn parts(&self) -> [u64; 3] {
+        [self.entries, self.tiles, self.count]
     }
 }
 
@@ -434,9 +445,9 @@ fn has_matmul(w: &Weights) -> bool {
 /// an RTX 3090): the sooner, the less work it is to decode a format.
 fn shared_from(fmt: u32) -> usize {
     match fmt {
-        2 | 6 | 7 | 8 | 12 | 13 | 14 | 23 | 108 => 2,
+        18 | 21 => 3,
         10 | 11 => usize::MAX,
-        _ => 5,
+        _ => 2,
     }
 }
 
@@ -451,11 +462,10 @@ fn tiled_from(products: &[(Weights, Rows)], sms: usize) -> usize {
         return SHORT + 1;
     }
     match products[0].0.fmt {
-        12 | 13 | 23 => 2,
-        16 | 18 | 19 | 21 => 4,
-        17 | 22 | 29 | 42 => 5,
-        2 | 20 | 39 | 108 => 6,
-        6..=8 => 8,
+        23 => 4,
+        12 | 13 | 19 | 29 => 5,
+        8 | 17 | 22 | 108 => 6,
+        2 | 6 | 7 | 14 | 16 | 18 | 20 | 21 | 39 | 42 => 7,
         _ => SHORT + 1,
     }
 }
@@ -525,8 +535,8 @@ fn matmuls_alike(gpu: &Gpu, products: &[(Weights, Rows)], q: Q8, t: usize, scrat
     }
     products.iter().try_for_each(|(w, y)| {
         if t >= shared_from(w.fmt) && threads_per_row(gpu, w.n, w.k, 1) == 32 {
-            let args = args![w.ptr, w.n as i32, w.k as i32, q.values, q.scales, y.ptr, y.stride as i32, t as i32];
-            return gpu.launch(&format!("bt_mv_qr_{}", w.fmt), w.n.div_ceil(32), 256, args);
+            let args = args![w.ptr, w.n as i32, w.k as i32, q.values, q.scales, y.ptr, y.stride as i32];
+            return gpu.launch(&format!("bt_mv_qr_{}_{t}", w.fmt), w.n.div_ceil(32), 256, args);
         }
         short(gpu, w, w.n, q, *y, t, None)
     })
@@ -568,6 +578,48 @@ pub fn matmul_with(
     ])
 }
 
+/// Most tokens `bt_mv_mixed_T` takes: with more, it is faster to read every weight once per tile (measured on an RTX
+/// 3090).
+const MIXED: usize = 4;
+
+/// `matmuls` and `matmul_float` for matrices of any formats that read the same activations: `x`, and `q` for the
+/// quantized ones.
+pub fn products(
+    gpu: &Gpu,
+    all: &[(Weights, Rows)],
+    x: u64,
+    q: Q8,
+    t: usize,
+    scratch: Option<&DevBuf>,
+) -> Result<()> {
+    let k = all.first().map_or(0, |(w, _)| w.k);
+    let mixable = |w: &Weights| {
+        // the float kernel loads 16 bytes at a time
+        let float = matches!(w.fmt, codecs::F32 | codecs::BF16) && k % 128 == 0 && x % 16 == 0 && w.ptr % 16 == 0;
+        w.k == k && threads_per_row(gpu, w.n, k, 1) >= 32 && (TOGETHER.contains(&w.fmt) || float)
+    };
+    let (mixed, mut left): (Vec<_>, Vec<_>) = all.iter().partition(|(w, _)| mixable(w));
+    if (2..=MIXED).contains(&t) && mixed.len() > 1 {
+        mixed.chunks(8).try_for_each(|products| products_mixed(gpu, products, x, q, t))?;
+    } else {
+        left = all.to_vec();
+    }
+    let (float, quantized): (Vec<_>, Vec<_>) = left.into_iter().partition(|(w, _)| codecs::is_float(w.fmt));
+    matmuls(gpu, &quantized, q, t, scratch)?;
+    float.into_iter().try_for_each(|(w, y)| matmul_float(gpu, &w, Rows { ptr: x, stride: w.k }, y, t, scratch))
+}
+
+fn products_mixed(gpu: &Gpu, products: &[(Weights, Rows)], x: u64, q: Q8, t: usize) -> Result<()> {
+    let (mut parts, mut blocks) = (MixedParts::default(), 0);
+    for (part, (w, y)) in parts.0.iter_mut().zip(products) {
+        blocks += w.n.div_ceil(if codecs::is_float(w.fmt) { 8 } else { 32 });
+        let (n, fmt, end, stride) = (w.n as i32, w.fmt as i32, blocks as i32, y.stride as i32);
+        *part = MixedPart { w: w.ptr, y: y.ptr, n, fmt, end, stride };
+    }
+    let args = args![parts, x, q.values, q.scales, products[0].0.k as i32];
+    gpu.launch(&format!("bt_mv_mixed_{t}"), blocks, 256, args)
+}
+
 /// Every entry's product with its expert's `n` rows of the stacked `w`: entry e reads the activations of row
 /// e / `share` and writes row e of `y`. `share` is the number of experts a token uses when they all read the token's
 /// activations, 1 when every entry has its own.
@@ -601,7 +653,17 @@ fn short(
         w.ptr, n as i32, w.k as i32, q.values, q.scales, y.ptr, y.stride as i32, t as i32,
         entries, share as i32, tiles, count, threads as i32,
     ];
-    gpu.launch(&format!("bt_mv_qt_{}", w.fmt), ((n * threads).div_ceil(256), most), 256, args)
+    let rows = if groups.is_some() { expert_rows(threads) } else { 1 };
+    gpu.launch(&format!("bt_mv_qt_{}", w.fmt), ((n * threads).div_ceil(256 * rows), most), 256, args)
+}
+
+/// Rows of an expert that a thread takes when so many share each: as in `short.cu`.
+fn expert_rows(threads: usize) -> usize {
+    match threads {
+        16 => 4,
+        32 => 2,
+        _ => 1,
+    }
 }
 
 /// The shared expert of a batch: `t` tokens, their activations and where the products go.
@@ -643,7 +705,7 @@ pub fn matmul_experts_and_shared(
         w.ptr, ws.ptr, n as i32, w.k as i32, q.values, q.scales, y.ptr, y.stride as i32, t as i32,
         g.entries, share as i32, g.tiles, g.count, threads as i32, qs.values, qs.scales, ys.ptr, ys.stride as i32,
     ];
-    let grid = ((n * threads).div_ceil(256), g.most + 1);
+    let grid = ((n * threads).div_ceil(256 * expert_rows(threads)), g.most + 1);
     gpu.launch(&format!("bt_mv_qt_g2_{}_{}", w.fmt, ws.fmt), grid, 256, args)
 }
 

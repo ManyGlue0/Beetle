@@ -15,6 +15,8 @@ pub struct Sampler {
     /// Each block's best logit and its token.
     best: DevBuf,
     tokens: DevBuf,
+    /// The sum of its `exp(logit - best)`.
+    sums: DevBuf,
     /// For `check`, with the number of rows it has room for.
     checks: Option<(usize, DevBuf)>,
 }
@@ -25,6 +27,7 @@ impl Sampler {
             penalties: gpu.alloc(MAX_WINDOW * 8)?,
             best: gpu.alloc(BLOCKS * 4)?,
             tokens: gpu.alloc(BLOCKS * 4)?,
+            sums: gpu.alloc(BLOCKS * 4)?,
             checks: None,
         })
     }
@@ -32,9 +35,23 @@ impl Sampler {
     /// Write the best of the `n` logits at `logits`, as an i32, to `out`. With `next`, the addresses of the next step's
     /// token and position, the token goes there too and the position moves on by one. Can be recorded.
     pub fn greedy(&self, gpu: &Gpu, logits: u64, n: usize, out: u64, next: Option<(u64, u64)>) -> Result<()> {
-        gpu.launch("bt_argmax_part", BLOCKS, 256, args![logits, n as i32, self.best.ptr, self.tokens.ptr])?;
+        self.greedy_sure(gpu, logits, n, out, next, 0)
+    }
+
+    /// The same, with the token's probability at temperature 1, as an f32, to `chance` unless that is 0.
+    pub fn greedy_sure(
+        &self,
+        gpu: &Gpu,
+        logits: u64,
+        n: usize,
+        out: u64,
+        next: Option<(u64, u64)>,
+        chance: u64,
+    ) -> Result<()> {
+        let sums = if chance == 0 { 0 } else { self.sums.ptr };
+        gpu.launch("bt_argmax_part", BLOCKS, 256, args![logits, n as i32, self.best.ptr, self.tokens.ptr, sums])?;
         let (token, position) = next.unwrap_or_default();
-        let args = args![self.best.ptr, self.tokens.ptr, BLOCKS as i32, out, token, position];
+        let args = args![self.best.ptr, self.tokens.ptr, BLOCKS as i32, out, token, position, sums, chance];
         gpu.launch("bt_argmax_final", 1, 128, args)
     }
 

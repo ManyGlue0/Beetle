@@ -29,7 +29,8 @@ BT_KERNEL void qw_add_i32(const int* __restrict__ src, int add, int* __restrict_
 }
 
 // After the drafts: the tokens of the pass that checks them, tok[0..n] = {tok[t - 1], drafts[0..n)}, and the drafts to
-// pinned memory, host[0..n), then host[15] = 1 for the waiting CPU.
+// pinned memory, host[0..n), their chances to host[7..7 + n), then host[15] = 1 for the waiting CPU. drafts: [8] and
+// then the chances.
 BT_KERNEL void qw_draft_tokens(int* __restrict__ tok, int t, const int* __restrict__ drafts, int n, int* __restrict__ host) {
     if (threadIdx.x == 0) {
         tok[0] = tok[t - 1];
@@ -37,6 +38,7 @@ BT_KERNEL void qw_draft_tokens(int* __restrict__ tok, int t, const int* __restri
             const int d = drafts[i];
             tok[1 + i] = d;
             ((volatile int*)host)[i] = d;
+            ((volatile int*)host)[7 + i] = drafts[8 + i];
         }
         __threadfence_system();
         ((volatile int*)host)[15] = 1;

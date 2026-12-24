@@ -2,8 +2,7 @@
 //! are what it would have chosen itself stay, so drafts change the speed and not the text (but for rounding: a pass
 //! over several tokens can add up in another order than single steps, like the chunks of a prompt).
 //!
-//! The drafts are chained on the GPU, and the start of the pass that checks them is queued right behind, before the CPU
-//! knows them: it needs them only for the engram.
+//! The drafts are chained on the GPU. Those that the head itself is not sure of are not worth checking.
 
 use std::sync::atomic::{Ordering, fence};
 use std::time::{Duration, Instant};
@@ -12,20 +11,25 @@ use anyhow::{Result, ensure};
 use beetle_core::sampling::sample_allowed;
 use beetle_cuda::ops::Rows;
 use beetle_cuda::{DevBuf, Gpu, HostBuf, args};
-use beetle_runtime::Row;
+use beetle_runtime::{Row, worth_checking};
 
 use crate::config::Config;
 use crate::engine::{Engine, Work};
 use crate::pass::{Pass, Tokens};
 use crate::state::{LayerState, Slots, State};
 
-/// The values the GPU leaves for the CPU: the drafts, and a flag after them.
+/// The values the GPU leaves for the CPU: the drafts, their chances from `CHANCES` on, and a flag at the end.
 const LANDING: usize = 16;
+const CHANCES: usize = 7;
+
+/// How long a pass takes without drafts, in units of what each draft adds (measured on an RTX 3090).
+const PASS: f32 = 4.0;
 
 pub struct Drafting {
     /// Drafts per pass.
     pub count: usize,
     slots: Slots,
+    /// The drafts, and from the eighth value on their chances.
     drafts: DevBuf,
     logits: DevBuf,
     /// The head's ring of indexer keys while it runs over its own drafts.
@@ -124,7 +128,8 @@ impl Engine {
     }
 
     /// Guess the tokens after `rows`, the last ones given: all but the last have been read, by the last pass, and the
-    /// residuals of that pass belong to them. Then start the pass over the last one and the guesses.
+    /// residuals of that pass belong to them. Then start the pass over the last one and the guesses worth it, and
+    /// return those.
     fn draft(&self, s: usize, rows: &[u32]) -> Result<Vec<u32>> {
         let (b, one, gpu) = (&self.short.scratch, &self.single, &self.gpu);
         let d = self.drafting.as_ref().expect("no drafting head");
@@ -141,7 +146,8 @@ impl Engine {
         let choose = |pass: Pass, i: usize, position: u64| {
             pass.head_logits(head, vocabulary, d.logits.ptr)?;
             let input = Some((one.tokens.ptr, position));
-            self.sampler.greedy(gpu, d.logits.ptr, vocabulary, d.drafts.at(i * 4), input)
+            let [draft, chance] = [i, 8 + i].map(|i| d.drafts.at(i * 4));
+            self.sampler.greedy_sure(gpu, d.logits.ptr, vocabulary, draft, input, chance)
         };
         self.run(Work::Draft { stream: s, rows: t, vocabulary }, || {
             let pass = self.next_tokens(b, s, t, None);
@@ -170,7 +176,6 @@ impl Engine {
             gpu.copy(residual, self.residuals().at((t - 1) * size), size)
         })?;
 
-        self.queue_check(s, n + 1)?;
         let start = Instant::now();
         // SAFETY: as above; the GPU sets the flag after the drafts
         while unsafe { landing.add(LANDING - 1).read_volatile() } == 0 {
@@ -181,7 +186,12 @@ impl Engine {
             }
         }
         fence(Ordering::Acquire);
-        Ok((0..n).map(|i| unsafe { landing.add(i).read_volatile() } as u32).collect())
+        // SAFETY: as above
+        let landed = |i: usize| unsafe { landing.add(i).read_volatile() } as u32;
+        let chances: Vec<f32> = (0..n).map(|i| f32::from_bits(landed(CHANCES + i))).collect();
+        let worth = worth_checking(&chances, PASS);
+        self.queue_check(s, 1 + worth)?;
+        Ok((0..worth).map(landed).collect())
     }
 
     /// Start the pass over the `t` tokens in the scratch, the next ones of a stream.

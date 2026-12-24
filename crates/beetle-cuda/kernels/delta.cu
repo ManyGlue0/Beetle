@@ -38,6 +38,42 @@ BT_KERNEL void __launch_bounds__(128) qw_l2norm_qk(float* __restrict__ conv, int
     p[threadIdx.x] = v / sqrtf(ss + eps) * ((int)blockIdx.x < nk ? rsqrtf(128.0f) : 1.0f);
 }
 
+// qw_conv, qw_conv_slots with ns > 0, qw_conv_state and with nk > 0 qw_l2norm_qk in one, for T <= 8 tokens. Grid C / 256,
+// 256 threads, one per channel.
+BT_KERNEL void __launch_bounds__(256) qw_conv_tokens(const float* __restrict__ in, int ld_in, float* __restrict__ state, const float* __restrict__ w,
+                                                     float* __restrict__ out, int ld_out, int C, int K, int dil, int T, float* __restrict__ slots,
+                                                     int ns, int nk, float eps) {
+    const int c = blockIdx.x * 256 + threadIdx.x, hist = (K - 1) * dil, warp = threadIdx.x >> 5;
+    const bool normed = (int)blockIdx.x < nk;  // two heads of 128 to a block, first the queries and then the keys
+    float y[8] = {};
+    if (c < C) {
+        // input t of the channel, t >= -hist
+        const auto input = [&](int t) { return t >= 0 ? in[(size_t)t * ld_in + c] : state[(size_t)(hist + t) * C + c]; };
+        for (int t = 0; t < T; ++t) {
+            float acc = w[c * K + K - 1] * input(t);
+            for (int k = 0; k < K - 1; ++k) acc += w[c * K + k] * input(t - (K - 1 - k) * dil);
+            y[t] = siluf(acc);
+            if (!normed) out[(size_t)t * ld_out + c] = y[t];
+        }
+        for (int t = 0; t < ns; ++t)
+            for (int j = 0; j < hist; ++j) slots[((size_t)t * hist + j) * C + c] = input(t + 1 - hist + j);
+        // from the inputs, or from the old state (index T + j > j, not yet overwritten)
+        for (int j = 0; j < hist; ++j) state[(size_t)j * C + c] = input(T - hist + j);
+    }
+    if (!normed) return;
+    __shared__ float part[8][8];
+    for (int t = 0; t < T; ++t) {
+        const float v = warp_sum(y[t] * y[t]);
+        if ((threadIdx.x & 31) == 0) part[t][warp] = v;
+    }
+    __syncthreads();
+    const int first = warp & 4;
+    for (int t = 0; t < T; ++t) {
+        const float ss = part[t][first] + part[t][first + 1] + part[t][first + 2] + part[t][first + 3];
+        out[(size_t)t * ld_out + c] = y[t] / sqrtf(ss + eps) * (2 * (int)blockIdx.x < nk ? rsqrtf(128.0f) : 1.0f);
+    }
+}
+
 // The recurrence of qw_deltanet over T tokens (q, k already normalized by qw_l2norm_qk): grid (nv, 4), 128
 // threads, the block's 128 x 32 slice of the state in registers throughout. conv [T][ldc], ba [T][ldba] =
 // [beta (nv) | alpha (nv)], o [T][nv 128]. Two barriers per token: q / k of the next token are staged in the other

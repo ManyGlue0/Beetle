@@ -71,6 +71,40 @@ fn causal_conv_in_chunks() {
     assert!(read(&gpu, &state) == all[t * c..]);
 }
 
+/// The kernel for a few tokens against those for a chunk: the output, the state and the states after each token.
+#[test]
+fn conv_of_a_few_tokens() {
+    let gpu = gpu();
+    // two blocks of queries, two of keys and one more
+    let (c, k, heads, eps) = (5 * 256usize, 4usize, 4usize, 1e-6f32);
+    for (dilation, t) in [(1usize, 1usize), (1, 3), (2, 8), (5, 4)] {
+        let history = (k - 1) * dilation;
+        let (x, w) = (gpu.upload(&noise(t * c, 1)).unwrap(), gpu.upload(&noise(c * k, 2)).unwrap());
+        let run = |few: bool| {
+            let state = gpu.upload(&noise(history * c, 3)).unwrap();
+            let [y, slots] = [t, t * history].map(|rows| gpu.upload(&vec![0f32; rows * c]).unwrap());
+            let (ci, ki, di, ti, blocks, n) = (c as i32, k as i32, dilation as i32, t as i32, c / 256, t as i32 - 1);
+            if few {
+                let args = args![
+                    x.ptr, ci, state.ptr, w.ptr, y.ptr, ci, ci, ki, di, ti, slots.ptr, n, heads as i32, eps,
+                ];
+                gpu.launch("qw_conv_tokens", blocks, 256, args).unwrap();
+            } else {
+                let args = args![x.ptr, ci, state.ptr, w.ptr, y.ptr, ci, ci, ki, di];
+                gpu.launch("qw_conv", (blocks, t), 256, args).unwrap();
+                let args = args![x.ptr, ci, state.ptr, slots.ptr, ci, ki, di, n];
+                gpu.launch("qw_conv_slots", blocks, 256, args).unwrap();
+                gpu.launch("qw_conv_state", blocks, 256, args![x.ptr, ci, state.ptr, ci, ki, di, ti]).unwrap();
+                gpu.launch("qw_l2norm_qk", (2 * heads, t), 128, args![y.ptr, ci, heads as i32, eps]).unwrap();
+            }
+            [y, state, slots].map(|buf| read(&gpu, &buf))
+        };
+        let (got, want) = (run(true), run(false));
+        close("output", &got[0], &want[0], 1e-6);
+        assert!(got[1..] == want[1..], "states after {t} tokens, dilation {dilation}");
+    }
+}
+
 /// The recurrence, for one token and for a chunk.
 #[test]
 fn delta_net() {

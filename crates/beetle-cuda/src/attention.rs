@@ -7,7 +7,7 @@ use beetle_core::codecs;
 
 use crate::gated::{Step, Tokens};
 use crate::kv::KvFormats;
-use crate::ops::Matrix;
+use crate::ops::{self, Matrix};
 use crate::{DevBuf, Gpu, PerStream, args};
 
 pub struct Attention {
@@ -412,9 +412,15 @@ impl Step<'_> {
     }
 }
 
-/// Chunks that the cells are split into per KV head, for `tokens` at once: for one, two blocks per SM.
+/// Chunks that the cells are split into per KV head, for `tokens` at once: two blocks per SM for one token, or for
+/// three of a few.
 pub fn chunks(gpu: &Gpu, kv: usize, tokens: usize) -> usize {
-    if tokens == 1 { (2 * gpu.info.sm_count / kv).clamp(1, MOST_CHUNKS) } else { 8 }
+    let blocks = 2 * gpu.info.sm_count;
+    match tokens {
+        1 => (blocks / kv).clamp(1, MOST_CHUNKS),
+        2..=ops::SHORT => (blocks / (3 * kv)).clamp(8, MOST_CHUNKS),
+        _ => 8,
+    }
 }
 
 /// The most there can be.

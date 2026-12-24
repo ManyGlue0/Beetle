@@ -17,12 +17,17 @@ use beetle_runtime::ImageRows;
 use beetle_store::Buffered;
 
 use crate::config::Config;
+use crate::engine::SHORT;
 use crate::offload::{CPU_TOKENS, Offload};
 use crate::state::{HeadScratch, LayerState, SCORE_ROWS, Scratch, Slots, State, max_cells};
 use crate::weights::{Attention, EngramWeights, Head, Layer, Mix, Mixer, Moe, Weights};
 
 /// Formats that have the fused mix kernels.
 const FUSED: [u32; 6] = [8, 12, 13, 14, 23, Q8_0R];
+
+/// Tokens to a block of `qw_hc_down` and `qw_hc_up`, and rows of the matrix to one of the latter, as in `mix.cu`.
+const MIXED: usize = 4;
+const UP_ROWS: usize = 128;
 
 /// The block output that is not in the streams yet.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -219,8 +224,8 @@ impl Pass<'_> {
             }
             _ => unreachable!("layer {l} has the state of another kind of layer"),
         }
-        // the router quantizes for itself when decoding
-        self.mix(&layer.mix_moe, 0, self.t, Pending::Output, !self.single())?;
+        // the router quantizes for itself in a pass over a few tokens
+        self.mix(&layer.mix_moe, 0, self.t, Pending::Output, !self.routes_at_once(&layer.moe))?;
         self.moe(l, &layer.moe)
     }
 
@@ -270,7 +275,8 @@ impl Pass<'_> {
 
         // few tokens: spread each over several blocks
         let few = n * slabs < 2 * gpu.info.sm_count;
-        let fused = c.hc_rank == 256 && 32 % hc == 0 && FUSED.contains(&m.down.fmt) && FUSED.contains(&m.up.fmt);
+        let formats = [&m.down, &m.up].iter().all(|w| FUSED.contains(&w.fmt));
+        let fused = c.hc_rank == 256 && [1, 2, 4].contains(&hc) && formats;
         if few && fused {
             gpu.launch("qw_hc_norm", (hc, slabs, n), 256, args![
                 h, y, inject, experts, shares, shared, router, (c.n_expert + 1) as i32, c.n_expert as i32, used as i32,
@@ -278,15 +284,16 @@ impl Pass<'_> {
             ])?;
             // the same number of threads for any number of tokens, so that a token's sums do not depend on the others
             let threads = ops::threads_per_row(gpu, m.down.n, m.down.k, 1).clamp(32, 64);
-            gpu.launch(&format!("qw_hc_down_{}", m.down.fmt), ((m.down.n * threads).div_ceil(256), n), 256, args![
+            let (blocks, tokens) = ((m.down.n * threads).div_ceil(256), n.div_ceil(MIXED));
+            gpu.launch(&format!("qw_hc_down_{}", m.down.fmt), (blocks, tokens), 256, args![
                 q.values, q.scales, m.down.ptr, m.down.n as i32, d as i32, c.hc_rank as i32, hc as i32, b.low.ptr,
-                inject_out, threads as i32, b.parts.ptr, slabs as i32, c.rms_eps,
+                inject_out, threads as i32, b.parts.ptr, slabs as i32, c.rms_eps, n as i32,
             ])?;
-            gpu.launch(&format!("qw_hc_up_{}", m.up.fmt), (d / (32 / hc), n), 256, args![
-                b.low.ptr, m.up.ptr, h, m.norm.ptr, b.parts.ptr, slabs as i32, c.rms_eps, b.gate.ptr, b.x.ptr,
-                hc as i32, d as i32, c.hc_rank as i32,
-            ])?;
-            return if quantize { q.quantize(gpu, b.x.ptr, n * d) } else { Ok(()) };
+            let (xq, xd) = if quantize { (q.values, q.scales) } else { (0, 0) };
+            return gpu.launch(&format!("qw_hc_up_{}", m.up.fmt), (d * hc / UP_ROWS, tokens), 256, args![
+                b.low.ptr, m.up.ptr, h, m.norm.ptr, b.parts.ptr, slabs as i32, c.rms_eps, b.x.ptr, xq, xd, hc as i32,
+                d as i32, c.hc_rank as i32, n as i32,
+            ]);
         }
         if few {
             gpu.launch("qw_hc_norm_1", (slabs, n), 256, args![
@@ -448,14 +455,28 @@ impl Pass<'_> {
 
     // ---- experts
 
+    /// Whether one kernel takes the tokens to their experts, from the activations to the groups.
+    fn routes_at_once(&self, w: &Moe) -> bool {
+        let fits = w.router.fmt == codecs::F32 && self.cfg.n_embd % 512 == 0 && self.cfg.n_expert <= 256;
+        self.single() || (self.t <= SHORT && fits)
+    }
+
     fn moe(&self, l: usize, w: &Moe) -> Result<()> {
         let (b, c, gpu, t, q) = (self.b, self.cfg, self.gpu, self.t, self.b.q8.q8());
         let (d, ff, used) = (c.n_embd, c.n_ff_exp, c.n_expert_used);
         let (n_expert, router) = (c.n_expert as i32, &w.router);
+        let few = !self.single() && self.routes_at_once(w);
         if self.single() {
             gpu.launch("qw_router", router.n.div_ceil(4).max(d.div_ceil(256)), 256, args![
                 router.ptr, b.x.ptr, b.router.ptr, router.n as i32, d as i32, q.values, q.scales, b.ids.ptr,
                 b.shares.ptr, n_expert, used as i32, b.router_done.ptr,
+            ])?;
+        } else if few {
+            let blocks = router.n.div_ceil(2).max((t * d).div_ceil(256));
+            let [entries, tiles, count] = b.groups.parts();
+            gpu.launch("qw_router_tokens", blocks, 256, args![
+                router.ptr, b.x.ptr, b.router.ptr, router.n as i32, d as i32, t as i32, q.values, q.scales, b.ids.ptr,
+                b.shares.ptr, n_expert, used as i32, b.router_done.ptr, entries, tiles, count,
             ])?;
         } else {
             self.products(b.x.ptr, &[(router, b.router.ptr)])?;
@@ -478,6 +499,8 @@ impl Pass<'_> {
         }
         let groups = if self.single() {
             None
+        } else if few {
+            Some(b.groups.grouped(t, used, c.n_expert, SHORT))
         } else {
             // about as many as an average expert has, so that most take one tile without tiles of mostly padding
             let width = match t * used / c.n_expert {
@@ -554,7 +577,7 @@ impl Pass<'_> {
         gpu.launch("qw_engram_value", n.div_ceil(256), 256, args)?;
         norm(m.gated, &w.norm_conv, m.conv_in)?;
         let slots = self.slots().map(|(slots, n)| (slots.engram(), n));
-        let conv = Conv { w: &w.conv, channels: c.hc_dim(), kernel: e.conv_kernel, dilation: e.ngram };
+        let conv = Conv { w: &w.conv, channels: c.hc_dim(), kernel: e.conv_kernel, dilation: e.ngram, normed: None };
         self.step().conv(Rows { ptr: m.conv_in, stride: c.hc_dim() }, state, conv, m.conv_out, slots)?;
         gpu.launch("qw_add2", n.div_ceil(256), 256, args![b.h.ptr, m.gated, m.conv_out, n as i32])
     }
