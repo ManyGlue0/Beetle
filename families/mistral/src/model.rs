@@ -20,7 +20,9 @@ const F32: usize = size_of::<f32>();
 /// Most tokens to draft per pass, if nothing else is said.
 const DRAFTS: usize = 3;
 /// How long a pass takes without drafts, in units of what each draft adds.
-const PASS: f32 = 4.0;
+const PASS: f32 = 3.0;
+/// The same with what it takes to check a draft that is there.
+const CHECK: f32 = 4.0;
 
 pub struct Model {
     pub(crate) cfg: Config,
@@ -75,6 +77,7 @@ impl Network for Model {
             most: SHORT - 1,
             usual: DRAFTS,
             pass: PASS,
+            check: CHECK,
             ..DrafterShape::default()
         }))
     }

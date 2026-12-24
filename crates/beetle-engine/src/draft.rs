@@ -2,14 +2,18 @@
 //! that are what it would have chosen itself stay, so drafts change the speed and not the text (but for rounding: a
 //! pass over several tokens can add up in another order than single steps, like the chunks of a prompt).
 //!
-//! How many there are depends on how the last ones went. They are made on the GPU, and the pass that checks them is
-//! queued right behind, so the CPU sees them only when it reads the outcome.
+//! How many there are depends on how the last ones went. They are made on the GPU. If the drafter tells how sure it is
+//! of them, the CPU leaves out those that are not worth checking; otherwise the pass over all of them is queued right
+//! behind, and the CPU sees them only when it reads the outcome.
+
+use std::sync::atomic::{Ordering, fence};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
 use beetle_core::sampling::sample_allowed;
-use beetle_cuda::DevBuf;
 use beetle_cuda::ops::Rows;
-use beetle_runtime::Row;
+use beetle_cuda::{DevBuf, Gpu, HostBuf, args};
+use beetle_runtime::{Row, worth_checking};
 
 use crate::engine::{Engine, Work};
 use crate::network::Network;
@@ -59,6 +63,49 @@ pub struct Drafting<N: Network> {
     pub pass: f32,
     pub slots: Slots,
     pub drafts: DevBuf,
+    /// For a drafter that tells how sure it is.
+    pub landing: Option<Landing>,
+}
+
+/// Where the CPU sees the drafts before they are checked, to leave out those that are not worth it.
+pub struct Landing {
+    /// How sure the drafter is of each, f32.
+    pub chances: DevBuf,
+    /// `DrafterShape::check`.
+    check: f32,
+    /// Room for so many drafts, then for their chances, and a flag that the GPU sets after them.
+    most: usize,
+    host: HostBuf,
+}
+
+impl Landing {
+    pub fn new(gpu: &Gpu, most: usize, check: f32) -> Result<Self> {
+        Ok(Self { chances: gpu.alloc(most * 4)?, check, most, host: gpu.alloc_pinned((2 * most + 1) * 4)? })
+    }
+
+    /// How many of the `n` drafts at `drafts`, which the GPU may still be making, are worth checking.
+    fn worth(&self, gpu: &Gpu, drafts: u64, n: usize) -> Result<usize> {
+        let host = self.host.ptr.cast::<u32>();
+        // SAFETY: the buffer has room for that, and the GPU is done with the last drafts
+        let flag = unsafe { host.add(2 * self.most) };
+        unsafe { flag.write_volatile(0) };
+        let args = args![drafts, self.chances.ptr, n as i32, self.most as i32, self.host.dev];
+        gpu.launch("bt_land", 1, 32, args)?;
+        let start = Instant::now();
+        // SAFETY: as above
+        while unsafe { flag.read_volatile() } == 0 {
+            std::hint::spin_loop();
+            if start.elapsed() > Duration::from_secs(10) {
+                gpu.sync()?;
+                ensure!(unsafe { flag.read_volatile() } != 0, "the drafts never arrived");
+            }
+        }
+        fence(Ordering::Acquire);
+        // SAFETY: as above
+        let chance = |i: usize| f32::from_bits(unsafe { host.add(self.most + i).read_volatile() });
+        let chances: Vec<f32> = (0..n).map(chance).collect();
+        Ok(worth_checking(&chances, self.check))
+    }
 }
 
 impl<N: Network> Engine<N> {
@@ -152,6 +199,7 @@ impl<N: Network> Engine<N> {
         let d = self.drafting();
         let n = self.streams[s].pace.drafts(&d.counts, d.pass).0;
         d.drafter.draft(self, s, rows, n, fresh)?;
+        let n = d.landing.as_ref().map_or(Ok(n), |landing| landing.worth(&self.gpu, d.drafts.ptr, n))?;
         self.start_check(s, *rows.last().expect("no token to go on from"), n)
     }
 

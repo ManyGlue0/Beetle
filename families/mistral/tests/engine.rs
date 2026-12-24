@@ -333,7 +333,9 @@ fn drafting_does_not_change_the_text() {
                 leads_to(&mut never, &[&prompt[..], &out[..i]].concat(), out[i]);
             }
             let drafted = e.drafted(0);
-            assert!(drafted.passes > 0 && drafted.drafts == drafts * drafted.passes, "{drafted:?}");
+            // the head is not sure of many
+            let checked = drafted.passes..=drafts * drafted.passes;
+            assert!(drafted.passes > 0 && checked.contains(&drafted.drafts), "{drafted:?}");
         }
     }
 }

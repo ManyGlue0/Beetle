@@ -163,6 +163,8 @@ pub fn shape(path: &Path, model: &Shape, kv: KvFormats, pass: f32) -> Result<Dra
         // half a block costs as much as less
         counts: if c.block < 16 { vec![c.block - 1] } else { vec![c.block / 2 - 1, c.block - 1] },
         pass,
+        // it makes them all at once and does not tell
+        check: 0.0,
     })
 }
 

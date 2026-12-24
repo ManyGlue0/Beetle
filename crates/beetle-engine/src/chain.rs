@@ -66,7 +66,7 @@ impl<N: Network, H: Head<N>> Drafter<N> for Chain<H> {
         let choose = |pass: Pass<N>, i: usize, position: u64| {
             self.head.logits(&pass, vocabulary, self.logits.ptr)?;
             let input = Some((one.tokens.ptr, position));
-            e.sampler().greedy(gpu, self.logits.ptr, vocabulary, e.drafts_at(i), input)
+            e.sampler().greedy_sure(gpu, self.logits.ptr, vocabulary, e.drafts_at(i), input, e.chance_at(i))
         };
         e.run(Work::Draft { stream: s, rows: t, vocabulary }, || {
             let pass = e.pass(b, t, next_tokens);

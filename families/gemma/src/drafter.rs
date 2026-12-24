@@ -214,7 +214,8 @@ impl Assistant {
         p.norm(&self.trunk.norm, 0, 1, after)?;
         ops::matvec(gpu, &self.trunk.output.rows(0, vocabulary), b.x.ptr, q, self.logits.ptr, false)?;
         step.products(b.x.ptr, &[(&self.output, self.before.ptr)])?;
-        e.sampler().greedy(gpu, self.logits.ptr, vocabulary, e.drafts_at(i), Some((b.tokens.ptr, 0)))
+        let input = Some((b.tokens.ptr, 0));
+        e.sampler().greedy_sure(gpu, self.logits.ptr, vocabulary, e.drafts_at(i), input, e.chance_at(i))
     }
 
     fn spans(&self, window: usize) -> u64 {

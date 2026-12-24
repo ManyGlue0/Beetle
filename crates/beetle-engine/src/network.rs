@@ -130,6 +130,9 @@ pub struct DrafterShape {
     pub counts: Vec<usize>,
     /// How long a pass takes without drafts, in units of what each draft adds.
     pub pass: f32,
+    /// The same with only what it takes to check a draft that is there. 0: check all, for a drafter that does not tell
+    /// how sure it is of each (`Engine::chance_at`).
+    pub check: f32,
 }
 
 /// A model on the GPU.

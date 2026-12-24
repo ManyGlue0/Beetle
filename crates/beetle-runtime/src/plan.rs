@@ -18,6 +18,9 @@ const SPARE_BESIDE_DISK: usize = 4 << 30;
 const SPARE_FOR_RECENT: usize = 4 << 30;
 /// For each layer that has to be in RAM so many are, if half of their experts and more can then be in VRAM.
 const RECENT: usize = 2;
+/// The head that drafts stays if there is VRAM for one in so many of the experts in RAM. With less, the CPU has more to
+/// do for every draft (Mistral 5 Nano: 150 against 130 tokens per second with 43%, 67 against 97 with 6%).
+const RECENT_WITH_HEAD: usize = 4;
 
 /// Where the routed experts of a layer are.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -220,7 +223,16 @@ impl Footprint<'_> {
                 gib(free.vram)
             ),
         };
-        let (places, recent) = self.with_recent(places, wishes, free.ram);
+        let (mut head, (mut places, mut recent)) = (head, self.with_recent(places, wishes, free.ram));
+        if self.recent && !head && wishes.head.is_none() && places.contains(&Place::Cpu) {
+            // the head pays too as long as the CPU has little to do
+            let with_head = |n| (context, chunk, true, self.on_cpu(n));
+            let fits = (1..=movable).map(with_head).find(|plan| vram(plan) <= free.vram && enough(in_ram(plan)));
+            let (more, room) = fits.map_or((Vec::new(), 0), |(.., places)| self.with_recent(places, wishes, free.ram));
+            if room > 0 && room * RECENT_WITH_HEAD >= self.in_ram(&more) {
+                (head, places, recent) = (true, more, room);
+            }
+        }
         let (in_vram, in_ram) = (self.in_vram(&places), self.in_ram(&places));
         // experts on the disk have more use for the room than a context that is longer than needed
         let context = if wishes.context.is_none() && !places.contains(&Place::Disk) {
@@ -364,7 +376,7 @@ mod tests {
             assert!(plan.rest + plan.in_vram + plan.recent <= vram);
             (plan.count(Place::Cpu), plan.recent)
         };
-        let any = Wishes::default();
+        let any = Wishes { head: Some(false), ..Wishes::default() };
         let all = 10 + 32 + 4 + 160;
         assert_eq!(get(any, all, None), (0, 0));
         // 2 have to go, and 2 more make room for as much of all 4
@@ -374,6 +386,10 @@ mod tests {
         assert_eq!(get(any, all - 20, Some(4 * gib + 79)), (3, 20));
         assert_eq!(get(any, all - 20, Some(4 * gib + 59)), (2, 0));
         assert_eq!(get(any, all - 20, Some(2 * gib + 40)), (2, 0));
+        // the head stays while the CPU has little to do
+        let head = |vram, ram| model.plan(&Wishes::default(), Free { vram, ram }).unwrap().head;
+        assert_eq!([head(all + 5, None), head(all - 18, None), head(all - 20, None)], [true, false, true]);
+        assert!(!head(all - 120, None) && !head(all - 20, Some(4 * gib + 59)));
         // what was asked for
         assert_eq!(get(Wishes { cpu_layers: Some(3), ..any }, all, None), (3, 0));
         assert_eq!(get(Wishes { cpu_layers: Some(3), recent: Some(30), ..any }, all, None), (3, 30));

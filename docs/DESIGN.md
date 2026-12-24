@@ -181,6 +181,10 @@ the others at the same time, mostly while the GPU has something else to do in th
 in RAM instead of 8 that made Mistral 5 Nano write 130 tokens per second instead of 90. A prompt takes the experts in slots
 from there, and only the others over PCIe.
 
+The head that drafts stays with layers in RAM if there is room for a quarter of their experts: a draft that finds its
+experts in VRAM costs little. Before the pass that checks the drafts, the CPU leaves out those the head itself is not sure
+of (`worth_checking`).
+
 **From the GPU to the CPU and back.** The step stays one recorded graph. A kernel copies the activations to pinned
 memory, another sets a flag there and waits for the answer, and a thread of the CPU sees the flag. That takes some 20 us
 per layer. Copies by the driver between kernels had taken more than 100 us on Windows.

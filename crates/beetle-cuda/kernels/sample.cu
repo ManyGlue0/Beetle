@@ -286,3 +286,14 @@ BT_KERNEL void __launch_bounds__(1024) bt_sample_rows(float* __restrict__ x, int
     const int r = blockIdx.x;
     sample_body(x + r * ld, n, T, top_p, min_p, top_k, seed, ctr + r, pen + (size_t)r * pld, npen[r], rp, pp, fp, ban, drafts[r], out + r, nullptr, acc + r);
 }
+
+// Bring n values and floats to the CPU: first those, then the flag after most of each.
+BT_KERNEL void bt_land(const int* __restrict__ values, const float* __restrict__ floats, int n, int most, volatile int* host) {
+    if (threadIdx.x != 0) return;
+    for (int i = 0; i < n; ++i) {
+        host[i] = values[i];
+        reinterpret_cast<volatile float*>(host)[most + i] = floats[i];
+    }
+    __threadfence_system();
+    host[2 * most] = 1;
+}

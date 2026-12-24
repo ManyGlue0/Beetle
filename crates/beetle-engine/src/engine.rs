@@ -17,7 +17,7 @@ use beetle_store::{Buffered, Profile};
 use beetle_vision::{Encoder, Home, Placeholders, Senses};
 
 use crate::SHORT;
-use crate::draft::{Drafting, PassRows};
+use crate::draft::{Drafting, Landing, PassRows};
 use crate::load::Loader;
 use crate::offload::{Homes, Offload, expert_names};
 use crate::network::{Config, DrafterShape, Network, Shape};
@@ -180,12 +180,13 @@ impl<N: Network> Engine<N> {
         let drafting = head.map(|d| {
             let drafter = N::drafter(&loader, &cfg, options)?;
             let (slots, drafts) = (Slots::new(&gpu, &state, most)?, gpu.alloc(short * 4)?);
+            let landing = if d.check > 0.0 { Some(Landing::new(&gpu, short, d.check)?) } else { None };
             let counts = match options.drafts {
                 Some(_) => vec![most],
                 None if d.counts.is_empty() => (1..=most).collect(),
                 None => d.counts.clone(),
             };
-            anyhow::Ok(Drafting { drafter, most, counts, pass: d.pass, slots, drafts })
+            anyhow::Ok(Drafting { drafter, most, counts, pass: d.pass, slots, drafts, landing })
         });
         let drafting = drafting.transpose()?;
         loader.check_adapter(&shape)?;
@@ -319,6 +320,12 @@ impl<N: Network> Engine<N> {
     /// Where the drafts go from number `i` on.
     pub fn drafts_at(&self, i: usize) -> u64 {
         self.drafting.as_ref().expect("no drafter").drafts.at(i * 4)
+    }
+
+    /// Where the drafter writes how sure it is of draft `i` if those before it are right, as an f32; 0 if nobody asks.
+    pub fn chance_at(&self, i: usize) -> u64 {
+        let landing = self.drafting.as_ref().and_then(|d| d.landing.as_ref());
+        landing.map_or(0, |landing| landing.chances.at(i * 4))
     }
 
     /// The tokens read of a stream.
