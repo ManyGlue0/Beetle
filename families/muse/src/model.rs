@@ -21,7 +21,7 @@ use crate::config::Config;
 const AFTER_EPS: f32 = 1e-8;
 /// How long a pass takes without drafts, in units of what each adds, and the same with only what checking one adds.
 const PASS: f32 = 90.0;
-const CHECK: f32 = 10.0;
+const CHECK: f32 = 20.0;
 
 pub struct Model {
     cfg: Config,
