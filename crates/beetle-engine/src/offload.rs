@@ -1,24 +1,21 @@
 //! Layers whose feed-forward block, or its experts, stays in RAM. Attention and what it remembers are always in VRAM.
 //!
 //! For a few tokens the CPU computes those blocks: the activations and the outputs go through a block of pinned memory.
-//! For a longer chunk of a prompt it takes less time to copy a layer's weights to the GPU, into a buffer that all these
-//! layers share. The copy for the next such layer runs while the GPU computes the layers before it. The weights of the
-//! last one, the resident layer, are in the buffer after every prompt, so writing does not need the CPU for that one.
+//! For a longer chunk of a prompt it takes less time to copy a layer's weights to the GPU (`beetle_cuda::kept`).
 //!
-//! VRAM that is left holds experts of the other layers that were used lately (`beetle_cuda::recent`). For a few tokens
-//! the GPU computes those and the CPU the others, both at the same time, and for a chunk they need no copy from RAM.
+//! VRAM that is left holds experts of these layers that were used lately. For a few tokens the GPU computes those and
+//! the CPU the others, both at the same time, and for a chunk they need no copy from RAM.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
-use std::ops::Range;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use beetle_core::{Header, TensorInfo, codecs};
 use beetle_cpu::{Dense, DenseExchange, Exchange, Pool, Rows};
-use beetle_cuda::ops::{Matrix, PAD, Q8, Weights};
-use beetle_cuda::recent::{Held, Part, Recent, Source};
-use beetle_cuda::{DevBuf, Gpu, HostBuf, HostFn, SideCopy, args};
+use beetle_cuda::kept::{ALIGN, Kept, Packed, Slots, room};
+use beetle_cuda::ops::{Matrix, Q8, Weights};
+use beetle_cuda::{DevBuf, Gpu, HostBuf, HostFn, args};
 use beetle_runtime::Place;
 use beetle_store::Stacked;
 
@@ -26,11 +23,6 @@ use beetle_store::Stacked;
 /// a dense block is needed for every token, so there the copy pays from about 6 tokens on (Ryzen 9 5950X, RTX 3090). A
 /// pass that is recorded can have more, and cannot copy.
 const EXPERTS_TOKENS: usize = 32;
-
-/// The start of the matrices of a layer.
-const ALIGN: usize = 256;
-/// Most matrices of a layer.
-const MATRICES: usize = 3;
 
 /// The tensors of layer `l` that can stay in RAM: its experts, if it has some.
 pub(crate) fn tensors(model: &Header, l: usize) -> Vec<&TensorInfo> {
@@ -53,56 +45,11 @@ pub(crate) fn has_experts(model: &Header, l: usize) -> bool {
     tensors(model, l).iter().any(|t| t.name.contains("_exps."))
 }
 
-/// Memory for the matrices of a layer that have `bytes` bytes together.
-pub(crate) fn room(bytes: usize) -> usize {
-    bytes + MATRICES * ALIGN + PAD
-}
-
-/// The weights of a layer in RAM, as they will be in the buffer on the GPU.
-pub(crate) struct Packed {
-    memory: HostBuf,
-    used: usize,
-    /// The buffer on the GPU.
-    target: u64,
-    /// The matrices as they are there.
-    matrices: Vec<Weights>,
-}
-
-impl Packed {
-    /// Add a matrix from the rows of several pieces, one after the other. It is where it will be on the GPU.
-    pub fn stack(&mut self, fmt: u32, k: usize, pieces: &[&[u8]]) -> Result<Matrix> {
-        let start = self.used;
-        let mut weights = Weights { ptr: self.target + start as u64, fmt, n: 0, k };
-        for piece in pieces {
-            let (packed, data) = codecs::repack(fmt, k, piece);
-            ensure!(self.used + data.len() + PAD <= self.memory.bytes, "a layer takes more room than planned");
-            // SAFETY: there is room, and nobody else uses the memory yet
-            unsafe { self.memory.ptr.add(self.used).copy_from_nonoverlapping(data.as_ptr(), data.len()) };
-            self.used += data.len();
-            weights.fmt = packed;
-            weights.n += data.len() / codecs::row_bytes(packed, k);
-        }
-        self.used = self.used.next_multiple_of(ALIGN);
-        self.matrices.push(weights);
-        Ok(Matrix::view(weights))
-    }
-
-    /// What the slots for some of its `count` experts take their rows from.
-    fn source(&self, count: usize) -> Source<'_> {
-        let part = |w: &Weights| {
-            let first = (w.ptr - self.target) as usize;
-            Part { first, bytes: w.n / count * codecs::row_bytes(w.fmt, w.k) }
-        };
-        Source { memory: &self.memory, parts: self.matrices.iter().map(part).collect(), count }
-    }
-
-    /// `n` rows of one of the matrices, from row `first` on, for the CPU.
-    pub fn rows(&self, w: &Weights, first: usize, n: usize) -> Rows {
-        let part = w.rows(first, n);
-        let offset = (part.ptr - self.target) as usize;
-        // SAFETY: `stack` wrote that many rows there, and nobody changes them any more
-        unsafe { Rows::new(self.memory.ptr.add(offset), part.fmt, part.k, part.n) }
-    }
+/// `n` rows of one of the matrices, from row `first` on, for the CPU.
+pub(crate) fn rows(packed: &Packed, w: &Weights, first: usize, n: usize) -> Rows {
+    let part = w.rows(first, n);
+    // SAFETY: they are there, and nobody changes them any more
+    unsafe { Rows::new(packed.rows(&part), part.fmt, part.k, part.n) }
 }
 
 /// What the CPU computes for a layer.
@@ -166,8 +113,7 @@ impl Homes {
             return Ok(None);
         }
         let bytes: usize = tensors(model, l).iter().map(|t| t.n_bytes as usize).sum();
-        let memory = gpu.alloc_host(room(bytes)).context("keeping a layer in RAM")?;
-        Ok(Some(Packed { memory, used: 0, target: self.buffer.ptr, matrices: Vec::new() }))
+        Ok(Some(Packed::new(gpu, bytes, self.buffer.ptr)?))
     }
 }
 
@@ -199,27 +145,8 @@ impl Later {
     }
 }
 
-/// The experts of a layer in RAM that are in VRAM too, like a layer with fewer experts.
-pub(crate) struct Slots {
-    pub gate_up: Vec<Matrix>,
-    pub down: Matrix,
-    pub count: usize,
-}
-
-impl Slots {
-    fn new(packed: &Packed, held: &Held, experts: usize) -> Self {
-        let count = held.slots();
-        let view = |(i, w): (usize, &Weights)| {
-            Matrix::view(Weights { ptr: held.ptr(i), n: w.n / experts * count, ..*w })
-        };
-        let mut gate_up: Vec<Matrix> = packed.matrices.iter().enumerate().map(view).collect();
-        let down = gate_up.pop().expect("a layer has matrices");
-        Self { gate_up, down, count }
-    }
-}
-
 struct Layer {
-    packed: Packed,
+    packed: Arc<Packed>,
     block: Block,
     at: At,
 }
@@ -248,24 +175,11 @@ pub(crate) struct Route {
 pub struct Offload {
     /// By layer; the closures that compute them share them.
     layers: Vec<Option<Arc<Layer>>>,
-    resident: usize,
-    /// The buffer on the GPU, and whose weights are in it.
-    buffer: DevBuf,
-    inside: Cell<Option<usize>>,
-    /// The layer whose weights are being copied into it.
-    coming: Cell<Option<usize>>,
-    /// How much of the next layer that is, from the start on, if the rest cannot be copied yet.
-    begun: Cell<Option<usize>>,
-    side: SideCopy,
-    /// Another chunk that uses the buffer follows the current one.
-    pub(crate) more: Cell<bool>,
+    pub(crate) kept: Kept,
     pool: Arc<Pool>,
     /// Most tokens for the CPU.
     most: usize,
     block: Arc<HostBuf>,
-    recent: Option<Recent>,
-    /// By layer, if it has some.
-    slots: Vec<Option<Slots>>,
     /// The CPU's part for a layer and a number of tokens. Recorded passes refer to them.
     calls: RefCell<HashMap<(usize, usize), HostFn>>,
 }
@@ -284,7 +198,7 @@ impl Offload {
                     Block::Dense(dense) => At::Dense(dense.exchange(most)),
                     Block::Experts(sizes, _) => At::Experts(sizes.exchange(most)),
                 };
-                Arc::new(Layer { packed, block, at })
+                Arc::new(Layer { packed: Arc::new(packed), block, at })
             });
             ensure!(layer.is_some() == (place == Place::Cpu), "layer {l} was not loaded where it was planned");
             layers.push(layer);
@@ -294,49 +208,20 @@ impl Offload {
             At::Experts(at) => at.bytes,
         };
         let bytes = layers.iter().flatten().map(bytes).max().context("no layer is in RAM")?;
-        let resident = layers.iter().rposition(Option::is_some).context("no layer is in RAM")?;
-        let experts = |l: usize| match layers[l].as_deref() {
-            Some(Layer { packed, block: Block::Experts(sizes, _), .. }) if l != resident => Some((packed, sizes)),
-            _ => None,
+        let experts = |l: usize| match &layers[l].as_ref()?.block {
+            Block::Experts(sizes, _) => Some((sizes.n_expert, sizes.used)),
+            Block::Dense(_) => None,
         };
-        let sources: Vec<_> = (0..layers.len()).map(|l| experts(l).map(|(p, e)| p.source(e.n_expert))).collect();
-        let used = (0..layers.len()).filter_map(experts).map(|(_, sizes)| sizes.used).max().unwrap_or(1);
-        let recent = if recent > 0 { Recent::new(gpu, &sources, recent, used)? } else { None };
-        let slots = |l: usize| {
-            let (held, (packed, sizes)) = (recent.as_ref()?.of(l)?, experts(l)?);
-            Some(Slots::new(packed, held, sizes.n_expert))
-        };
-        let slots = (0..layers.len()).map(slots).collect();
-        drop(sources);
+        let packed = layers.iter().map(|layer| layer.as_ref().map(|layer| layer.packed.clone())).collect();
+        let kept = Kept::new(gpu, packed, buffer, recent, experts)?;
         Ok(Self {
-            recent,
-            slots,
-            resident,
+            kept,
             layers,
-            buffer,
-            inside: Cell::new(None),
-            coming: Cell::new(None),
-            begun: Cell::new(None),
-            side: gpu.side_copy()?,
-            more: Cell::new(false),
             pool,
             most,
             block: Arc::new(gpu.alloc_pinned(bytes)?),
             calls: RefCell::default(),
         })
-    }
-
-    /// How many layers are in RAM.
-    pub fn layers(&self) -> usize {
-        self.layers.iter().flatten().count()
-    }
-
-    pub(crate) fn recent_experts(&self) -> usize {
-        self.slots.iter().flatten().map(|slots| slots.count).sum()
-    }
-
-    fn holds(&self, layer: usize) -> bool {
-        self.layers.get(layer).is_some_and(Option::is_some)
     }
 
     fn layer(&self, layer: usize) -> &Arc<Layer> {
@@ -348,83 +233,9 @@ impl Offload {
         t > self.most
     }
 
-    /// The slots of a layer, if it has some.
-    fn held(&self, layer: usize) -> Option<&Held> {
-        self.recent.as_ref()?.of(layer)
-    }
-
-    /// What of a layer's weights the buffer gets from RAM: all but the experts in slots.
-    fn parts(&self, layer: usize) -> Vec<(usize, usize)> {
-        self.held(layer).map_or_else(|| vec![(0, self.layer(layer).packed.used)], Held::missing)
-    }
-
-    /// Have a layer's weights in the buffer for the launches from now on.
-    fn fetch(&self, gpu: &Gpu, layer: usize) -> Result<()> {
-        let gather = |layer| self.held(layer).map_or(Ok(()), |held| held.gather(gpu, self.buffer.ptr));
-        if let Some(coming) = self.coming.take() {
-            self.side.wait(gpu)?;
-            gather(coming)?;
-            self.inside.set(Some(coming));
-        }
-        if self.inside.get() != Some(layer) {
-            self.inside.set(None);
-            gpu.copy_from(self.buffer.ptr, &self.layer(layer).packed.memory, &self.parts(layer))?;
-            gather(layer)?;
-            self.inside.set(Some(layer));
-        }
-        Ok(())
-    }
-
-    /// After a pass over a few tokens was queued: change which experts have slots, for the next one.
-    pub(crate) fn renew(&self, gpu: &Gpu) -> Result<()> {
-        // a copy that is under way leaves out the ones that have some now
-        match &self.recent {
-            Some(recent) if self.coming.get().is_none() => recent.renew(gpu, |l| &self.layer(l).packed.memory),
-            _ => Ok(()),
-        }
-    }
-
     /// Before a pass over `t` tokens: a few take the resident layer's weights from the buffer.
     pub(crate) fn settle(&self, gpu: &Gpu, t: usize) -> Result<()> {
-        if self.copies(t) { Ok(()) } else { self.fetch(gpu, self.resident) }
-    }
-
-    /// The layer whose weights are needed in the buffer after those of `layer`.
-    fn next(&self, layer: usize) -> Option<usize> {
-        let first = || if self.more.get() { (0..layer).find(|&l| self.holds(l)) } else { None };
-        (layer + 1..self.layers.len()).find(|&l| self.holds(l)).or_else(first)
-    }
-
-    /// The first matrices of `layer` in the buffer, all but the last, are not needed any more: start to copy what of
-    /// the next layer goes there.
-    fn fetch_first(&self, gpu: &Gpu, layer: usize) -> Result<()> {
-        let (Some(next), Some(last)) = (self.next(layer), self.layer(layer).packed.matrices.last()) else {
-            return Ok(());
-        };
-        let end = (last.ptr - self.buffer.ptr) as usize;
-        self.inside.set(None);
-        self.begun.set(Some(end));
-        self.start_copy(gpu, next, 0..end)
-    }
-
-    /// The weights of `layer` in the buffer are not needed any more: start to copy the ones needed next.
-    fn fetch_next(&self, gpu: &Gpu, layer: usize) -> Result<()> {
-        let begun = self.begun.take().unwrap_or(0);
-        let Some(next) = self.next(layer) else { return Ok(()) };
-        self.inside.set(None);
-        self.start_copy(gpu, next, begun..usize::MAX)?;
-        self.coming.set(Some(next));
-        Ok(())
-    }
-
-    /// Start to copy what these bytes of the buffer get from a layer's memory.
-    fn start_copy(&self, gpu: &Gpu, layer: usize, bytes: Range<usize>) -> Result<()> {
-        let within = |(first, n): (usize, usize)| {
-            let (start, end) = (first.max(bytes.start), (first + n).min(bytes.end));
-            (start < end).then(|| (start, end - start))
-        };
-        let parts: Vec<_> = self.parts(layer).into_iter().filter_map(within).collect();
-        self.side.start(gpu, self.buffer.ptr, &self.layer(layer).packed.memory, &parts)
+        if self.copies(t) { Ok(()) } else { self.kept.settle(gpu) }
     }
 
     /// Start the block of `layer` over the activations `x` of `t` tokens, whose output will be in `y`. `on_gpu`
@@ -438,14 +249,17 @@ impl Offload {
         on_gpu: impl FnOnce(Option<&Slots>, &dyn Fn() -> Result<()>) -> Result<()>,
     ) -> Result<Later> {
         if self.copies(t) {
-            self.fetch(gpu, layer)?;
-            on_gpu(None, &|| self.fetch_first(gpu, layer))?;
-            self.fetch_next(gpu, layer)?;
-        } else if layer == self.resident {
+            self.kept.fetch(gpu, layer)?;
+            if let (Some(route), Block::Experts(sizes, _)) = (x.route, &self.layer(layer).block) {
+                self.kept.refill(gpu, layer, (route.ids, t * sizes.used))?;
+            }
+            on_gpu(None, &|| self.kept.fetch_first(gpu, layer))?;
+            self.kept.fetch_next(gpu, layer)?;
+        } else if layer == self.kept.resident {
             on_gpu(None, &|| Ok(()))?;
         } else {
             let rest = self.compute(gpu, (layer, t), x, y)?;
-            if let Some(slots) = &self.slots[layer] {
+            if let Some(slots) = self.kept.slots(layer) {
                 on_gpu(Some(slots), &|| Ok(()))?;
             }
             return Ok(Later(Some(rest)));
@@ -472,7 +286,7 @@ impl Offload {
                 let route = x.route.context("experts without a route")?;
                 let shares = at.shares.expect("they are added up");
                 let (picks, ids, shares) = (t * sizes.used, dev + at.ids as u64, dev + shares as u64);
-                match self.held(layer) {
+                match self.kept.held(layer) {
                     Some(held) => held.split(gpu, (route.ids, route.weights), picks, (ids, shares))?,
                     None => copies.extend([(ids, route.ids, picks * 4), (shares, route.weights, picks * 4)]),
                 }
@@ -483,7 +297,7 @@ impl Offload {
         gpu.copies(&copies)?;
         let mut calls = self.calls.borrow_mut();
         let call = calls.entry(key).or_insert_with(|| {
-            let uses = self.recent.as_ref().filter(|r| r.of(layer).is_some()).map(|r| r.uses.clone());
+            let uses = self.kept.uses(layer);
             let (l, layer, block, pool) = (layer, self.layer(layer).clone(), self.block.clone(), self.pool.clone());
             // SAFETY: the block is as large as `at` says, and the copies around this wait for it
             HostFn::new(move || unsafe {
@@ -501,7 +315,7 @@ impl Offload {
             })
         });
         gpu.start_host(call)?;
-        Ok(Rest { y, from: at(out), values: t * d, add: self.held(layer).is_some() })
+        Ok(Rest { y, from: at(out), values: t * d, add: self.kept.held(layer).is_some() })
     }
 
     /// An error if the CPU's part of a pass failed since the last check.

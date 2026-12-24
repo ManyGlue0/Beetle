@@ -15,7 +15,7 @@ mod writer;
 
 pub use gguf::{Gguf, Header, TensorInfo, Value, split_name};
 pub use lora::Lora;
-pub use ram::{free_commit, free_ram};
+pub use ram::{free_commit, free_ram, grow_commit};
 pub use sampling::Sampling;
 pub use tokenizer::Tokenizer;
 pub use types::GgmlType;

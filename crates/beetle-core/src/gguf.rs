@@ -401,8 +401,10 @@ impl Gguf {
                 win::SetThreadPriority(win::GetCurrentThread(), win::THREAD_PRIORITY_BELOW_NORMAL);
             }
             const CHUNK: usize = 16 << 20;
+            const WARM_SPARE: usize = 3 << 30;
             for start in (0..len).step_by(CHUNK) {
-                if flag.load(Ordering::Relaxed) {
+                // more than there is room for would only push something else out
+                if flag.load(Ordering::Relaxed) || crate::free_ram().is_some_and(|free| free < WARM_SPARE) {
                     return;
                 }
                 let n = CHUNK.min(len - start);

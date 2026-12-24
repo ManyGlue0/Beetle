@@ -206,7 +206,7 @@ What has cost time before:
   has to name its tensors with experts in `Family::streamed`, with `beetle_engine::expert_names`.
 - `keep_head`: whether drafting still pays when layers are on the CPU, as for dense models.
 - `recent`: whether experts of layers in RAM that were used lately can be in VRAM too, in the slots of
-  `beetle_cuda::recent`. The shared engine sees to it.
+  `beetle_cuda::recent`. The shared engine sees to it; a family with an engine of its own uses `beetle_cuda::kept`.
 - `chunks`: how many tokens of a prompt to process at once, and a smaller number for when room is short.
 - `long_chunks`: larger numbers for experts on the SSD, where a prompt reads faster the more of it shares a read. One is
   taken if it leaves most of the VRAM for experts.

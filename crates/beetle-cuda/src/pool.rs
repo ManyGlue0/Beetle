@@ -6,12 +6,37 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use cudarc::driver::{CudaStream, result};
+use cudarc::driver::sys::CUresult;
+use cudarc::driver::{CudaStream, DriverError, result};
 
 const SLAB: usize = 64 << 20;
 /// Buffers from this size on are on their own.
 const LARGE: usize = 16 << 20;
 const ALIGN: usize = 256;
+/// What Windows should be able to promise beyond what we have: the driver needs a little now and then, for the code of
+/// a kernel that is launched for the first time or for a recorded pass.
+const SPARE_COMMIT: usize = 1 << 30;
+
+/// What Windows can still promise, if that may be why `bytes` bytes were refused.
+fn short_of_commit(bytes: usize) -> Option<usize> {
+    beetle_core::free_commit().filter(|&left| left < bytes + SPARE_COMMIT)
+}
+
+/// Do something in the driver that takes up to `bytes` bytes. Windows counts VRAM as memory of the program, and refuses
+/// it while the page file is still growing.
+pub(crate) fn patient<T>(bytes: usize, mut run: impl FnMut() -> Result<T, DriverError>) -> Result<T, DriverError> {
+    let mut got = run();
+    let start = Instant::now();
+    while matches!(got, Err(DriverError(CUresult::CUDA_ERROR_OUT_OF_MEMORY)))
+        && short_of_commit(bytes).is_some()
+        && start.elapsed() < Duration::from_secs(5)
+    {
+        beetle_core::grow_commit(bytes + SPARE_COMMIT);
+        std::thread::sleep(Duration::from_millis(100));
+        got = run();
+    }
+    got
+}
 
 pub(crate) struct Pool {
     pub stream: Arc<CudaStream>,
@@ -62,18 +87,11 @@ impl Pool {
 
     fn driver(&self, bytes: usize) -> Result<u64> {
         self.stream.context().bind_to_thread()?;
-        let allocate = || unsafe { result::malloc_sync(bytes) };
-        // Windows counts VRAM as memory of the program, and refuses it while the page file is still growing
-        let short = || beetle_core::free_commit().filter(|&left| left < bytes + (512 << 20));
-        let mut got = allocate();
-        let start = Instant::now();
-        while got.is_err() && short().is_some() && start.elapsed() < Duration::from_secs(5) {
-            std::thread::sleep(Duration::from_millis(100));
-            got = allocate();
-        }
+        let got = patient(bytes, || unsafe { result::malloc_sync(bytes) });
+        beetle_core::grow_commit(SPARE_COMMIT);
         got.with_context(|| {
             let what = format!("allocating {} MiB of VRAM", bytes >> 20);
-            short().map_or(what.clone(), |left| {
+            short_of_commit(bytes).map_or(what.clone(), |left| {
                 let left = left >> 20;
                 format!(
                     "{what}: Windows needs as much for it in RAM and the page file, and {left} MiB are left. Closing \

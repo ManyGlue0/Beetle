@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use anyhow::{Result, ensure};
 use beetle_core::{Header, Lora};
+use beetle_cuda::kept;
 use beetle_cuda::kv::KvFormats;
 use beetle_runtime::{Footprint, Free, Place, Plan, SPARE_RAM, Wishes};
 use beetle_vision::Needs;
@@ -160,7 +161,7 @@ fn footprint<'a, C: Config>(
         // a row of dense weights is read once for all tokens of a pass
         keep_head: dense,
         recent: !dense,
-        buffer: Box::new(|_, bytes| offload::room(bytes)),
+        buffer: Box::new(|_, bytes| kept::room(bytes)),
     })
 }
 

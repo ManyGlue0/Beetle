@@ -14,6 +14,17 @@ pub fn free_commit() -> Option<usize> {
     None
 }
 
+/// Have Windows grow the page file until it can promise `bytes` more. It does that when a program asks for memory, but
+/// not when a driver does, which then fails. The memory is not used, and given back at once.
+pub fn grow_commit(bytes: usize) {
+    if free_commit().is_some_and(|left| left < bytes) {
+        let mut asked: Vec<u8> = Vec::new();
+        // if there is no more to be had, that is not an error yet
+        let _ = asked.try_reserve_exact(bytes);
+        std::hint::black_box(&asked);
+    }
+}
+
 #[cfg(windows)]
 #[repr(C)]
 #[derive(Default)]
@@ -53,5 +64,6 @@ pub fn free_ram() -> Option<usize> {
 fn there_is_some() {
     let free = free_ram().unwrap();
     assert!(free > 64 << 20 && free < 1 << 46, "{free} bytes");
+    grow_commit(1 << 20);
     assert!(free_commit().is_none_or(|commit| commit > 64 << 20 && commit < 1 << 46));
 }

@@ -181,6 +181,15 @@ the others at the same time, mostly while the GPU has something else to do in th
 in RAM instead of 8 that made Mistral 5 Nano write 130 tokens per second instead of 90. A prompt takes the experts in slots
 from there, and only the others over PCIe.
 
+Such a chunk has all experts of each layer in VRAM for a moment. The last one of a prompt therefore fills the slots with
+the experts that it used most, by copies within VRAM. Without that, writing starts with those of the last text: after a
+prompt of 512 tokens, Qwen4 with 12 GiB of VRAM wrote its first 64 at 48 tokens per second, and with it at 100.
+
+Windows counts VRAM and pinned RAM as memory that it has promised, up to the size of RAM and page file together. It grows
+the page file when a program asks for more, but not when the driver does: that gets "out of memory", even for the code of a
+kernel with gigabytes of VRAM free. So after each allocation we make sure that 1 GiB is left, by asking for it ourselves and
+giving it back (`grow_commit`).
+
 The head that drafts stays with layers in RAM if there is room for a quarter of their experts: a draft that finds its
 experts in VRAM costs little. Before the pass that checks the drafts, the CPU leaves out those the head itself is not sure
 of (`worth_checking`).

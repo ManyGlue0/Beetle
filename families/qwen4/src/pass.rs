@@ -484,32 +484,40 @@ impl Pass<'_> {
                 b.router.ptr, router.n as i32, b.ids.ptr, b.shares.ptr, n_expert, used as i32,
             ])?;
         }
-        let offload = self.offload.filter(|o| o.holds(l));
-        if let Some(offload) = offload.filter(|o| o.on_cpu(l, t)) {
-            offload.compute(gpu, l, t, q, b.ids.ptr, b.experts.ptr)?;
-            return self.shared_expert(w);
+        let offload = self.offload.filter(|o| o.kept.holds(l));
+        let on_cpu = offload.filter(|o| o.on_cpu(l, t));
+        // with some of the experts in slots, the GPU computes those, and the ids are slots then
+        let held = on_cpu.and_then(|o| o.kept.slots(l));
+        if let Some(offload) = on_cpu {
+            offload.start(gpu, l, t, q, b.ids.ptr)?;
+            if held.is_none() {
+                self.shared_expert(w)?;
+                return offload.finish(gpu, l, t, b.experts.ptr);
+            }
         }
+        let count = held.map_or(c.n_expert, |held| held.count);
         if let Some(disk) = self.disk.filter(|disk| disk.holds(l)) {
             disk.fetch(gpu, l, t, &gpu.read(b.ids.ptr, t * used)?)?;
         }
         // the experts for a pass over a few tokens are in place already
         let offload = offload.filter(|_| t > CPU_TOKENS);
         if let Some(offload) = offload {
-            offload.fetch(gpu, l)?;
+            offload.kept.fetch(gpu, l)?;
+            offload.kept.refill(gpu, l, (b.ids.ptr, t * used))?;
         }
         let groups = if self.single() {
             None
-        } else if few {
+        } else if few && held.is_none() {
             Some(b.groups.grouped(t, used, c.n_expert, SHORT))
         } else {
             // about as many as an average expert has, so that most take one tile without tiles of mostly padding
-            let width = match t * used / c.n_expert {
+            let width = match t * used / count {
                 0..=6 => 8,
                 7..=12 => 16,
                 13..=28 => 32,
                 _ => 64,
             };
-            Some(b.groups.group(gpu, b.ids.ptr, t, used, c.n_expert, width)?)
+            Some(b.groups.group(gpu, b.ids.ptr, t, used, count, width)?)
         };
         // One product for every routed slot of every token, then one for each token's shared expert. `own`: every slot
         // has activations of its own, one after the other; otherwise the slots of a token all read the token's.
@@ -527,14 +535,18 @@ impl Pass<'_> {
             }
         };
         for (i, (routed, shared)) in w.gate_up.iter().enumerate() {
+            let routed = held.map_or(routed, |held| &held.gate_up[i]);
             experts(routed, shared, false, Rows { ptr: at(&b.gate_up, i * ff), stride: 2 * ff })?;
         }
+        offload.map_or(Ok(()), |o| o.kept.fetch_first(gpu, l))?;
         let rows = t * (used + 1);
         gpu.launch("qw_swiglu", (rows * ff).div_ceil(256), 256, args![
             b.gate_up.ptr, q.values, q.scales, rows as i32, ff as i32,
         ])?;
-        experts(&w.down, &w.shared_down, true, Rows { ptr: b.experts.ptr, stride: d })?;
-        offload.map_or(Ok(()), |o| o.fetch_next(gpu, l))
+        let down = held.map_or(&w.down, |held| &held.down);
+        experts(down, &w.shared_down, true, Rows { ptr: b.experts.ptr, stride: d })?;
+        on_cpu.map_or(Ok(()), |o| o.finish(gpu, l, t, b.experts.ptr))?;
+        offload.map_or(Ok(()), |o| o.kept.fetch_next(gpu, l))
     }
 
     /// The shared expert alone, whose outputs follow those of the routed ones.

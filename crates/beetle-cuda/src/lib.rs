@@ -8,6 +8,7 @@ pub mod budget;
 pub mod check;
 pub mod gated;
 mod host;
+pub mod kept;
 pub mod kv;
 pub mod lora;
 mod memory;
@@ -29,7 +30,7 @@ use cudarc::driver::sys::CUdevice_attribute as Attr;
 use cudarc::driver::{CudaContext, CudaEvent, CudaGraph, CudaStream, result, sys};
 
 use budget::Budget;
-use pool::Pool;
+use pool::{Pool, patient};
 pub use cudarc;
 use host::Desk;
 pub use host::{CopyQueue, Event, HostFn, SideCopy};
@@ -316,7 +317,7 @@ impl Gpu {
             return Ok(());
         }
         self.ctx.bind_to_thread()?;
-        Ok(unsafe { result::memcpy_htod_async(dst, data, self.stream.cu_stream()) }?)
+        Ok(patient(0, || unsafe { result::memcpy_htod_async(dst, data, self.stream.cu_stream()) })?)
     }
 
     /// Copy between places on the device, in order with the launches. They must not overlap.
@@ -383,14 +384,14 @@ impl Gpu {
         let graph = self.stream.end_capture(sys::CUgraphInstantiate_flags(0));
         worked?;
         let graph = graph.context("recording a graph")?.context("no work was recorded")?;
-        graph.upload()?;
+        patient(0, || graph.upload())?;
         Ok(Graph { graph, calls })
     }
 
     /// Run a recorded graph, in order with the launches.
     pub fn replay(&self, graph: &Graph) -> Result<()> {
         self.not_recording()?;
-        let launch = || Ok(graph.graph.launch()?);
+        let launch = || Ok(patient(0, || graph.graph.launch()).context("replaying a recorded pass")?);
         match self.desk.get() {
             Some(desk) => desk.expect(&graph.calls, launch),
             None => launch(),
@@ -478,10 +479,10 @@ impl Gpu {
         let mut profile = self.profile.lock().unwrap();
         let start = profile.is_some().then(|| self.timestamp()).transpose()?;
         // SAFETY: the parameters were checked above; the addresses in them are the caller's
-        unsafe {
+        patient(0, || unsafe {
             let block = (block as u32, 1, 1);
             result::launch_kernel(kernel.func, (x, y, z), block, shared as u32, self.stream.cu_stream(), &mut ptrs)
-        }
+        })
         .with_context(|| format!("launching {name}"))?;
         if let (Some(launches), Some(start)) = (profile.as_mut(), start) {
             launches.push((name.to_owned(), start, self.timestamp()?));

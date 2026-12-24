@@ -11,7 +11,7 @@ use beetle_runtime::{Model, Row};
 use crate::engine::{Engine, Options};
 use crate::pass::Pending;
 use crate::state::Scratch;
-use crate::weights::EXPERTS;
+use crate::weights::{EXPERTS, expert_bytes};
 use tiny::{D, FUSED, Formats, HC, PLAIN, RANK, TinyFile, VOCAB};
 
 fn noise(n: usize, seed: u64) -> Vec<f32> {
@@ -138,8 +138,11 @@ fn experts_on_the_cpu() {
             all
         };
         let want = steps(engine(&file, 64));
-        for cpu_layers in [1, 2, layers] {
-            let with = |options| Options { cpu_layers: Some(cpu_layers), ..options };
+        let experts: usize = (0..layers).map(|l| expert_bytes(engine(&file, 64).model(), l)).sum();
+        // room for most of the experts of each layer, or for all
+        let room = |quarters| Some(quarters * experts / 4 + (layers << 13));
+        for (cpu_layers, recent) in [(1, None), (2, None), (layers, None), (layers, room(3)), (layers, room(4))] {
+            let with = |options| Options { cpu_layers: Some(cpu_layers), recent, ..options };
             // rounding can choose another expert for a token whose scores are almost the same
             let got = steps(load(&file, with(options(64))));
             let mut errors: Vec<f32> = got.chunks(VOCAB).zip(want.chunks(VOCAB)).map(|(a, b)| error(a, b)).collect();
@@ -150,7 +153,7 @@ fn experts_on_the_cpu() {
             for chunk in [7, 50, 64, 150] {
                 let what = format!("chunks of {chunk}, {cpu_layers} layers");
                 let mut e = load(&file, with(options(chunk)));
-                assert_eq!(e.cpu_layers(), cpu_layers);
+                assert_eq!((e.cpu_layers(), e.recent_experts() > 0), (cpu_layers, recent.is_some()));
                 read(&mut e, &tokens[..190]);
                 close(&what, &e.logits().unwrap(), &want[189 * VOCAB..][..VOCAB], 0.05);
                 e.step(0, tokens[190]).unwrap();

@@ -7,12 +7,13 @@ use anyhow::{Result, ensure};
 use beetle_core::{Gguf, Header, TensorInfo, codecs};
 use beetle_cuda::attention::{self, Gate};
 use beetle_cuda::gated::DeltaNet;
+use beetle_cuda::kept::Packed;
 use beetle_cuda::ops::{self, Matrix};
 use beetle_cuda::{DevBuf, Gpu};
 use beetle_runtime::Place;
 
 use crate::config::Config;
-use crate::offload::{self, Home, Packed};
+use crate::offload::{self, Home};
 
 /// A hyper-connection mix: the streams are normed, projected down to a low rank and back up to a gate per value.
 pub struct Mix {
@@ -130,7 +131,7 @@ impl Weights {
         for l in 0..cfg.n_layer {
             let mut home = match places[l] {
                 Place::Gpu => None,
-                Place::Cpu => Some(Home::Ram(Packed::new(gpu, expert_bytes(model, l), EXPERTS.len(), buffer)?)),
+                Place::Cpu => Some(Home::Ram(Packed::new(gpu, expert_bytes(model, l), buffer)?)),
                 Place::Disk => Some(Home::Disk { next: buffer }),
             };
             layers.push(loader.layer(l, home.as_mut())?);

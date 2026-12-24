@@ -243,12 +243,12 @@ impl<N: Network> Engine<N> {
 
     /// How many layers have their feed-forward blocks in RAM.
     pub fn cpu_layers(&self) -> usize {
-        self.offload.as_ref().map_or(0, Offload::layers)
+        self.offload.as_ref().map_or(0, |o| o.kept.count())
     }
 
     /// How many experts of those layers have room in VRAM, for the ones used lately.
     pub fn recent_experts(&self) -> usize {
-        self.offload.as_ref().map_or(0, Offload::recent_experts)
+        self.offload.as_ref().map_or(0, |o| o.kept.recent_experts())
     }
 
     /// Keep which experts were used, so that the next run starts with the right ones in memory.
@@ -368,7 +368,7 @@ impl<N: Network> Engine<N> {
             self.streams[stream].add(chunk);
             done += chunk.len();
             if let Some(offload) = &self.offload {
-                offload.more.set(offload.copies((tokens.len() - done).min(chunk.len())));
+                offload.kept.more.set(offload.copies((tokens.len() - done).min(chunk.len())));
             }
             let last = done == tokens.len();
             self.read_chunk(stream, chunk.len(), images, last)?;
@@ -571,7 +571,7 @@ impl<N: Network> Engine<N> {
     /// After a pass over a few tokens was queued: change which experts are in VRAM for the next one, while the GPU is
     /// busy with it.
     fn renew_weights(&self) -> Result<()> {
-        self.offload.as_ref().map_or(Ok(()), |o| o.renew(&self.gpu))
+        self.offload.as_ref().map_or(Ok(()), |o| o.kept.renew(&self.gpu))
     }
 
     /// Before a pass over `t` tokens: have the weights in VRAM that it expects there.

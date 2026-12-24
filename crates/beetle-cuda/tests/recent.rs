@@ -80,3 +80,63 @@ fn slots_have_what_the_tables_say() {
     }
     assert!(hits > 1300 && late < 20, "{hits} of 1600 found, {late} missing late");
 }
+
+/// After a chunk the slots have the experts that it used most, also while others were on their way.
+#[test]
+fn a_chunk_refills_the_slots() {
+    let gpu = Gpu::new(0, &[], Limits::default()).unwrap();
+    let mut rng = Rng::new(5);
+    let memory = layer(&gpu, &mut rng);
+    let parts = [Part { first: 0, bytes: BYTES[0] }, Part { first: COUNT * BYTES[0], bytes: BYTES[1] }];
+    let layers = [None, Some(Source { memory: &memory, parts: parts.to_vec(), count: COUNT })];
+    let recent = Recent::new(&gpu, &layers, 12 * (BYTES[0] + BYTES[1]) + 1024, USED).unwrap().unwrap();
+    let (held, whole) = (recent.of(1).unwrap(), gpu.upload(bytes(&memory)).unwrap());
+    let host = gpu.alloc_pinned(COUNT * 4).unwrap();
+    // the experts from `first` on, the first one `most` times, and each next one once less
+    let picks = |first: usize, most: usize| -> Vec<i32> {
+        (0..most).flat_map(|i| std::iter::repeat_n((first + i) as i32, most - i)).collect()
+    };
+    // which experts have slots, by asking for each
+    let found = || -> Vec<usize> {
+        let all: Vec<i32> = (0..COUNT as i32).collect();
+        let ids = gpu.upload(&all).unwrap();
+        held.split(&gpu, (ids.ptr, 0), COUNT, (host.dev, 0)).unwrap();
+        let slots = gpu.read::<i32>(ids.ptr, COUNT).unwrap();
+        let there = |e: &usize| {
+            let missing = i32::from_le_bytes(bytes(&host)[4 * e..][..4].try_into().unwrap()) >= 0;
+            for (p, part) in parts.iter().enumerate().filter(|_| !missing) {
+                let slot = held.ptr(p) + (slots[*e] as usize * part.bytes) as u64;
+                let want = &bytes(&memory)[part.first + e * part.bytes..][..part.bytes];
+                assert!(gpu.read::<u8>(slot, part.bytes).unwrap() == want, "expert {e}, matrix {p}");
+            }
+            !missing
+        };
+        (0..COUNT).filter(there).collect()
+    };
+    let refill = |picks: &[i32]| {
+        let ids = gpu.upload(picks).unwrap();
+        recent.refill(&gpu, 1, whole.ptr, (ids.ptr, picks.len())).unwrap();
+    };
+    assert_eq!(found(), Vec::from_iter(0..12));
+    // more than there are slots
+    refill(&picks(20, 15));
+    assert_eq!(found(), Vec::from_iter(20..32));
+    // fewer: the ones that nobody asked for go, in the order in which the CPU learns that they were used
+    refill(&picks(0, 5));
+    let five = found();
+    assert_eq!((five.len(), &five[..5]), (12, &[0, 1, 2, 3, 4][..]));
+    recent.learn(&gpu, 1).unwrap();
+    let missing: usize = held.missing().iter().map(|(_, bytes)| bytes).sum();
+    assert_eq!(missing, (COUNT - 12) * (BYTES[0] + BYTES[1]));
+    // the CPU asks for two others, and a chunk comes before their copies are entered
+    for _ in 0..2 {
+        recent.uses.note(1, &[35, 36]);
+    }
+    recent.renew(&gpu, |_| &memory).unwrap();
+    assert!((0..5).all(|e| found().contains(&e)), "the ones that were used most went first");
+    refill(&picks(10, 3));
+    let now = found();
+    assert!(now.len() == 12 && [10, 11, 12].iter().all(|e| now.contains(e)));
+    recent.renew(&gpu, |_| &memory).unwrap();
+    assert_eq!(found(), now);
+}

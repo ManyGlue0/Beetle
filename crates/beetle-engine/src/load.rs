@@ -8,13 +8,14 @@ use anyhow::{Result, ensure};
 use beetle_core::{Gguf, Header, Lora, TensorInfo, Value, codecs};
 use beetle_cpu::{Dense, Gating};
 use beetle_cuda::attention::{Attention, Gate, Heads};
+use beetle_cuda::kept::Packed;
 use beetle_cuda::lora::{self, Change};
 use beetle_cuda::ops::Matrix;
 use beetle_cuda::shortconv::ShortConv;
 use beetle_cuda::{DevBuf, Gpu};
 
 use crate::network::Shape;
-use crate::offload::{self, Block, Homes, Packed};
+use crate::offload::{self, Block, Homes};
 
 /// What is around the layers of every model.
 pub struct Trunk {
@@ -409,9 +410,9 @@ impl<'a> Loader<'a> {
             };
             let of_gate = if g.is_some() { self.change_on_cpu(&gate)? } else { Vec::new() };
             let dense = Dense {
-                gate: g.map(|(w, first)| home.rows(w, first, inner)),
-                up: home.rows(u.0, u.1, inner),
-                down: home.rows(&ff.down, 0, width),
+                gate: g.map(|(w, first)| offload::rows(&home, w, first, inner)),
+                up: offload::rows(&home, u.0, u.1, inner),
+                down: offload::rows(&home, &ff.down, 0, width),
                 gating,
                 changes: [of_gate, self.change_on_cpu(&up)?, self.change_on_cpu(&down)?],
             };

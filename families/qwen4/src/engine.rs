@@ -9,6 +9,7 @@ use anyhow::{Context, Result, ensure};
 use beetle_core::codecs;
 use beetle_core::sampling::{Sampling, sample_allowed};
 use beetle_core::{Gguf, Header, Tokenizer};
+use beetle_cuda::kept;
 use beetle_cuda::kv::KvFormats;
 use beetle_cuda::sampler::Sampler;
 use beetle_cuda::{DevBuf, Gpu, Graph, Limits};
@@ -19,11 +20,11 @@ use beetle_vision::{Home, Needs, Reader, Vision};
 use crate::chat::Chat;
 use crate::config::Config;
 use crate::draft::Drafting;
-use crate::offload::{self, CPU_TOKENS, Offload};
+use crate::offload::{CPU_TOKENS, Offload};
 use crate::pass::{Pass, Tokens};
 use crate::state::{Scratch, Shape, State};
 use crate::stream::Stream;
-use crate::weights::{EMBEDDINGS, ENGRAM_TABLE, EXPERTS, Weights, expert_bytes, vram_bytes};
+use crate::weights::{EMBEDDINGS, ENGRAM_TABLE, Weights, expert_bytes, vram_bytes};
 
 const MIB: usize = 1 << 20;
 /// Tokens of a prompt that are processed at once, and with little room.
@@ -51,6 +52,9 @@ pub struct Options {
     pub chunk: Option<usize>,
     /// Layers whose experts stay in RAM; if not given, as few as needed for the rest to fit.
     pub cpu_layers: Option<usize>,
+    /// VRAM for experts in RAM that were used lately, in bytes. If not given: none with this many `cpu_layers`, and
+    /// otherwise what is left.
+    pub recent: Option<usize>,
     /// The most RAM for experts, in bytes. If they need more, they stay on the disk, and the ones used most are kept in
     /// VRAM and RAM.
     pub ram: Option<usize>,
@@ -81,6 +85,7 @@ impl Default for Options {
             draft_window: None,
             chunk: None,
             cpu_layers: None,
+            recent: None,
             ram: None,
             stream: None,
             readers: 8,
@@ -176,7 +181,7 @@ impl Options {
             head: decided.then_some(self.drafts(cfg) > 0),
             cpu_layers: self.cpu_layers,
             ram: self.ram,
-            recent: None,
+            recent: self.recent,
         }
     }
 }
@@ -217,8 +222,8 @@ fn footprint<'a>(model: &'a Header, cfg: &'a Config, options: &Options) -> Resul
         places: if options.stream.is_some() { &[Place::Disk] } else { &[Place::Gpu, Place::Cpu, Place::Disk] },
         order: None,
         keep_head: false,
-        recent: false,
-        buffer: Box::new(|_, bytes| offload::room(bytes, EXPERTS.len())),
+        recent: true,
+        buffer: Box::new(|_, bytes| kept::room(bytes)),
     })
 }
 
@@ -258,14 +263,14 @@ impl Engine {
         let Plan { chunk, head, ref places, .. } = plan;
         let elsewhere = footprint.experts.iter().zip(places).filter(|(_, place)| **place != Place::Gpu);
         let buffer = match elsewhere.map(|(bytes, _)| *bytes).max() {
-            Some(bytes) => Some(gpu.alloc(offload::room(bytes, EXPERTS.len()))?),
+            Some(bytes) => Some(gpu.alloc(kept::room(bytes))?),
             None => None,
         };
         let homes = (&places[..], buffer.as_ref().map_or(0, |b| b.ptr));
         let mut weights = Weights::load(&gpu, &model, &cfg, head, homes, &mut |done| progress(done, cfg.n_layer))?;
         let streamed = plan.count(Place::Disk) > 0;
         let (offload, buffer) = match buffer {
-            Some(buffer) if !streamed => (Some(Offload::new(&gpu, &cfg, &mut weights, buffer)?), None),
+            Some(buffer) if !streamed => (Some(Offload::new(&gpu, &cfg, &mut weights, buffer, plan.recent)?), None),
             buffer => (None, buffer),
         };
         gpu.sync()?;
@@ -382,7 +387,12 @@ impl Engine {
 
     /// Layers whose experts are in RAM.
     pub fn cpu_layers(&self) -> usize {
-        self.offload.as_ref().map_or(0, Offload::layers)
+        self.offload.as_ref().map_or(0, |o| o.kept.count())
+    }
+
+    /// How many of their experts are in VRAM too, because they were used lately.
+    pub fn recent_experts(&self) -> usize {
+        self.offload.as_ref().map_or(0, |o| o.kept.recent_experts())
     }
 
     /// Go on with loading the experts that earlier runs used most. Returns whether some are left.
@@ -437,7 +447,7 @@ impl Engine {
             self.streams[stream].tokens.extend_from_slice(chunk);
             done += chunk.len();
             if let Some(offload) = &self.offload {
-                offload.more.set((tokens.len() - done).min(self.chunk) > CPU_TOKENS);
+                offload.kept.more.set((tokens.len() - done).min(self.chunk) > CPU_TOKENS);
             }
             self.read_chunk(stream, chunk.len(), images, done == tokens.len())?;
             if done < tokens.len() && !reading(done) {
@@ -591,7 +601,9 @@ impl Engine {
 
     /// Get the experts ready for a pass over a few tokens.
     fn settle_experts(&self) -> Result<()> {
-        self.offload.as_ref().map_or(Ok(()), |o| o.settle(&self.gpu))
+        let Some(Offload { kept, .. }) = &self.offload else { return Ok(()) };
+        kept.settle(&self.gpu)?;
+        kept.renew(&self.gpu)
     }
 
     /// An error if the CPU failed to compute experts in a pass that is done.

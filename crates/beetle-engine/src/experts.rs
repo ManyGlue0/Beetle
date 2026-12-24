@@ -3,13 +3,14 @@
 use anyhow::{Result, bail, ensure};
 use beetle_core::Header;
 use beetle_cpu::{Gating, Projection};
+use beetle_cuda::kept::Slots;
 use beetle_cuda::ops::{self, GroupRoom, Matrix, Routed, Rows};
 use beetle_cuda::{DevBuf, args};
 use beetle_runtime::Place;
 
 use crate::load::{Loader, check};
 use crate::network::Network;
-use crate::offload::{Block, Input, Later, Route, Slots};
+use crate::offload::{self, Block, Input, Later, Route};
 use crate::pass::Pass;
 
 /// Most experts, and most that a token goes to.
@@ -162,7 +163,7 @@ impl Loader<'_> {
         let changed = experts.gate_up.iter().chain([&experts.down]).any(|w| !w.changes.is_empty());
         ensure!(!changed, "the adapter changes the routed experts of layer {l}, which is not supported");
         if let (Some(homes), Some(home)) = (&self.homes, home) {
-            let whole = |m: &Matrix, step| Projection { rows: home.rows(m, 0, m.n), first: 0, step };
+            let whole = |m: &Matrix, step| Projection { rows: offload::rows(&home, m, 0, m.n), first: 0, step };
             let (gate, up) = match &experts.gate_up[..] {
                 [up] if !of.gating.is_gated() => (None, whole(up, of.inner)),
                 [both] => {

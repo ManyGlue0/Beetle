@@ -4,8 +4,11 @@
 //! Which experts are there changes between passes. One that comes back after a few passes takes the place of the one
 //! that was used least recently: that leaves the table first, then the copy starts beside the launches, and the new one
 //! is entered when it is done. A pass finds the experts in the table itself (`split`), so it can be recorded.
+//!
+//! For a chunk of a prompt all experts of a layer are in VRAM for a moment. Then the slots go to the ones that it used
+//! most (`refill`), so that writing starts with the right ones.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -16,15 +19,17 @@ use crate::{CopyQueue, DevBuf, Event, Gpu, HostBuf, Param, args};
 /// An expert that is used again after no more passes than this is worth a slot.
 const CLOSE: u32 = 64;
 /// Most experts that are copied at once.
-const AT_ONCE: usize = 8;
+const AT_ONCE: usize = 48;
 /// Most that wait for it: the CPU notes them again at their next use.
 const WAITING: usize = 256;
+/// The most used experts of a chunk count as used within so many passes, the ones used most as the last.
+const CHUNK: usize = 32;
 /// Between the slots of different matrices, for kernels that read past the end of one.
 const GAP: usize = 256;
 
 /// As in `bt_recent_change`: places in the table and slots, or -1.
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Changes([[i32; 2]; 2 * AT_ONCE]);
 
 // SAFETY: it is laid out like the struct of the kernel
@@ -80,6 +85,8 @@ pub struct Held {
     table: u64,
     entry: usize,
     count: usize,
+    /// Only the table on the GPU says which experts are there since a refill.
+    stale: Cell<bool>,
 }
 
 impl Held {
@@ -92,7 +99,8 @@ impl Held {
         self.ptrs[part]
     }
 
-    /// Split `n` picks: `ids` and `weights` become those for the slots, and the CPU's are written to `cpu`.
+    /// Split `n` picks: `ids` and `weights` become those for the slots, and the CPU's are written to `cpu`. The
+    /// weights of both can be 0 for none.
     pub fn split(&self, gpu: &Gpu, (ids, weights): (u64, u64), n: usize, cpu: (u64, u64)) -> Result<()> {
         gpu.launch("bt_recent_split", n.div_ceil(128).min(16), 128, args![
             self.table, self.slots() as i32, ids, weights, n as i32, cpu.0, cpu.1,
@@ -129,7 +137,12 @@ impl Held {
 pub struct Recent {
     layers: Vec<Option<Held>>,
     pub uses: Arc<Uses>,
+    /// For each layer as many places as the largest one has experts: the slots of its experts, and after all of those
+    /// the orders of the last refills.
     tables: DevBuf,
+    places: usize,
+    /// For `refill`: the slots of the experts that are new there.
+    moves: DevBuf,
     _slots: DevBuf,
     /// The layer, the expert and the slot of each copy that is under way.
     coming: RefCell<Vec<(usize, usize, usize)>>,
@@ -158,7 +171,7 @@ impl Recent {
             return Ok(None);
         }
         let count = layers.iter().flatten().map(|l| l.count).max().unwrap_or(0);
-        let (memory, tables) = (gpu.alloc(bytes)?, gpu.alloc(layers.len() * count * 4)?);
+        let (memory, tables) = (gpu.alloc(bytes)?, gpu.alloc(2 * layers.len() * count * 4)?);
         let (queue, mut next) = (gpu.copy_queue()?, memory.ptr);
         let mut table = vec![-1i32; layers.len() * count];
         let mut held = Vec::with_capacity(layers.len());
@@ -184,6 +197,7 @@ impl Recent {
                 table: tables.at(entry * 4),
                 entry,
                 count: source.count,
+                stale: Cell::new(false),
             }));
         }
         ensure!(next <= memory.ptr + memory.bytes as u64, "the slots take more room than planned");
@@ -198,6 +212,8 @@ impl Recent {
             layers: held,
             uses: uses.into(),
             tables,
+            places: layers.len() * count,
+            moves: gpu.alloc(count * 4)?,
             _slots: memory,
             coming: RefCell::default(),
             queue,
@@ -211,21 +227,89 @@ impl Recent {
         self.layers.get(layer)?.as_ref()
     }
 
+    /// While all of a layer's experts are in VRAM, from `all` on: give the slots to the ones that `n` picks go to most.
+    pub fn refill(&self, gpu: &Gpu, layer: usize, all: u64, (ids, n): (u64, usize)) -> Result<()> {
+        let Some(held) = self.of(layer) else { return Ok(()) };
+        if !self.coming.borrow().is_empty() {
+            self.done.sync()?;
+            let arrived = self.arrived()?;
+            self.change(gpu, &arrived)?;
+        }
+        let (slots, order) = (held.slots() as i32, held.table + (self.places * 4) as u64);
+        let args = args![held.table, ids, n as i32, held.count as i32, slots, self.moves.ptr, order];
+        gpu.launch("bt_recent_choose", 1, 256, args)?;
+        for (part, slots) in held.parts.iter().zip(&held.ptrs) {
+            let blocks = (part.bytes.div_ceil(16 * 256).min(64), held.count);
+            let all = all + part.first as u64;
+            gpu.launch("bt_recent_refill", blocks, 256, args![self.moves.ptr, all, *slots, part.bytes as i64])?;
+        }
+        held.stale.set(true);
+        Ok(())
+    }
+
+    /// Before the CPU needs to know which experts of a layer are in slots.
+    pub fn learn(&self, gpu: &Gpu, layer: usize) -> Result<()> {
+        if self.of(layer).is_some_and(|held| held.stale.get()) { self.learn_all(gpu) } else { Ok(()) }
+    }
+
+    /// Read what refills have changed.
+    fn learn_all(&self, gpu: &Gpu) -> Result<()> {
+        let stale = |(l, held): (usize, &'_ Option<Held>)| held.as_ref().is_some_and(|h| h.stale.get()).then_some(l);
+        let stale: Vec<usize> = self.layers.iter().enumerate().filter_map(stale).collect();
+        if stale.is_empty() {
+            return Ok(());
+        }
+        let all: Vec<i32> = gpu.read(self.tables.ptr, 2 * self.places)?;
+        for l in stale {
+            let (held, notes) = (self.of(l).expect("it is stale"), &self.uses.layers[l]);
+            let mut experts = held.experts.borrow_mut();
+            let slots = experts.len();
+            experts.fill(None);
+            let now = notes.passes.fetch_add(CHUNK as u32, Ordering::Relaxed) + CHUNK as u32;
+            for e in 0..held.count {
+                let (slot, order) = (all[held.entry + e], all[self.places + held.entry + e]);
+                if slot >= 0 {
+                    experts[slot as usize] = Some(e);
+                }
+                if order >= 0 {
+                    let back = (order as usize * CHUNK / slots).min(CHUNK) as u32;
+                    notes.last[e].store(now - back, Ordering::Relaxed);
+                }
+            }
+            held.stale.set(false);
+        }
+        Ok(())
+    }
+
+    /// The changes that enter the experts whose copies are done.
+    fn arrived(&self) -> Result<Vec<[i32; 2]>> {
+        let enter = |(l, e, slot): (usize, usize, usize)| {
+            let held = self.of(l).context("a layer without slots")?;
+            held.experts.borrow_mut()[slot] = Some(e);
+            Ok([(held.entry + e) as i32, slot as i32])
+        };
+        self.coming.borrow_mut().drain(..).map(enter).collect()
+    }
+
+    /// Change the tables on the GPU.
+    fn change(&self, gpu: &Gpu, changes: &[[i32; 2]]) -> Result<()> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let mut all = Changes([[0; 2]; 2 * AT_ONCE]);
+        all.0[..changes.len()].copy_from_slice(changes);
+        gpu.launch("bt_recent_change", 1, 128, args![self.tables.ptr, all, changes.len() as i32])
+    }
+
     /// Between passes: enter the experts that have arrived, and start to copy others that are worth a slot. `memory`:
     /// of a layer.
     pub fn renew<'a>(&self, gpu: &Gpu, memory: impl Fn(usize) -> &'a HostBuf) -> Result<()> {
-        let mut coming = self.coming.borrow_mut();
-        let mut changes: Vec<[i32; 2]> = Vec::new();
-        if !coming.is_empty() {
-            if !self.done.reached()? {
-                return Ok(());
-            }
-            for (l, e, slot) in coming.drain(..) {
-                let held = self.of(l).context("a layer without slots")?;
-                held.experts.borrow_mut()[slot] = Some(e);
-                changes.push([(held.entry + e) as i32, slot as i32]);
-            }
+        if !self.coming.borrow().is_empty() && !self.done.reached()? {
+            return Ok(());
         }
+        self.learn_all(gpu)?;
+        let mut changes = self.arrived()?;
+        let mut coming = self.coming.borrow_mut();
         let wanted = std::mem::take(&mut *self.uses.wanted.lock().unwrap());
         for (l, e) in wanted.into_iter().rev() {
             if coming.len() == AT_ONCE {
@@ -246,11 +330,7 @@ impl Recent {
             changes.push([old, -1]);
             coming.push((l, e, slot));
         }
-        if !changes.is_empty() {
-            let mut all = Changes::default();
-            all.0[..changes.len()].copy_from_slice(&changes);
-            gpu.launch("bt_recent_change", 1, 32, args![self.tables.ptr, all, changes.len() as i32])?;
-        }
+        self.change(gpu, &changes)?;
         if coming.is_empty() {
             return Ok(());
         }
