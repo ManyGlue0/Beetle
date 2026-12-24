@@ -22,8 +22,13 @@ use crate::layout::Layer;
 use crate::pack::Packed;
 use crate::profile::Profile;
 
-/// What a use counts for after `n` more tokens: this to the power of `n`. Half after 350.
-const DECAY: f64 = 0.998;
+/// What a pick counts for after `n` more tokens: this to the power of `n`. Half after 17. A text keeps going to the
+/// same experts for a while: with GLM-5.3-Flash and room for 32% of them, 21% of those that a token picks are missing
+/// with 0.93 to 0.96, and 30% with 0.998.
+const DECAY: f64 = 0.96;
+/// What an expert is worth that got all picks of its layer in earlier runs. That only decides between experts that
+/// were not picked lately.
+const PRIOR: f32 = 10.0;
 /// Slots every size of expert gets in each tier, enough to keep a layer's reads and copies going.
 const MIN_SLOTS: usize = 24;
 /// RAM slots allocated at a time.
@@ -33,6 +38,8 @@ const CUSHION: usize = 1 << 30;
 /// Reads under way at a time: those a layer waits for, and those ahead of need. More does not make an SSD faster.
 const URGENT: usize = 12;
 const EARLY: usize = 12;
+/// VRAM slots emptied ahead of need.
+const EMPTY: usize = 8;
 
 pub struct Config {
     /// Bytes for each tier.
@@ -56,6 +63,8 @@ pub struct Stats {
     /// Experts read ahead of need, and how many of those were then asked for.
     pub early: u64,
     pub early_used: u64,
+    /// Experts copied back to RAM when they left the VRAM.
+    pub kept: u64,
 }
 
 /// What a layer still has to get into VRAM.
@@ -81,7 +90,7 @@ struct RamSlot {
     state: State,
     /// Read ahead of need and not asked for yet.
     early: bool,
-    /// Its last copy to VRAM.
+    /// Its last copy to VRAM or from there.
     copied: Event,
 }
 
@@ -89,6 +98,8 @@ struct VramSlot {
     key: Option<Key>,
     filled: Event,
     used: Event,
+    /// Its last copy back to RAM.
+    left: Event,
 }
 
 /// The slots for experts of one size.
@@ -96,6 +107,8 @@ struct Class {
     bytes: usize,
     ram: Vec<RamSlot>,
     vram: Vec<VramSlot>,
+    /// The slots in VRAM without an expert, the one that was emptied first at the front.
+    empty: VecDeque<usize>,
     chunks: Vec<HostBuf>,
     device: DevBuf,
 }
@@ -107,9 +120,11 @@ struct Expert {
     vram: Option<u32>,
     /// The layer being fetched needs it.
     held: bool,
-    /// Uses, faded to when it was last used, and when that was.
+    /// Picks by tokens, faded to when it was last picked, and when that was, on the clock of its layer.
     recent: f32,
     last: u64,
+    /// The token that it was read ahead of need for, on the same clock.
+    wanted: u64,
     /// What earlier runs say.
     prior: f32,
     uses: u64,
@@ -136,6 +151,8 @@ pub struct Store {
     // The readers write into the slots and the copies read them, so these two go first.
     readers: Readers,
     copies: CopyQueue,
+    /// Copies from VRAM to RAM, which PCIe does at the same time as the others.
+    back: CopyQueue,
     classes: Vec<Class>,
     layers: Vec<Layer>,
     /// The class of each layer.
@@ -153,6 +170,8 @@ pub struct Store {
     arriving: VecDeque<Expected>,
     /// `DECAY` to the power of the index.
     fade: Vec<f32>,
+    /// The tokens that each layer has chosen experts for.
+    clocks: Vec<u64>,
     /// Tokens so far, those of the profile included.
     now: u64,
     pub stats: Stats,
@@ -203,9 +222,10 @@ impl Class {
     fn new(gpu: &Gpu, bytes: usize, in_vram: usize) -> Result<Self> {
         // kernels may read a little past the end of a matrix
         let device = gpu.alloc(in_vram * bytes + PAGE).context("allocating VRAM for experts")?;
-        let slot = |_| Ok(VramSlot { key: None, filled: gpu.event()?, used: gpu.event()? });
+        let slot = |_| Ok(VramSlot { key: None, filled: gpu.event()?, used: gpu.event()?, left: gpu.event()? });
         let vram = (0..in_vram).map(slot).collect::<Result<_>>()?;
-        Ok(Self { bytes, ram: Vec::new(), vram, chunks: Vec::new(), device })
+        let empty = (0..in_vram).collect();
+        Ok(Self { bytes, ram: Vec::new(), vram, empty, chunks: Vec::new(), device })
     }
 
     /// One more chunk of slots in RAM, of which there will be no more than `most`.
@@ -263,18 +283,20 @@ impl Store {
         let mut store = Self {
             readers: Readers::new(&paths, config.readers)?,
             copies: gpu.copy_queue()?,
+            back: gpu.copy_queue()?,
             classes,
             class,
             places,
             packed,
             experts: vec![Expert::default(); (last + 1) * per_layer],
             per_layer,
+            clocks: vec![0; layers.len()],
             layers,
             held: Vec::new(),
             reading: HashMap::new(),
             expected: VecDeque::new(),
             arriving: VecDeque::new(),
-            fade: (0..8192).map(|n| DECAY.powi(n) as f32).collect(),
+            fade: (0..256).map(|n| DECAY.powi(n) as f32).collect(),
             now: config.profile.tokens,
             stats: Stats::default(),
         };
@@ -294,8 +316,7 @@ impl Store {
         for (key, n) in uses {
             let e = self.expert_mut(key);
             e.uses = n;
-            // what an average layer would have used it in its last 400 picks
-            e.prior = 400.0 * n as f32 / totals[usize::from(key.0)].max(1) as f32;
+            e.prior = PRIOR * n as f32 / totals[usize::from(key.0)].max(1) as f32;
         }
     }
 
@@ -334,7 +355,7 @@ impl Store {
         self.readers.busy()
     }
 
-    /// `tokens` more tokens were processed; earlier uses count for less from now on.
+    /// `tokens` more tokens were processed.
     pub fn advance(&mut self, tokens: usize) {
         self.now += tokens as u64;
     }
@@ -355,18 +376,38 @@ impl Store {
         (self.layers[at].index as u16, expert)
     }
 
-    /// How much an expert was used of late.
-    fn worth(&self, e: &Expert) -> f32 {
-        e.recent * self.fade.get((self.now - e.last) as usize).copied().unwrap_or(0.0) + e.prior
+    /// What a pick counts for after so many tokens.
+    fn faded(&self, tokens: u64) -> f32 {
+        self.fade.get(tokens as usize).copied().unwrap_or(0.0)
     }
 
-    fn used(&mut self, key: Key) {
-        let now = self.now;
-        let faded = self.fade.get((now - self.expert(key).last) as usize).copied().unwrap_or(0.0);
-        let e = self.expert_mut(key);
-        e.recent = e.recent * faded + 1.0;
-        e.last = now;
-        e.uses += 1;
+    /// How much an expert is worth keeping: how much it was picked of late.
+    fn worth(&self, key: Key) -> f32 {
+        let (e, clock) = (self.expert(key), self.places[usize::from(key.0)].map_or(0, |at| self.clocks[at]));
+        // one read for the layer's next token counts as picked until the layer has chosen
+        e.recent * self.faded(clock - e.last) + e.prior + f32::from(e.wanted > clock)
+    }
+
+    /// The experts that a layer picks for each of some tokens, one after the other. Those picked lately stay longest.
+    /// To be called before they are fetched.
+    pub fn picked<T: IntoIterator<Item = u16>>(
+        &mut self,
+        layer: usize,
+        tokens: impl IntoIterator<Item = T>,
+    ) -> Result<()> {
+        let at = self.place(layer)?;
+        for experts in tokens {
+            self.clocks[at] += 1;
+            let clock = self.clocks[at];
+            for expert in experts {
+                ensure!(usize::from(expert) < self.per_layer, "layer {layer} has no expert {expert}");
+                let key = self.key(at, expert);
+                let faded = self.faded(clock - self.expert(key).last);
+                let e = self.expert_mut(key);
+                (e.recent, e.last) = (e.recent * faded + 1.0, clock);
+            }
+        }
+        Ok(())
     }
 
     fn hold(&mut self, key: Key) {
@@ -392,11 +433,13 @@ impl Store {
             }
             let e = self.expert(slot.key);
             let twice = e.vram.is_some();
-            if (e.held && !twice) || (settled && !slot.copied.reached()?) {
+            if e.held && !twice {
                 continue;
             }
-            let worth = self.worth(e);
-            if worst.is_none_or(|(_, t, w)| goes_first((twice, worth), (t, w))) {
+            let worth = self.worth(slot.key);
+            // the driver is asked last, as that takes longest
+            let better = worst.is_none_or(|(_, t, w)| goes_first((twice, worth), (t, w)));
+            if better && (!settled || slot.copied.reached()?) {
                 worst = Some((i, twice, worth));
             }
         }
@@ -421,24 +464,66 @@ impl Store {
         Ok(Some(slot))
     }
 
+    /// An empty VRAM slot, for copies that wait for its last events.
     fn make_room_in_vram(&mut self, class: usize) -> Result<usize> {
-        let mut worst: Option<(usize, f32)> = None;
+        if self.classes[class].empty.is_empty() {
+            let vacated = self.vacate(class)?;
+            ensure!(vacated, "a layer needs more experts at a time than there are slots in VRAM");
+        }
+        Ok(self.classes[class].empty.pop_front().expect("there is one"))
+    }
+
+    /// Empty the VRAM slots that the next experts will need, so that these do not wait for the copies back to RAM.
+    fn vacate_some(&mut self, class: usize) -> Result<()> {
+        while self.classes[class].empty.len() < EMPTY && self.vacate(class)? {}
+        Ok(())
+    }
+
+    /// Empty the VRAM slot of the expert worth least. False if the layer being fetched needs them all.
+    fn vacate(&mut self, class: usize) -> Result<bool> {
+        let mut worst: Option<(usize, Key, f32)> = None;
         for (i, slot) in self.classes[class].vram.iter().enumerate() {
-            let Some(key) = slot.key else { return Ok(i) };
-            let e = self.expert(key);
-            if e.held {
-                continue;
-            }
-            let worth = self.worth(e);
-            if worst.is_none_or(|(_, w)| worth < w) {
-                worst = Some((i, worth));
+            let Some(key) = slot.key.filter(|&key| !self.expert(key).held) else { continue };
+            let worth = self.worth(key);
+            if worst.is_none_or(|(.., w)| worth < w) {
+                worst = Some((i, key, worth));
             }
         }
-        let (slot, _) = worst.context("a layer needs more experts at a time than there are slots in VRAM")?;
-        if let Some(key) = self.classes[class].vram[slot].key.take() {
-            self.expert_mut(key).vram = None;
+        let Some((slot, key, _)) = worst else { return Ok(false) };
+        self.keep_in_ram(class, slot, key)?;
+        self.expert_mut(key).vram = None;
+        let c = &mut self.classes[class];
+        c.vram[slot].key = None;
+        c.empty.push_back(slot);
+        Ok(true)
+    }
+
+    /// Copy an expert that is about to leave its VRAM slot back to RAM, unless it is there or all others in RAM are
+    /// worth more. That takes a fifth of the time that reading it again would.
+    fn keep_in_ram(&mut self, class: usize, slot: usize, key: Key) -> Result<()> {
+        if self.expert(key).ram.is_some() {
+            return Ok(());
         }
-        Ok(slot)
+        let Some(to) = self.worst_in_ram(class, true)? else { return Ok(()) };
+        let other = &self.classes[class].ram[to];
+        if other.state == State::Ready {
+            let other = other.key;
+            if self.expert(other).vram.is_none() && self.worth(other) >= self.worth(key) {
+                return Ok(());
+            }
+            self.expert_mut(other).ram = None;
+        }
+        let c = &mut self.classes[class];
+        self.back.wait_for(&c.vram[slot].filled)?;
+        self.back.wait_for(&c.vram[slot].used)?;
+        // SAFETY: the slot is settled, and whoever uses it from now on waits for `copied`
+        unsafe { self.back.copy_back(&c.chunks[to / CHUNK], to % CHUNK * c.bytes, c.vram_at(slot), c.bytes)? };
+        self.back.mark(&c.ram[to].copied)?;
+        self.back.mark(&c.vram[slot].left)?;
+        (c.ram[to].key, c.ram[to].state, c.ram[to].early) = (key, State::Ready, false);
+        self.expert_mut(key).ram = Some(to as u32);
+        self.stats.kept += 1;
+        Ok(())
     }
 
     /// Start to read an expert into RAM; None if there is no room.
@@ -521,6 +606,8 @@ impl Store {
         let to = self.make_room_in_vram(class)?;
         let c = &mut self.classes[class];
         self.copies.wait_for(&c.vram[to].used)?;
+        self.copies.wait_for(&c.vram[to].left)?;
+        self.copies.wait_for(&c.ram[from].copied)?;
         self.copies.copy(c.vram_at(to), &c.chunks[from / CHUNK], from % CHUNK * c.bytes, c.bytes)?;
         self.copies.mark(&c.vram[to].filled)?;
         self.copies.mark(&c.ram[from].copied)?;
@@ -555,7 +642,7 @@ impl Store {
             if self.expert(key).held {
                 continue; // it is in the list twice
             }
-            self.used(key);
+            self.expert_mut(key).uses += 1;
             self.hold(key);
             self.stats.uses += 1;
             let e = *self.expert(key);
@@ -617,6 +704,7 @@ impl Store {
             {
                 out.push((expert, self.copy(gpu, f.at, expert)?));
                 self.read_more(f)?;
+                self.vacate_some(self.class[f.at])?;
             }
             if !out.is_empty() || (f.reading.is_empty() && f.disk.is_empty()) {
                 return Ok(out);
@@ -665,6 +753,7 @@ impl Store {
             if self.read(at, expert, true)?.is_none() {
                 break;
             }
+            self.expert_mut(self.key(at, expert)).wanted = self.clocks[at] + 1;
             early += 1;
         }
         Ok(())
@@ -747,7 +836,7 @@ impl Store {
             let Some(slot) = known.ram.filter(|_| known.vram.is_none()) else { continue };
             if self.classes[class].ram[slot as usize].state == State::Reading {
                 self.arriving.push_back(e);
-            } else if e.vram && self.classes[class].vram.iter().any(|s| s.key.is_none()) {
+            } else if e.vram && !self.classes[class].empty.is_empty() {
                 self.upload(e.at, e.expert)?;
             }
         }

@@ -91,6 +91,7 @@ impl Random {
 
 /// Fetch experts and compare every byte that arrives.
 fn check(gpu: &Gpu, store: &mut Store, layer: usize, experts: &[u16], most: usize) {
+    store.picked(layer, [experts.iter().copied()]).unwrap();
     let mut fetch = store.fetch(layer, experts).unwrap();
     let mut seen = Vec::new();
     loop {
@@ -147,7 +148,7 @@ fn experts_arrive_whole() {
         random_use(&gpu, &mut store, 40);
         let s = store.stats;
         println!("{s:?}, disk busy {:?}", store.disk_busy());
-        assert!(s.in_vram > 100 && s.in_ram > 100 && s.early > 20 && s.early_used > 5);
+        assert!(s.in_vram > 100 && s.in_ram > 100 && s.early > 20 && s.early_used > 5 && s.kept > 100);
         assert!(s.in_vram + s.in_ram < s.uses && s.early_used <= s.early);
         runs.push(store.profile());
     }
@@ -178,6 +179,36 @@ fn a_store_starts_with_the_experts_used_most() {
     let profile = store.profile();
     assert_eq!((profile.uses[&(4, 49)], profile.uses.contains_key(&(9, 0))), (49 * 4 + 4 + 1, false));
     random_use(&gpu, &mut store, 10);
+}
+
+#[test]
+fn experts_picked_lately_stay() {
+    let gpu = Gpu::new(0, &[], Limits::default()).unwrap();
+    let model = Model::new("lately");
+    // earlier runs used others
+    let uses = (2..6).flat_map(|layer| (30..60).map(move |e| ((layer, e), 1000))).collect();
+    let mut store = model.store(&gpu, None, 30, Profile { tokens: 1000, uses });
+    store.preload(|_, _| {}).unwrap();
+    // a long pass picks many experts once and a few again and again
+    let token = |t: u16| [1, 2, 3, 4, 5 + t % 20];
+    store.picked(2, (0..40).map(token)).unwrap();
+    let all: Vec<u16> = (1..25).collect();
+    let mut fetch = store.fetch(2, &all).unwrap();
+    while let ready = store.next(&gpu, &mut fetch, 4).unwrap()
+        && !ready.is_empty()
+    {
+        store.done(&gpu, 2, ready.iter().map(|r| r.0)).unwrap();
+    }
+    // others of the same size come and go
+    for round in 0..12 {
+        let experts: Vec<u16> = (0..4).map(|i| 5 + (round * 4 + i) % 50).collect();
+        check(&gpu, &mut store, 3, &experts, 4);
+    }
+    assert!((1..5).all(|e| store.has(2, e)));
+    store.stats = Default::default();
+    check(&gpu, &mut store, 2, &[1, 2, 3, 4], 4);
+    assert_eq!(store.stats.in_vram + store.stats.in_ram, 4);
+    assert!(store.picked(2, [[60]]).is_err() && store.picked(1, [[0]]).is_err());
 }
 
 #[test]

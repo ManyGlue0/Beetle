@@ -344,6 +344,7 @@ impl Pass<'_> {
         let scores = gpu.read::<f32>(b.scores.ptr, t * n * (1 + next.is_some() as usize))?;
         let (own, guess) = scores.split_at(t * n);
         let routes = self.route(&layer.router, own, tokens, |e| store.has(l, e));
+        store.picked(l, routes.iter().map(|route| route.iter().map(|&(e, _)| e)))?;
 
         // as many tokens at a time as there is room for their experts, which is all of them unless memory is short
         let most = (store.capacity()[0].0 / 2).max(c.n_expert_used);

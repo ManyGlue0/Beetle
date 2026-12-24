@@ -232,7 +232,7 @@ struct Load {
     #[arg(long)]
     ctx: Option<usize>,
     /// Tokens to guess ahead per pass; Qwen4: 0 to 7, 2 if there is room for the head that guesses; GLM: 0 or 1;
-    /// Inkling: 0 to 7, 3 if there is a model that guesses and room for it; Qwen3.5: 0 to 7, as many as pay (up to 5)
+    /// Inkling: 0 to 7, all if there is a model that guesses and room for it; Qwen3.5: 0 to 7, as many as pay (up to 5)
     /// if there is a head that guesses and room for it
     #[arg(long)]
     draft: Option<usize>,

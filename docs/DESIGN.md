@@ -208,10 +208,24 @@ GPU. For GLM there is little to gain: about 18% of the 336 experts a token uses 
 which PCIe 4 copies in roughly 20 ms of a token's 270, largely while the disk is still reading others. This is an
 estimate from the counts, not a measurement of experts on the CPU.
 
-**Expert store.** GLM-SSD's two-tier cache is the base: frequency-based eviction, a learned profile of hot experts,
-prefetch of the next layer's likely experts, demand reads ahead of prefetches, and an optional repacked file with one
-read per expert. It is already independent of the model apart from three tensor names. Reads go through one interface
-with two backends: unbuffered overlapped reads on Windows, `O_DIRECT` reads from several threads on Linux.
+**Expert store.** GLM-SSD's two-tier cache is the base: a learned profile of hot experts, prefetch of the next layer's
+likely experts, demand reads ahead of prefetches, and an optional repacked file with one read per expert. It is already
+independent of the model apart from three tensor names. Reads go through one interface with two backends: unbuffered
+overlapped reads on Windows, `O_DIRECT` reads from several threads on Linux.
+
+What it keeps was changed after 0.1.0, with a recording of the experts that GLM-5.3-Flash picks in eight chats, of which
+about a third fit in memory. 75% of its writing time was spent waiting for the SSD.
+
+- **By token, and soon forgotten.** GLM-SSD counted a use per pass, for hundreds of tokens, and what earlier runs had
+  used weighed as much. Now each token's picks count, also those of a prompt, and half as much after 17 tokens. The
+  profile only decides between experts that were not picked lately, and what is there before the first prompt. In the
+  recording that takes the misses from 30% to 21%; knowing the future would give 9%. The router's scores of the experts
+  it did not pick add nothing to that.
+- **Back to RAM.** The room in RAM and VRAM is for different experts, as RAM gives up those that are in VRAM too. So an
+  expert that left VRAM was gone, though RAM still had others that had not been picked for longer. Now it is copied back,
+  in the other direction of PCIe, while others come. A few slots are emptied ahead of need, so that nothing waits for it.
+
+Together they halve what is read per token, 0.9 GiB before. The picks of the model are the same.
 
 **Budgets.** Every device and pinned allocation is charged to a budget and refused beyond it, as in the newest
 GLM-SSD. Its hard cap on resident RAM is a Windows call, and Linux needs an equivalent (**open**).

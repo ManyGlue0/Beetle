@@ -91,6 +91,8 @@ impl Buffered {
         let mut experts: Vec<u16> = ids.iter().map(|&id| id as u16).collect();
         experts.sort_unstable();
         experts.dedup();
+        let tokens = ids.chunks((ids.len() / t.max(1)).max(1));
+        store.picked(layer, tokens.map(|ids| ids.iter().map(|&id| id as u16)))?;
         let mut fetch = store.fetch(layer, &experts)?;
         loop {
             let ready = store.next(gpu, &mut fetch, ARRIVALS)?;

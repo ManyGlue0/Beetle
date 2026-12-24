@@ -168,7 +168,7 @@ impl Event {
     }
 }
 
-/// Copies from the host that run while the GPU computes.
+/// Copies between the host and the GPU that run while it computes.
 pub struct CopyQueue(Arc<CudaStream>);
 
 /// One copy at a time that runs while the GPU computes.
@@ -261,6 +261,19 @@ impl CopyQueue {
     /// that is done.
     pub fn copy(&self, dst: u64, src: &HostBuf, offset: usize, bytes: usize) -> Result<()> {
         copy(&self.0, dst, src, offset, bytes)
+    }
+
+    /// Queue a copy of `bytes` bytes at `src` on the GPU into a buffer, `offset` bytes from its start.
+    ///
+    /// # Safety
+    /// Nothing may use that part of the buffer until the copy is done.
+    pub unsafe fn copy_back(&self, dst: &HostBuf, offset: usize, src: u64, bytes: usize) -> Result<()> {
+        let end = offset.checked_add(bytes).filter(|&end| end <= dst.bytes);
+        ensure!(end.is_some(), "{bytes} bytes from {offset} on of a buffer of {}", dst.bytes);
+        self.0.context().bind_to_thread()?;
+        // SAFETY: the buffer is that long, and nothing else uses it
+        let to = unsafe { std::slice::from_raw_parts_mut(dst.ptr.add(offset), bytes) };
+        Ok(unsafe { result::memcpy_dtoh_async(to, src, self.0.cu_stream()) }?)
     }
 
     /// Set an event to the end of the copies queued so far.

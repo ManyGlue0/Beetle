@@ -185,6 +185,7 @@ impl<'a> Pass<'a> {
                 ids.dedup();
                 ids
             };
+            store.picked(l, own.iter().map(|route| route.iter().map(|&(e, _)| e)))?;
             let mut ids = fresh(&own);
             routes.extend(own);
             if i + 1 == spans.len() {
