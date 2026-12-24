@@ -11,7 +11,7 @@ use crate::config::{CHOSEN, Config, EXPERT, HEAD, HEADS, HEADS_KV, KV, QUERIES, 
 use crate::decode::{Blocks, Kept, ROW, expert_weights};
 use crate::format::Format;
 use crate::lora::Target;
-use crate::offload::CPU_TOKENS;
+use crate::offload::{CPU_TOKENS, Convolved};
 use crate::state::{CHUNK, Cache, Scratch, State};
 use crate::weights::{Experts, Layer, Loop, Table, Weights};
 
@@ -478,14 +478,25 @@ impl Chunk<'_> {
 
         let (taps, conv, table) = (w.experts_conv.ptr, m.convs[3], self.streams.unwrap_or(0));
         let offload = self.weights.offload.as_ref().filter(|o| o.holds(layer));
-        if let Some(offload) = offload.filter(|_| n <= CPU_TOKENS) {
-            let sums = offload.compute(gpu, layer, n, x, chosen, shares)?;
-            return self.convolve(sums, taps, conv, true, history, m);
+        let on_cpu = offload.filter(|_| n <= CPU_TOKENS);
+        let held = on_cpu.and_then(|o| o.slots(layer));
+        if let Some(offload) = on_cpu {
+            if held.is_none() {
+                let sums = offload.compute(gpu, layer, n, x, chosen, shares)?;
+                return self.convolve(sums, taps, conv, true, history, m);
+            }
+            offload.start(gpu, layer, n, x, chosen, shares)?;
         }
         let Experts { gate_up, down, gate_up_scale, down_scale } = &w.experts;
-        let (w_gate_up, w_down) = (expert_weights(gate_up, gate_up_scale), expert_weights(down, down_scale));
+        let all = || (expert_weights(gate_up, gate_up_scale), expert_weights(down, down_scale));
+        let (w_gate_up, w_down) = held.map_or_else(all, |held| (held.gate_up, held.down));
         let (hidden, tokens, parts) = (b.hidden.q8(), n as i32, b.expert_parts.ptr);
         let kept = history.unwrap_or(0);
+        let late = || {
+            let (x, stride) = (b.x.ptr, m.conv_stride);
+            let at = Convolved { taps, state: conv, x, inputs: kept, copy: 0, streams: table, stride };
+            on_cpu.map_or(Ok(()), |offload| offload.add_late(gpu, n, at))
+        };
         if n <= FEW && gate_up.format.is_fused() && down.format.is_fused() {
             let kernel = if n <= 4 { "ink_moe8b4" } else { "ink_moe8b8" };
             let (floats, q8, scales) = (b.few_hidden.ptr, b.few_hidden_q8.ptr, b.few_hidden_scales.ptr);
@@ -493,7 +504,8 @@ impl Chunk<'_> {
                 w_gate_up, w_down, x.values, x.scales, chosen, shares, tokens, floats, q8, scales, parts, taps, conv,
                 b.x.ptr, kept, b.barrier.ptr, c.act_gate, c.act_linear, 0u64, table, m.conv_stride,
             ];
-            return gpu.launch(kernel, b.expert_blocks, 256, args);
+            gpu.launch(kernel, b.expert_blocks, 256, args)?;
+            return late();
         }
         if n <= FEW {
             // each expert is read once for all its tokens
@@ -506,12 +518,13 @@ impl Chunk<'_> {
             gpu.launch(&few_down_kernel(down.format), (WIDTH / 64, CHOSEN * n), 256, args)?;
             let args =
                 args![w_down, parts, chosen, shares, tokens, taps, conv, b.x.ptr, kept, table, m.conv_stride];
-            return gpu.launch("ink_moe_sum_genb", WIDTH / 8, 256, args);
+            gpu.launch("ink_moe_sum_genb", WIDTH / 8, 256, args)?;
+            return late();
         }
         let (sorted, places, tiles, n_tiles) = (b.sorted.ptr, b.places.ptr, b.tiles.ptr, b.n_tiles.ptr);
         let rows = n * CHOSEN;
         gpu.launch("ink_moe_route", 1, 1024, args![chosen, rows as i32, sorted, places, tiles, n_tiles])?;
-        let most = rows / 64 + c.n_expert;
+        let most = rows / 64 + held.map_or(c.n_expert, |held| held.count);
         let run = |w_gate_up: ExpertWeights, w_down: ExpertWeights| {
             let args = args![
                 w_gate_up, x.values, x.scales, sorted, tiles, n_tiles, hidden.values, hidden.scales, c.act_gate,
@@ -521,13 +534,14 @@ impl Chunk<'_> {
             let args = args![w_down, hidden.values, hidden.scales, tiles, n_tiles, parts];
             gpu.launch("ink_moe_down_g", (WIDTH / 64, most), 128, args)
         };
-        match offload {
+        match offload.filter(|_| on_cpu.is_none()) {
             None => run(w_gate_up, w_down)?,
-            Some(offload) => offload.in_groups(gpu, c, &w.experts, run)?,
+            Some(offload) => offload.in_groups(gpu, (c, layer, &w.experts), (chosen, rows), run)?,
         }
         let out = b.experts_out.ptr;
         let args = args![parts, places, chosen, shares, w_down.factors, out, WIDTH as i32];
         gpu.launch("ink_moe_combine", (WIDTH.div_ceil(256), n), 256, args)?;
+        on_cpu.map_or(Ok(()), |offload| offload.add(gpu, n, out))?;
         self.convolve(out, taps, conv, true, history, m)
     }
 

@@ -9,6 +9,7 @@
 //! most (`refill`), so that writing starts with the right ones.
 
 use std::cell::{Cell, RefCell};
+use std::cmp::Reverse;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -56,6 +57,17 @@ struct Notes {
     last: Vec<AtomicU32>,
 }
 
+impl Notes {
+    /// Count a chunk as some passes, by the experts it used and how many of them it used more. A layer has so many
+    /// slots.
+    fn count_chunk(&self, used: impl Iterator<Item = (usize, usize)>, slots: usize) {
+        let now = self.passes.fetch_add(CHUNK as u32, Ordering::Relaxed) + CHUNK as u32;
+        for (e, order) in used {
+            self.last[e].store(now - (order * CHUNK / slots).min(CHUNK) as u32, Ordering::Relaxed);
+        }
+    }
+}
+
 impl Uses {
     /// The experts of a pass as `split` writes them for the CPU.
     pub fn note(&self, layer: usize, picks: &[i32]) {
@@ -90,6 +102,23 @@ pub struct Held {
 }
 
 impl Held {
+    /// Its table on the GPU: the slot of each expert, or -1.
+    pub fn table(&self) -> u64 {
+        self.table
+    }
+
+    pub fn has(&self, expert: usize) -> bool {
+        self.experts.borrow().contains(&Some(expert))
+    }
+
+    /// The table as the GPU is to have it.
+    fn slots_of_experts(&self) -> Vec<i32> {
+        let mut table = vec![-1; self.count];
+        let experts = self.experts.borrow();
+        experts.iter().enumerate().filter_map(|(slot, e)| Some((slot, (*e)?))).for_each(|(s, e)| table[e] = s as i32);
+        table
+    }
+
     pub fn slots(&self) -> usize {
         self.experts.borrow().len()
     }
@@ -124,12 +153,16 @@ impl Held {
 
     /// Copy the experts in slots to where they are among all of the layer's, whose memory starts at `all`.
     pub fn gather(&self, gpu: &Gpu, all: u64) -> Result<()> {
-        for (part, slots) in self.parts.iter().zip(&self.ptrs) {
-            let blocks = (part.bytes.div_ceil(16 * 256).min(64), self.count);
-            let all = all + part.first as u64;
-            gpu.launch("bt_recent_gather", blocks, 256, args![self.table, *slots, all, part.bytes as i64])?;
-        }
-        Ok(())
+        let mut parts = self.parts.iter().enumerate();
+        parts.try_for_each(|(i, part)| self.gather_some(gpu, i, (0, self.count), all + part.first as u64))
+    }
+
+    /// Copy one part of those in slots among `n` experts from `first` on to where it is among these, from `to` on.
+    pub fn gather_some(&self, gpu: &Gpu, part: usize, (first, n): (usize, usize), to: u64) -> Result<()> {
+        let bytes = self.parts[part].bytes;
+        let blocks = (bytes.div_ceil(16 * 256).min(64), n);
+        let table = self.table + 4 * first as u64;
+        gpu.launch("bt_recent_gather", blocks, 256, args![table, self.ptrs[part], to, bytes as i64])
     }
 }
 
@@ -151,9 +184,9 @@ pub struct Recent {
     done: Event,
 }
 
-/// A layer whose experts are to have slots: its memory, its matrices, and how many experts there are.
+/// A layer whose experts are to have slots: its matrices, the memory of each, and how many experts there are.
 pub struct Source<'a> {
-    pub memory: &'a HostBuf,
+    pub memory: Vec<&'a HostBuf>,
     pub parts: Vec<Part>,
     pub count: usize,
 }
@@ -183,9 +216,9 @@ impl Recent {
                 continue;
             };
             let (slots, mut ptrs) = (slots(source), Vec::new());
-            for part in &source.parts {
+            for (part, memory) in source.parts.iter().zip(&source.memory) {
                 ptrs.push(next);
-                queue.copy(next, source.memory, part.first, slots * part.bytes)?;
+                queue.copy(next, memory, part.first, slots * part.bytes)?;
                 next = (next + (slots * part.bytes + GAP) as u64).next_multiple_of(GAP as u64);
             }
             let entry = l * count;
@@ -230,11 +263,7 @@ impl Recent {
     /// While all of a layer's experts are in VRAM, from `all` on: give the slots to the ones that `n` picks go to most.
     pub fn refill(&self, gpu: &Gpu, layer: usize, all: u64, (ids, n): (u64, usize)) -> Result<()> {
         let Some(held) = self.of(layer) else { return Ok(()) };
-        if !self.coming.borrow().is_empty() {
-            self.done.sync()?;
-            let arrived = self.arrived()?;
-            self.change(gpu, &arrived)?;
-        }
+        self.finish(gpu)?;
         let (slots, order) = (held.slots() as i32, held.table + (self.places * 4) as u64);
         let args = args![held.table, ids, n as i32, held.count as i32, slots, self.moves.ptr, order];
         gpu.launch("bt_recent_choose", 1, 256, args)?;
@@ -245,6 +274,46 @@ impl Recent {
         }
         held.stale.set(true);
         Ok(())
+    }
+
+    /// Wait for the copies that are under way, and enter the experts.
+    fn finish(&self, gpu: &Gpu) -> Result<()> {
+        if self.coming.borrow().is_empty() {
+            return Ok(());
+        }
+        self.done.sync()?;
+        let arrived = self.arrived()?;
+        self.change(gpu, &arrived)
+    }
+
+    /// `refill` for a layer whose experts are not all in VRAM at once, with the picks on the CPU. It takes the slots
+    /// of the experts that go, and returns which expert is to be copied into which slot before `enter`.
+    pub fn make_room(&self, gpu: &Gpu, layer: usize, picks: &[i32]) -> Result<Vec<(usize, usize)>> {
+        let Some(held) = self.of(layer) else { return Ok(Vec::new()) };
+        self.finish(gpu)?;
+        let mut counts = vec![0u32; held.count];
+        picks.iter().for_each(|&e| counts[e as usize] += 1);
+        let table = held.slots_of_experts();
+        let mut order: Vec<usize> = (0..held.count).collect();
+        order.sort_by_key(|&e| (Reverse(counts[e]), table[e] < 0, e));
+        let slots = held.slots();
+        let used = order.iter().enumerate().filter(|&(i, &e)| i < slots || counts[e] > 0);
+        self.uses.layers[layer].count_chunk(used.map(|(i, &e)| (e, i)), slots);
+        let (stay, go) = order.split_at(slots);
+        let free = go.iter().filter(|&&e| table[e] >= 0).map(|&e| table[e] as usize);
+        let moves: Vec<_> = stay.iter().filter(|&&e| table[e] < 0).copied().zip(free).collect();
+        let mut experts = held.experts.borrow_mut();
+        moves.iter().for_each(|&(_, slot)| experts[slot] = None);
+        drop(experts);
+        gpu.write(held.table, &held.slots_of_experts())?;
+        Ok(moves)
+    }
+
+    /// The copies that `make_room` asked for are queued.
+    pub fn enter(&self, gpu: &Gpu, layer: usize, moves: &[(usize, usize)]) -> Result<()> {
+        let Some(held) = self.of(layer).filter(|_| !moves.is_empty()) else { return Ok(()) };
+        moves.iter().for_each(|&(e, slot)| held.experts.borrow_mut()[slot] = Some(e));
+        gpu.write(held.table, &held.slots_of_experts())
     }
 
     /// Before the CPU needs to know which experts of a layer are in slots.
@@ -265,17 +334,12 @@ impl Recent {
             let mut experts = held.experts.borrow_mut();
             let slots = experts.len();
             experts.fill(None);
-            let now = notes.passes.fetch_add(CHUNK as u32, Ordering::Relaxed) + CHUNK as u32;
-            for e in 0..held.count {
-                let (slot, order) = (all[held.entry + e], all[self.places + held.entry + e]);
-                if slot >= 0 {
-                    experts[slot as usize] = Some(e);
-                }
-                if order >= 0 {
-                    let back = (order as usize * CHUNK / slots).min(CHUNK) as u32;
-                    notes.last[e].store(now - back, Ordering::Relaxed);
-                }
+            let of = |first: usize| all[first + held.entry..][..held.count].iter().enumerate();
+            for (e, &slot) in of(0).filter(|(_, slot)| **slot >= 0) {
+                experts[slot as usize] = Some(e);
             }
+            let used = of(self.places).filter(|(_, order)| **order >= 0);
+            notes.count_chunk(used.map(|(e, &order)| (e, order as usize)), slots);
             held.stale.set(false);
         }
         Ok(())
@@ -302,8 +366,8 @@ impl Recent {
     }
 
     /// Between passes: enter the experts that have arrived, and start to copy others that are worth a slot. `memory`:
-    /// of a layer.
-    pub fn renew<'a>(&self, gpu: &Gpu, memory: impl Fn(usize) -> &'a HostBuf) -> Result<()> {
+    /// of a layer's matrix.
+    pub fn renew<'a>(&self, gpu: &Gpu, memory: impl Fn(usize, usize) -> &'a HostBuf) -> Result<()> {
         if !self.coming.borrow().is_empty() && !self.done.reached()? {
             return Ok(());
         }
@@ -339,9 +403,9 @@ impl Recent {
         self.queue.wait_for(&self.free)?;
         for &(l, e, slot) in coming.iter() {
             let held = self.of(l).context("a layer without slots")?;
-            for (part, ptr) in held.parts.iter().zip(&held.ptrs) {
+            for (i, (part, ptr)) in held.parts.iter().zip(&held.ptrs).enumerate() {
                 let dst = ptr + (slot * part.bytes) as u64;
-                self.queue.copy(dst, memory(l), part.first + e * part.bytes, part.bytes)?;
+                self.queue.copy(dst, memory(l, i), part.first + e * part.bytes, part.bytes)?;
             }
         }
         self.queue.mark(&self.done)

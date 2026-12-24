@@ -3,7 +3,7 @@
 //! `INKLING_MODEL=model.gguf cargo test --release -p beetle-inkling --test streams -- --ignored --nocapture`
 //!
 //! `DRAFTER=path` adds a model that guesses tokens, `LORA=file` an adapter, and `CPU_LAYERS=n` leaves the experts of n
-//! layers to the CPU.
+//! layers to the CPU, of which `RECENT=n` keeps n MiB in VRAM that were used lately.
 
 use std::path::Path;
 
@@ -27,11 +27,12 @@ fn streams_do_not_disturb_each_other() {
     let path = std::env::var("INKLING_MODEL").expect("INKLING_MODEL names a GGUF file");
     let model = Gguf::open(Path::new(&path)).unwrap();
     let cpu_layers = std::env::var("CPU_LAYERS").ok().map(|n| n.parse().unwrap());
+    let recent = std::env::var("RECENT").ok().map(|n| n.parse::<usize>().unwrap() << 20);
     let drafter = std::env::var("DRAFTER").ok().map(Into::into);
     let draft = Some(if drafter.is_some() { 3 } else { 0 });
     let lora = std::env::var("LORA").ok().map(Into::into);
     let (context, streams) = (Some(16384), 3);
-    let options = Options { context, streams, cpu_layers, drafter, draft, lora, ..Options::default() };
+    let options = Options { context, streams, cpu_layers, recent, drafter, draft, lora, ..Options::default() };
     let mut engine = Engine::load(model, &options, &mut |_, _| {}).unwrap();
     let greedy = Sampling::GREEDY;
 
@@ -54,6 +55,7 @@ fn streams_do_not_disturb_each_other() {
     let alone = [0, 1, 2].map(|i| write(i, &prompts[i], true).1);
 
     // back to the prompt, on another way, and back again
+    let mut repeated = vec![];
     for i in 0..3 {
         let mut other = prompts[i].clone();
         other.extend(vec![100, 200, 300].into());
@@ -61,7 +63,25 @@ fn streams_do_not_disturb_each_other() {
         assert_eq!(reused, prompts[i].len());
         let (reused, again) = write(i, &prompts[i], true);
         assert_eq!(reused, prompts[i].len());
-        assert_eq!(again, alone[i]);
+        repeated.push(again);
+    }
+    let close = |engine: &mut Engine, i: usize, other: &[u32]| {
+        let n = same(&alone[i], other);
+        println!("stream {i}: the same for {n} of {N} tokens");
+        if n < N {
+            // sums in another order may tip a close call, but only that
+            let before = [&prompts[i].tokens, &alone[i][..n]].concat();
+            engine.begin(row(&greedy, i), &before.into(), false, &mut |_| true).unwrap();
+            let logits = engine.logits().unwrap();
+            let [a, b] = [alone[i][n], other[n]].map(|t| logits[t as usize]);
+            println!("  then {a} against {b}");
+            assert!((a - b).abs() < 0.5);
+        }
+    };
+    for (i, again) in repeated.iter().enumerate() {
+        // the experts in slots are other ones now, and the GPU rounds differently from the CPU
+        assert!(engine.recent_experts() > 0 || *again == alone[i]);
+        close(&mut engine, i, again);
     }
 
     let rows = [2, 0, 1].map(|s| row(&greedy, s));
@@ -71,18 +91,8 @@ fn streams_do_not_disturb_each_other() {
     for _ in 1..N {
         engine.decode(&rows, &mut |i, t| { together[rows[i].stream].push(t); true }).unwrap();
     }
-    for i in 0..3 {
-        let n = same(&alone[i], &together[i]);
-        println!("stream {i}: the same for {n} of {N} tokens");
-        println!("  {:?}", engine.tokenizer().decode(&together[i]));
-        if n < N {
-            // sums in another order may tip a close call, but only that
-            let before = [&prompts[i].tokens, &alone[i][..n]].concat();
-            engine.begin(row(&greedy, i), &before.into(), false, &mut |_| true).unwrap();
-            let logits = engine.logits().unwrap();
-            let [a, b] = [alone[i][n], together[i][n]].map(|t| logits[t as usize]);
-            println!("  then {a} against {b}");
-            assert!((a - b).abs() < 0.5);
-        }
+    for (i, text) in together.iter().enumerate() {
+        println!("  {:?}", engine.tokenizer().decode(text));
+        close(&mut engine, i, text);
     }
 }

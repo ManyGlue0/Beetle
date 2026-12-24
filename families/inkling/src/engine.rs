@@ -22,7 +22,7 @@ use crate::draft::{MAX_DRAFT, Size};
 use crate::drafting::{DRAFTS, Drafting, history_bytes};
 use crate::kv::KvFormats;
 use crate::lora::{self, Adapter};
-use crate::offload::{Offload, group_bytes};
+use crate::offload::{CPU_TOKENS, Offload, group_bytes};
 use crate::state::{CHUNK, Scratch, State};
 use crate::stream::Stream;
 use crate::weights::{Weights, expert_bytes};
@@ -43,6 +43,9 @@ pub struct Options {
     pub vram: Option<usize>,
     /// Layers whose experts stay in RAM; as few as possible if not given.
     pub cpu_layers: Option<usize>,
+    /// VRAM for experts in RAM that were used lately, in bytes. If not given: none with this many `cpu_layers`, and
+    /// otherwise what is left.
+    pub recent: Option<usize>,
     /// The file or folder of a model that guesses tokens.
     pub drafter: Option<PathBuf>,
     /// Tokens to guess per pass, up to 7. If not given, 3 if the drafter fits besides the model.
@@ -65,6 +68,7 @@ impl Default for Options {
             chunk: None,
             vram: None,
             cpu_layers: None,
+            recent: None,
             drafter: None,
             images: None,
             lora: None,
@@ -133,10 +137,10 @@ pub struct Engine {
 
 impl Options {
     fn wishes(&self) -> Wishes {
-        let &Self { context, chunk, cpu_layers, .. } = self;
+        let &Self { context, chunk, cpu_layers, recent, .. } = self;
         // without a drafter or a wish for one, the plan is made without
         let head = if self.drafter.is_none() { Some(false) } else { self.draft.map(|n| n > 0) };
-        Wishes { context, chunk, head, cpu_layers, ram: None, recent: None }
+        Wishes { context, chunk, head, cpu_layers, ram: None, recent }
     }
 }
 
@@ -173,7 +177,7 @@ fn footprint<'a>(model: &'a Header, cfg: &'a Config, options: &Options) -> Resul
         places: &[Place::Gpu, Place::Cpu],
         order: Some(order),
         keep_head: false,
-        recent: false,
+        recent: true,
         buffer: Box::new(|_, bytes| group_bytes(cfg, bytes)),
     })
 }
@@ -197,8 +201,9 @@ impl Engine {
         // On Windows an allocation past the VRAM does not fail but moves memory to RAM, and everything gets slow.
         let vram = gpu.free_vram()?.min(gpu.vram().remaining());
         let free = Free { vram, ram: beetle_core::free_ram() };
-        let Plan { context, chunk, places, head, .. } = plan(&model, &cfg, options, free)?;
-        let mut weights = Weights::load(&gpu, &model, &cfg, &places, &mut |done| progress(done, cfg.n_layer))?;
+        let Plan { context, chunk, places, head, recent, .. } = plan(&model, &cfg, options, free)?;
+        let mut loaded = |done| progress(done, cfg.n_layer);
+        let mut weights = Weights::load(&gpu, &model, &cfg, (&places, recent), &mut loaded)?;
         let adapter = options.lora.as_deref().map(|path| lora::File::open(path, &model)).transpose()?;
         weights.adapter = adapter.map(|file| Adapter::load(&gpu, &cfg, file)).transpose()?;
         gpu.sync()?;
@@ -288,8 +293,11 @@ impl Engine {
         let (&last, before) = tokens.split_last().expect("checked above");
         let mut done = 0;
         for chunk in before.chunks(self.chunk) {
-            self.read_chunk(stream, chunk, images)?;
             done += chunk.len();
+            if let Some(offload) = &self.weights.offload {
+                offload.more.set((before.len() - done).min(self.chunk) > CPU_TOKENS);
+            }
+            self.read_chunk(stream, chunk, images)?;
             if !reading(done) {
                 return Ok(false);
             }
@@ -408,6 +416,11 @@ impl Engine {
         self.weights.offload.as_ref().map_or(0, Offload::layers)
     }
 
+    /// How many of their experts are in VRAM too, because they were used lately.
+    pub fn recent_experts(&self) -> usize {
+        self.weights.offload.as_ref().map_or(0, Offload::recent_experts)
+    }
+
     pub(crate) fn check(&self, stream: usize, tokens: &[u32]) -> Result<()> {
         ensure!(!tokens.is_empty(), "no tokens");
         ensure!(stream < self.streams.len(), "there is no stream {stream}");
@@ -420,6 +433,7 @@ impl Engine {
 
     /// Replay `work` as it was recorded the first time, or run it.
     pub(crate) fn run(&self, key: Work, work: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.weights.offload.as_ref().map_or(Ok(()), |offload| offload.renew(&self.gpu))?;
         if !self.record || self.gpu.profiling() {
             return work();
         }

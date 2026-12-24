@@ -132,7 +132,7 @@ impl Trainer {
             );
         }
         let places = vec![Place::Gpu; cfg.n_layer];
-        let weights = Weights::load(&gpu, &model, &cfg, &places, &mut |done| progress(done, cfg.n_layer))?;
+        let weights = Weights::load(&gpu, &model, &cfg, (&places, 0), &mut |done| progress(done, cfg.n_layer))?;
         ensure!(weights.embeddings.ptr() != 0, "there is not enough RAM that the GPU can read, for the embeddings");
         let bytes = Room::new(&cfg, longest, rank, order.n_places, 0).1;
         let arena = gpu.alloc(bytes)?;

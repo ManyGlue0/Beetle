@@ -10,6 +10,7 @@ use crate::args::*;
 use crate::config::{CHOSEN, Config, EXPERT, HEADS, HEADS_KV, QUERIES, RELATIVE, TAPS, Visit, WIDTH};
 use crate::format::Format;
 use crate::lora::Target;
+use crate::offload::Convolved;
 use crate::state::{Scratch, State};
 use crate::weights::{Experts, Layer, Loop, Scale, Table, Weights};
 
@@ -249,25 +250,34 @@ impl Step<'_> {
         gpu.launch("ink_router4", c.n_expert, 192, args)?;
 
         let (taps, out) = (w.experts_conv.ptr, b.experts_out.ptr);
-        if let Some(offload) = self.weights.offload.as_ref().filter(|o| o.holds(layer)) {
-            let sum = offload.compute_one(gpu, layer, x, chosen, shares)?;
-            return self.convolve(sum, taps, conv, out, true);
+        let offload = self.weights.offload.as_ref().filter(|o| o.holds(layer));
+        let held = offload.and_then(|o| o.slots(layer));
+        if let Some(offload) = offload {
+            if held.is_none() {
+                let sum = offload.compute_one(gpu, layer, x, chosen, shares)?;
+                return self.convolve(sum, taps, conv, out, true);
+            }
+            offload.start(gpu, layer, 1, x, chosen, shares)?;
         }
         let Experts { gate_up, down, gate_up_scale, down_scale } = &w.experts;
-        let (w_gate_up, w_down) = (expert_weights(gate_up, gate_up_scale), expert_weights(down, down_scale));
+        let all = || (expert_weights(gate_up, gate_up_scale), expert_weights(down, down_scale));
+        let (w_gate_up, w_down) = held.map_or_else(all, |held| (held.gate_up, held.down));
         if gate_up.format.is_fused() && down.format.is_fused() {
             let args = args![
                 w_gate_up, w_down, x.values, x.scales, chosen, shares, b.expert_parts.ptr, taps, conv, b.x.ptr, out,
                 b.barrier.ptr, c.act_gate, c.act_linear, 0u64,
             ];
-            return gpu.launch("ink_moe8", b.expert_blocks, 256, args);
+            gpu.launch("ink_moe8", b.expert_blocks, 256, args)?;
+        } else {
+            let (hidden, scales) = (b.hidden.ptr, b.hidden_scales.ptr);
+            let (kernel, threads) = gate_up_kernel(gate_up.format);
+            let args = args![w_gate_up, x.values, x.scales, chosen, hidden, scales, c.act_gate, c.act_linear];
+            gpu.launch(&kernel, (EXPERT / 16, CHOSEN), threads, args)?;
+            let args = args![w_down, hidden, scales, chosen, shares, taps, conv, b.x.ptr, out];
+            gpu.launch(&down_kernel(down.format), WIDTH / 8, 256, args)?;
         }
-        let (hidden, scales) = (b.hidden.ptr, b.hidden_scales.ptr);
-        let (kernel, threads) = gate_up_kernel(gate_up.format);
-        let args = args![w_gate_up, x.values, x.scales, chosen, hidden, scales, c.act_gate, c.act_linear];
-        gpu.launch(&kernel, (EXPERT / 16, CHOSEN), threads, args)?;
-        let args = args![w_down, hidden, scales, chosen, shares, taps, conv, b.x.ptr, out];
-        gpu.launch(&down_kernel(down.format), WIDTH / 8, 256, args)
+        let at = Convolved { taps, state: conv, x: b.x.ptr, inputs: 0, copy: out, streams: 0, stride: 0 };
+        offload.map_or(Ok(()), |offload| offload.add_late(gpu, 1, at))
     }
 
     fn head(&self, blocks: &Blocks) -> Result<()> {

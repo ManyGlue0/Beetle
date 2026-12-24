@@ -23,7 +23,7 @@ fn continues_a_text() {
     let cfg = Config::from_gguf(&model).unwrap();
     let tokenizer = Tokenizer::from_gguf(&model).unwrap();
     let gpu = beetle_inkling::gpu(Limits::default()).unwrap();
-    let weights = Weights::load(&gpu, &model, &cfg, &vec![Place::Gpu; cfg.n_layer], &mut |_| ()).unwrap();
+    let weights = Weights::load(&gpu, &model, &cfg, (&vec![Place::Gpu; cfg.n_layer], 0), &mut |_| ()).unwrap();
     let state = State::new(&gpu, &cfg, KvFormats::default(), 9216, 3).unwrap();
     let scratch = Scratch::new(&gpu, &cfg).unwrap();
     println!("{} blocks for the experts, {} splits", scratch.expert_blocks, scratch.splits);

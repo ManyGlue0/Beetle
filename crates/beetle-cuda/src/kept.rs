@@ -77,7 +77,8 @@ impl Packed {
             let first = (w.ptr - self.target) as usize;
             Part { first, bytes: w.n / count * codecs::row_bytes(w.fmt, w.k) }
         };
-        Source { memory: &self.memory, parts: self.matrices.iter().map(part).collect(), count }
+        let parts: Vec<_> = self.matrices.iter().map(part).collect();
+        Source { memory: vec![&self.memory; parts.len()], parts, count }
     }
 }
 
@@ -215,7 +216,7 @@ impl Kept {
     pub fn renew(&self, gpu: &Gpu) -> Result<()> {
         // a copy that is under way leaves out the ones that have some now
         match &self.recent {
-            Some(recent) if self.coming.get().is_none() => recent.renew(gpu, |l| &self.packed(l).memory),
+            Some(recent) if self.coming.get().is_none() => recent.renew(gpu, |l, _| &self.packed(l).memory),
             _ => Ok(()),
         }
     }

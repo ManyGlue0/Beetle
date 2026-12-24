@@ -14,7 +14,7 @@ fn loads_the_weights() {
     let cfg = Config::from_gguf(&model).unwrap();
     let gpu = beetle_inkling::gpu(Limits::default()).unwrap();
     let start = Instant::now();
-    let weights = Weights::load(&gpu, &model, &cfg, &vec![Place::Gpu; cfg.n_layer], &mut |_| ()).unwrap();
+    let weights = Weights::load(&gpu, &model, &cfg, (&vec![Place::Gpu; cfg.n_layer], 0), &mut |_| ()).unwrap();
     gpu.sync().unwrap();
     println!("{} layers in {:.1} s, {} free", weights.layers.len(), start.elapsed().as_secs_f32(), gpu.free_vram().unwrap());
 }

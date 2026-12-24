@@ -19,6 +19,7 @@
 #include "prefill_attn.part.cuh"
 #include "prefill_ops.part.cuh"
 #include "quant_gen.part.cuh"
+#include "recent.part.cuh"
 #include "sample.part.cuh"
 #include "train_gemm.part.cuh"
 #include "train_ops.part.cuh"

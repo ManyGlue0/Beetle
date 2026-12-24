@@ -143,12 +143,13 @@ pub fn expert_bytes(model: &Header, layer: usize) -> usize {
 }
 
 impl Weights {
-    /// `places`: where the experts of each layer go. `progress` is called with the number of layers done.
+    /// `places`: where the experts of each layer go, and the bytes of VRAM for the ones in RAM that were used lately.
+    /// `progress` is called with the number of layers done.
     pub fn load(
         gpu: &Gpu,
         model: &Gguf,
         cfg: &Config,
-        places: &[Place],
+        (places, recent): (&[Place], usize),
         progress: &mut dyn FnMut(usize),
     ) -> Result<Self> {
         let desk = if places.contains(&Place::Cpu) { Some(Desk::new(gpu, cfg)?) } else { None };
@@ -164,7 +165,7 @@ impl Weights {
             progress(l + 1);
         }
         ensure!(layers.len() == cfg.n_layer, "places for {} of {} layers", layers.len(), cfg.n_layer);
-        let offload = desk.map(|desk| Offload::new(gpu, cfg, &layers, desk)).transpose()?;
+        let offload = desk.map(|desk| Offload::new(gpu, cfg, &layers, desk, recent)).transpose()?;
         Ok(Self {
             embeddings,
             embeddings_format,

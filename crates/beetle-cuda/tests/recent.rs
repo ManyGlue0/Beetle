@@ -29,9 +29,9 @@ fn slots_have_what_the_tables_say() {
     let mut rng = Rng::new(3);
     let memory = [layer(&gpu, &mut rng), layer(&gpu, &mut rng)];
     let parts = [Part { first: 0, bytes: BYTES[0] }, Part { first: COUNT * BYTES[0], bytes: BYTES[1] }];
-    let source = |l: usize| Some(Source { memory: &memory[l], parts: parts.to_vec(), count: COUNT });
+    let source = |l: usize| Some(Source { memory: vec![&memory[l]; 2], parts: parts.to_vec(), count: COUNT });
     let layers = [source(0), None, source(1)];
-    let of = |l: usize| &memory[l / 2];
+    let of = |l: usize, _: usize| &memory[l / 2];
     assert!(Recent::new(&gpu, &layers, 1000, USED).unwrap().is_none(), "room for no expert");
     let recent = Recent::new(&gpu, &layers, 2 * (12 * (BYTES[0] + BYTES[1]) + 1024), USED).unwrap().unwrap();
     assert!(recent.of(1).is_none());
@@ -64,15 +64,15 @@ fn slots_have_what_the_tables_say() {
                 for (p, part) in parts.iter().enumerate() {
                     let slot = held.ptr(p) + (slots[i] as usize * part.bytes) as u64;
                     let at = part.first + e as usize * part.bytes;
-                    assert!(gpu.read::<u8>(slot, part.bytes).unwrap() == bytes(of(l))[at..][..part.bytes]);
+                    assert!(gpu.read::<u8>(slot, part.bytes).unwrap() == bytes(of(l, 0))[at..][..part.bytes]);
                 }
             }
             recent.uses.note(l, &for_cpu[..USED]);
             if pass % 20 == 0 {
                 gpu.clear(&whole).unwrap();
-                gpu.copy_from(whole.ptr, of(l), &held.missing()).unwrap();
+                gpu.copy_from(whole.ptr, of(l, 0), &held.missing()).unwrap();
                 held.gather(&gpu, whole.ptr).unwrap();
-                assert!(gpu.read::<u8>(whole.ptr, whole.bytes).unwrap() == bytes(of(l)), "layer {l}, pass {pass}");
+                assert!(gpu.read::<u8>(whole.ptr, whole.bytes).unwrap() == bytes(of(l, 0)), "layer {l}, pass {pass}");
             }
         }
         recent.renew(&gpu, of).unwrap();
@@ -88,7 +88,7 @@ fn a_chunk_refills_the_slots() {
     let mut rng = Rng::new(5);
     let memory = layer(&gpu, &mut rng);
     let parts = [Part { first: 0, bytes: BYTES[0] }, Part { first: COUNT * BYTES[0], bytes: BYTES[1] }];
-    let layers = [None, Some(Source { memory: &memory, parts: parts.to_vec(), count: COUNT })];
+    let layers = [None, Some(Source { memory: vec![&memory; 2], parts: parts.to_vec(), count: COUNT })];
     let recent = Recent::new(&gpu, &layers, 12 * (BYTES[0] + BYTES[1]) + 1024, USED).unwrap().unwrap();
     let (held, whole) = (recent.of(1).unwrap(), gpu.upload(bytes(&memory)).unwrap());
     let host = gpu.alloc_pinned(COUNT * 4).unwrap();
@@ -132,11 +132,26 @@ fn a_chunk_refills_the_slots() {
     for _ in 0..2 {
         recent.uses.note(1, &[35, 36]);
     }
-    recent.renew(&gpu, |_| &memory).unwrap();
+    recent.renew(&gpu, |_, _| &memory).unwrap();
     assert!((0..5).all(|e| found().contains(&e)), "the ones that were used most went first");
     refill(&picks(10, 3));
     let now = found();
     assert!(now.len() == 12 && [10, 11, 12].iter().all(|e| now.contains(e)));
-    recent.renew(&gpu, |_| &memory).unwrap();
+    recent.renew(&gpu, |_, _| &memory).unwrap();
     assert_eq!(found(), now);
+    // the same with the copies left to the caller
+    let picks: Vec<i32> = (15..30).flat_map(|e| [e; 2]).chain([16, 29, 30]).collect();
+    let moves = recent.make_room(&gpu, 1, &picks).unwrap();
+    assert!(moves.iter().all(|(e, slot)| !held.has(*e) && *slot < 12) && !moves.is_empty());
+    assert_eq!(found().len() + moves.len(), 12);
+    for &(e, slot) in &moves {
+        for (p, part) in parts.iter().enumerate() {
+            let from = whole.at(part.first + e * part.bytes);
+            gpu.copy(held.ptr(p) + (slot * part.bytes) as u64, from, part.bytes).unwrap();
+        }
+    }
+    recent.enter(&gpu, 1, &moves).unwrap();
+    let mut want = Vec::from_iter(15..26);
+    want.push(29);
+    assert_eq!(found(), want);
 }

@@ -90,6 +90,7 @@ fn from(options: &beetle_runtime::Options, model: &Header) -> Result<Options> {
         chunk: options.chunk,
         vram: options.vram,
         cpu_layers: options.cpu_layers,
+        recent: None,
         drafter,
         images: options.images.clone(),
         lora: options.lora.clone(),
