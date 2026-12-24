@@ -239,11 +239,11 @@ impl Gpu {
         Ok(SideCopy { queue: self.copy_queue()?, free: self.event()?, done: self.event()? })
     }
 
-    /// Copy the first `bytes` bytes of host memory to the device, in order with the launches. The memory must not
-    /// change before that is done.
-    pub fn copy_from(&self, dst: u64, src: &HostBuf, bytes: usize) -> Result<()> {
+    /// Copy parts of host memory (first byte and how many) to where they are in a buffer at `dst`, in order with the
+    /// launches. The memory must not change before that is done.
+    pub fn copy_from(&self, dst: u64, src: &HostBuf, parts: &[(usize, usize)]) -> Result<()> {
         self.not_recording()?;
-        copy(&self.stream, dst, src, 0, bytes)
+        parts.iter().try_for_each(|&(first, bytes)| copy(&self.stream, dst + first as u64, src, first, bytes))
     }
 }
 
@@ -287,11 +287,14 @@ impl Drop for CopyQueue {
 }
 
 impl SideCopy {
-    /// Start to copy as soon as the GPU has done what is queued now.
-    pub fn start(&self, gpu: &Gpu, dst: u64, src: &HostBuf, bytes: usize) -> Result<()> {
+    /// Start to copy as soon as the GPU has done what is queued now: parts of a buffer (first byte and how many) to
+    /// where they are in one at `dst`.
+    pub fn start(&self, gpu: &Gpu, dst: u64, src: &HostBuf, parts: &[(usize, usize)]) -> Result<()> {
         gpu.mark(&self.free)?;
         self.queue.wait_for(&self.free)?;
-        self.queue.copy(dst, src, 0, bytes)?;
+        for &(first, bytes) in parts {
+            self.queue.copy(dst + first as u64, src, first, bytes)?;
+        }
         self.queue.mark(&self.done)
     }
 

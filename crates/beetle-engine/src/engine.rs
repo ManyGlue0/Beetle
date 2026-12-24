@@ -152,7 +152,8 @@ impl<N: Network> Engine<N> {
         let tokenizer = Arc::new(Tokenizer::from_gguf(&model)?);
         let gpu = N::gpu(Limits { vram: options.vram.unwrap_or(usize::MAX), ..Limits::default() })?;
         let free = Free { vram: gpu.free_vram()?, ram: beetle_core::free_ram() };
-        let Plan { context, chunk, head, encoder_in_ram, places, cache, .. } = plan::<N>(&model, &cfg, options, free)?;
+        let plan = plan::<N>(&model, &cfg, options, free)?;
+        let Plan { context, chunk, head, encoder_in_ram, places, cache, recent, .. } = plan;
         let drafter = N::drafter_shape(&model, &cfg, options)?.filter(|_| head);
 
         let home = if encoder_in_ram > 0 { Home::Ram } else { Home::Vram };
@@ -167,7 +168,7 @@ impl<N: Network> Engine<N> {
             loader.adapt(adapter, chunk.max(short))?;
         }
         let bytes = largest_outside(&model, &places);
-        loader.homes = bytes.map(|bytes| Homes::new(&gpu, places, bytes)).transpose()?;
+        loader.homes = bytes.map(|bytes| Homes::new(&gpu, places, bytes, recent)).transpose()?;
         let net = N::load(&loader, &cfg, &mut |done| progress(done, shape.layers.len()))?;
         let (offload, on_disk) = match loader.homes.take() {
             Some(homes) if homes.places.contains(&Place::Disk) => (None, Some(homes)),
@@ -242,6 +243,11 @@ impl<N: Network> Engine<N> {
     /// How many layers have their feed-forward blocks in RAM.
     pub fn cpu_layers(&self) -> usize {
         self.offload.as_ref().map_or(0, Offload::layers)
+    }
+
+    /// How many experts of those layers have room in VRAM, for the ones used lately.
+    pub fn recent_experts(&self) -> usize {
+        self.offload.as_ref().map_or(0, Offload::recent_experts)
     }
 
     /// Keep which experts were used, so that the next run starts with the right ones in memory.
@@ -542,15 +548,23 @@ impl<N: Network> Engine<N> {
     pub fn run(&self, key: Work, work: impl FnOnce() -> Result<()>) -> Result<()> {
         self.settle_weights(1)?;
         if !self.record || self.gpu.profiling() {
-            return work();
+            work()?;
+            return self.renew_weights();
         }
         if let Some(graph) = self.graphs.borrow().get(&key) {
-            return self.gpu.replay(graph);
+            self.gpu.replay(graph)?;
+            return self.renew_weights();
         }
         let graph = self.gpu.record(work).with_context(|| format!("recording {key:?}"))?;
         self.gpu.replay(&graph)?;
         self.graphs.borrow_mut().insert(key, graph);
-        Ok(())
+        self.renew_weights()
+    }
+
+    /// After a pass over a few tokens was queued: change which experts are in VRAM for the next one, while the GPU is
+    /// busy with it.
+    fn renew_weights(&self) -> Result<()> {
+        self.offload.as_ref().map_or(Ok(()), |o| o.renew(&self.gpu))
     }
 
     /// Before a pass over `t` tokens: have the weights in VRAM that it expects there.

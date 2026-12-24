@@ -397,13 +397,14 @@ impl<N: Network> Pass<'_, N> {
     pub fn feed_forward_to(&self, w: &FeedForward, scratch: &[u64], y: u64) -> Result<()> {
         if let (Some(l), Some(offload)) = (w.home, self.offload) {
             let x = Input { floats: self.b.x.ptr, q8: self.b.q8.q8(), route: None };
-            return offload.run(self.gpu, (l, self.t), (x, y), || self.dense(w, scratch, y))?.wait(self.gpu);
+            let on_gpu = |_: Option<&_>, freed: &dyn Fn() -> Result<()>| self.dense(w, freed, scratch, y);
+            return offload.run(self.gpu, (l, self.t), (x, y), on_gpu)?.wait(self.gpu);
         }
-        self.dense(w, scratch, y)
+        self.dense(w, &|| Ok(()), scratch, y)
     }
 
-    /// The same with the weights in VRAM.
-    fn dense(&self, w: &FeedForward, scratch: &[u64], y: u64) -> Result<()> {
+    /// The same with the weights in VRAM. `freed` is called when all but the last product is queued.
+    fn dense(&self, w: &FeedForward, freed: &dyn Fn() -> Result<()>, scratch: &[u64], y: u64) -> Result<()> {
         let (n, step) = (w.down.k, self.step());
         let &[gate, inner] = scratch else { unreachable!("a feed-forward block has two buffers") };
         // in one matrix every row has both
@@ -415,6 +416,7 @@ impl<N: Network> Pass<'_, N> {
         let up = gate + (up * 4) as u64;
         let products: Vec<_> = w.gate_up.iter().zip([gate, up]).collect();
         step.products(self.b.x.ptr, &products)?;
+        freed()?;
         self.gated(w.gating, Rows { ptr: gate, stride }, Rows { ptr: up, stride }, inner, n, self.t)?;
         step.products(inner, &[(&w.down, y)])
     }

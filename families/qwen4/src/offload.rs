@@ -179,7 +179,7 @@ impl Offload {
         if self.inside.get() != Some(layer) {
             let packed = self.packed(layer);
             self.inside.set(None);
-            gpu.copy_from(self.buffer.ptr, &packed.memory, packed.used)?;
+            gpu.copy_from(self.buffer.ptr, &packed.memory, &[(0, packed.used)])?;
             self.inside.set(Some(layer));
         }
         Ok(())
@@ -196,7 +196,7 @@ impl Offload {
         let Some(next) = (layer + 1..self.layers.len()).find(|&l| self.holds(l)).or_else(first) else { return Ok(()) };
         let packed = self.packed(next);
         self.inside.set(None);
-        self.side.start(gpu, self.buffer.ptr, &packed.memory, packed.used)?;
+        self.side.start(gpu, self.buffer.ptr, &packed.memory, &[(0, packed.used)])?;
         self.coming.set(Some(next));
         Ok(())
     }

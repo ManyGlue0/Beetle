@@ -14,6 +14,7 @@ mod memory;
 mod nvml;
 pub mod ops;
 mod pool;
+pub mod recent;
 pub mod sampler;
 pub mod selector;
 pub mod shortconv;

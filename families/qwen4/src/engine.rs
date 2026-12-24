@@ -176,6 +176,7 @@ impl Options {
             head: decided.then_some(self.drafts(cfg) > 0),
             cpu_layers: self.cpu_layers,
             ram: self.ram,
+            recent: None,
         }
     }
 }
@@ -216,6 +217,7 @@ fn footprint<'a>(model: &'a Header, cfg: &'a Config, options: &Options) -> Resul
         places: if options.stream.is_some() { &[Place::Disk] } else { &[Place::Gpu, Place::Cpu, Place::Disk] },
         order: None,
         keep_head: false,
+        recent: false,
         buffer: Box::new(|_, bytes| offload::room(bytes, EXPERTS.len())),
     })
 }

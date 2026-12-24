@@ -14,6 +14,11 @@ pub const SPARE_RAM: usize = 2 << 30;
 /// The same when experts from the disk may take all the rest.
 const SPARE_BESIDE_DISK: usize = 4 << 30;
 
+/// The same when more layers than need to are in RAM.
+const SPARE_FOR_RECENT: usize = 4 << 30;
+/// For each layer that has to be in RAM so many are, if half of their experts and more can then be in VRAM.
+const RECENT: usize = 2;
+
 /// Where the routed experts of a layer are.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Place {
@@ -55,6 +60,9 @@ pub struct Footprint<'a> {
     pub order: Option<Vec<usize>>,
     /// Whether to keep the head that drafts when layers go to the CPU: if a few tokens take it little longer than one.
     pub keep_head: bool,
+    /// Whether experts of layers in RAM that were used lately can be in VRAM too. Then more layers than need to are in
+    /// RAM, for their room.
+    pub recent: bool,
     /// VRAM through which experts in RAM or on the disk get to the GPU, with the bytes of the largest such layer.
     pub buffer: Box<dyn Fn(Place, usize) -> usize + 'a>,
 }
@@ -69,6 +77,9 @@ pub struct Wishes {
     pub cpu_layers: Option<usize>,
     /// The most RAM for experts.
     pub ram: Option<usize>,
+    /// VRAM for experts of layers in RAM that were used lately. If not given: with this many `cpu_layers` none, and
+    /// otherwise what the layers take that did not need to be there.
+    pub recent: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,6 +96,8 @@ pub struct Plan {
     pub in_vram: usize,
     /// Bytes of the experts that the CPU computes.
     pub in_ram: usize,
+    /// Bytes of VRAM for the experts of layers in RAM that were used lately.
+    pub recent: usize,
     /// Bytes of VRAM and of RAM for the experts that are on the disk.
     pub cache: [usize; 2],
     /// Bytes of the image encoder's weights, if they stay in RAM.
@@ -207,10 +220,11 @@ impl Footprint<'_> {
                 gib(free.vram)
             ),
         };
+        let (places, recent) = self.with_recent(places, wishes, free.ram);
         let (in_vram, in_ram) = (self.in_vram(&places), self.in_ram(&places));
         // experts on the disk have more use for the room than a context that is longer than needed
         let context = if wishes.context.is_none() && !places.contains(&Place::Disk) {
-            self.longest_within(free.vram.saturating_sub(in_vram), chunk, head)
+            self.longest_within(free.vram.saturating_sub(in_vram + recent), chunk, head)
         } else {
             context
         };
@@ -222,7 +236,28 @@ impl Footprint<'_> {
         } else {
             [0; 2]
         };
-        Ok(Plan { context, chunk, head, rest, in_vram, in_ram, cache, places, encoder_in_ram: 0 })
+        Ok(Plan { context, chunk, head, rest, in_vram, in_ram, recent, cache, places, encoder_in_ram: 0 })
+    }
+
+    /// With more layers in RAM than have to be, and the bytes of VRAM that this leaves for experts used lately.
+    fn with_recent(&self, places: Vec<Place>, wishes: &Wishes, free_ram: Option<usize>) -> (Vec<Place>, usize) {
+        let needed = places.iter().filter(|&&place| place == Place::Cpu).count();
+        if !self.recent || needed == 0 {
+            return (places, 0);
+        }
+        if wishes.recent.is_some() || wishes.cpu_layers.is_some() {
+            return (places, wishes.recent.unwrap_or(0));
+        }
+        let fits = |places: &[Place]| {
+            let ram = self.in_ram(places);
+            wishes.ram.is_none_or(|most| ram <= most)
+                && free_ram.is_none_or(|free| self.ram + ram + SPARE_FOR_RECENT <= free)
+        };
+        let most = (RECENT * needed).min(self.movable().len());
+        let more = (needed + 1..=most).rev().map(|n| self.on_cpu(n)).find(|places| fits(places));
+        let Some(more) = more else { return (places, 0) };
+        let left = self.in_vram(&places).saturating_sub(self.in_vram(&more));
+        (more, left)
     }
 }
 
@@ -252,6 +287,7 @@ mod tests {
             ram: 0,
             order: None,
             keep_head: false,
+            recent: false,
             buffer: Box::new(|_, bytes| bytes),
         }
     }
@@ -317,6 +353,30 @@ mod tests {
         assert_eq!(get(Wishes { cpu_layers: Some(3), ..any }, all), Some((1024, false, 3)));
         assert_eq!(get(Wishes { cpu_layers: Some(0), ..any }, all - 24), None);
         assert_eq!(get(Wishes { cpu_layers: Some(5), ..any }, all), None);
+    }
+
+    #[test]
+    fn experts_used_lately_stay_in_vram() {
+        let model = Footprint { recent: true, experts: vec![20; 8], ..footprint(EVERYWHERE) };
+        let gib = 1 << 30;
+        let get = |wishes, vram, ram| {
+            let plan = model.plan(&wishes, Free { vram, ram }).unwrap();
+            assert!(plan.rest + plan.in_vram + plan.recent <= vram);
+            (plan.count(Place::Cpu), plan.recent)
+        };
+        let any = Wishes::default();
+        let all = 10 + 32 + 4 + 160;
+        assert_eq!(get(any, all, None), (0, 0));
+        // 2 have to go, and 2 more make room for as much of all 4
+        assert_eq!(get(any, all - 20, None), (4, 40));
+        assert_eq!(get(any, all - 80, None), (8, 60));
+        // less RAM
+        assert_eq!(get(any, all - 20, Some(4 * gib + 79)), (3, 20));
+        assert_eq!(get(any, all - 20, Some(4 * gib + 59)), (2, 0));
+        assert_eq!(get(any, all - 20, Some(2 * gib + 40)), (2, 0));
+        // what was asked for
+        assert_eq!(get(Wishes { cpu_layers: Some(3), ..any }, all, None), (3, 0));
+        assert_eq!(get(Wishes { cpu_layers: Some(3), recent: Some(30), ..any }, all, None), (3, 30));
     }
 
     #[test]

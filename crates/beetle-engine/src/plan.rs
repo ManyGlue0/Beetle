@@ -52,6 +52,8 @@ pub struct Options {
     /// The most RAM for experts, in bytes. If they need more, they stay on the disk, and the ones used most are kept in
     /// VRAM and RAM.
     pub ram: Option<usize>,
+    /// VRAM for the experts of layers in RAM that were used lately, in bytes; chosen if not given.
+    pub recent: Option<usize>,
     /// Read the experts from the disk even if there is room for them, with so many bytes of VRAM for the ones used
     /// most.
     pub stream: Option<usize>,
@@ -77,6 +79,7 @@ impl Default for Options {
             vram: None,
             cpu_layers: None,
             ram: None,
+            recent: None,
             stream: None,
             readers: 8,
             learn: false,
@@ -156,6 +159,7 @@ fn footprint<'a, C: Config>(
         order: None,
         // a row of dense weights is read once for all tokens of a pass
         keep_head: dense,
+        recent: !dense,
         buffer: Box::new(|_, bytes| offload::room(bytes)),
     })
 }
@@ -188,8 +192,8 @@ fn plan_with<N: Network>(model: &Header, cfg: &N::Config, options: &Options, fre
     let vram = free.vram.min(options.vram.unwrap_or(usize::MAX));
     let decided = options.drafts.is_some() || drafter.is_none();
     let head = decided.then_some(options.drafts(drafter.as_ref()) > 0);
-    let &Options { context, chunk, cpu_layers, ram, .. } = options;
-    let wishes = Wishes { context, chunk, head, cpu_layers, ram };
+    let &Options { context, chunk, cpu_layers, ram, recent, .. } = options;
+    let wishes = Wishes { context, chunk, head, cpu_layers, ram, recent };
     let footprint = footprint(model, cfg, &shape, drafter.as_ref(), options)?;
     let plan = |taken: usize| footprint.plan(&wishes, Free { vram: vram.saturating_sub(taken), ..free });
     let Some(path) = &options.images else { return plan(0) };
@@ -202,7 +206,7 @@ fn plan_with<N: Network>(model: &Header, cfg: &N::Config, options: &Options, fre
     // the voice always stays in VRAM
     let (beside, without) = (with(voice + weights + scratch(0)), with(voice + scratch(visiting)));
     let as_good = |a: &Plan, b: &Plan| {
-        let kind = |p: &Plan| (p.head, p.chunk, p.count(Place::Cpu));
+        let kind = |p: &Plan| (p.head, p.chunk, p.in_vram + p.recent);
         // experts from the disk have more use for the VRAM
         kind(a) == kind(b) && a.context >= b.context.min(ROOMY) && a.count(Place::Disk) == 0
     };

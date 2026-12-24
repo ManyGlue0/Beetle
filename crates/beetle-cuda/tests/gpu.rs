@@ -167,7 +167,7 @@ fn copies_beside_the_launches() {
         .collect();
     let (target, seen) = (gpu.alloc(bytes).unwrap(), gpu.alloc(3 * 64).unwrap());
     for (i, source) in sources.iter().enumerate() {
-        side.start(&gpu, target.ptr, source, bytes).unwrap();
+        side.start(&gpu, target.ptr, source, &[(0, bytes)]).unwrap();
         side.wait(&gpu).unwrap();
         // the end of the copy, before the next one replaces it
         gpu.copy(seen.at(i * 64), target.at(bytes - 64), 64).unwrap();

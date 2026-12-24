@@ -136,7 +136,7 @@ impl Options {
         let &Self { context, chunk, cpu_layers, .. } = self;
         // without a drafter or a wish for one, the plan is made without
         let head = if self.drafter.is_none() { Some(false) } else { self.draft.map(|n| n > 0) };
-        Wishes { context, chunk, head, cpu_layers, ram: None }
+        Wishes { context, chunk, head, cpu_layers, ram: None, recent: None }
     }
 }
 
@@ -173,6 +173,7 @@ fn footprint<'a>(model: &'a Header, cfg: &'a Config, options: &Options) -> Resul
         places: &[Place::Gpu, Place::Cpu],
         order: Some(order),
         keep_head: false,
+        recent: false,
         buffer: Box::new(|_, bytes| group_bytes(cfg, bytes)),
     })
 }

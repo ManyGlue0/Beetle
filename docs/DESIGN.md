@@ -172,6 +172,15 @@ channels of DDR4-3200, or 4 ms for 150 MB. Three things keep it bearable:
 - A prompt is computed on the GPU. It gets the weights of these layers one after the other, each while it computes the
   layers before.
 
+**Experts used lately.** A text keeps going to the same few experts for a while. In Mistral 5 Nano, of the 10 that a token
+picks in a layer, 1.3 are not among the 40% of all that were used last, and 7 are not among the 25% that are used most on
+average. So the planner puts up to twice as many layers in RAM as have to be there, as far as that leaves 4 GiB of it free,
+and the VRAM they leave holds the experts used lately of each (`beetle_cuda::recent`). The GPU computes those and the CPU
+the others at the same time, mostly while the GPU has something else to do in that layer. An expert that comes back within
+64 passes takes the slot of the one that was not used for the longest time, and is copied beside the passes. With 13 layers
+in RAM instead of 8 that made Mistral 5 Nano write 130 tokens per second instead of 90. A prompt takes the experts in slots
+from there, and only the others over PCIe.
+
 **From the GPU to the CPU and back.** The step stays one recorded graph. A kernel copies the activations to pinned
 memory, another sets a flag there and waits for the answer, and a thread of the CPU sees the flag. That takes some 20 us
 per layer. Copies by the driver between kernels had taken more than 100 us on Windows.

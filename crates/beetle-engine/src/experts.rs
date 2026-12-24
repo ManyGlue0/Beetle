@@ -9,7 +9,7 @@ use beetle_runtime::Place;
 
 use crate::load::{Loader, check};
 use crate::network::Network;
-use crate::offload::{Block, Input, Later, Route};
+use crate::offload::{Block, Input, Later, Route, Slots};
 use crate::pass::Pass;
 
 /// Most experts, and most that a token goes to.
@@ -220,20 +220,30 @@ impl<N: Network> Pass<'_, N> {
         if let (Some(l), Some(offload)) = (w.home, self.offload) {
             let route = Some(Route { ids: scratch[1], weights: scratch[2] });
             let x = Input { floats: x, q8: self.b.q8.q8(), route };
-            return offload.run(self.gpu, (l, self.t), (x, y), || self.routed(w, scratch, y));
+            return offload.run(self.gpu, (l, self.t), (x, y), |held, freed| self.routed(w, held, freed, scratch, y));
         }
         if let (Some(l), Some(disk)) = (w.home, self.disk) {
             disk.fetch(self.gpu, l, self.t, &self.gpu.read(scratch[1], self.t * w.of.used)?)?;
         }
-        self.routed(w, scratch, y)?;
+        self.routed(w, None, &|| Ok(()), scratch, y)?;
         Ok(Later::THERE)
     }
 
-    /// The same with the weights in VRAM.
-    fn routed(&self, w: &Experts, scratch: &[u64], y: u64) -> Result<()> {
+    /// The same with the weights in VRAM. `held`: only the experts with slots there, and the picks are slots. `freed`
+    /// is called when all but the last product is queued.
+    fn routed(
+        &self,
+        w: &Experts,
+        held: Option<&Slots>,
+        freed: &dyn Fn() -> Result<()>,
+        scratch: &[u64],
+        y: u64,
+    ) -> Result<()> {
         let (b, gpu, t, step) = (self.b, self.gpu, self.t, self.step());
-        let (Mixture { count, used, inner, gating, .. }, sides) = (w.of, w.of.sides());
-        let d = w.down.n / count;
+        let (Mixture { used, inner, gating, .. }, sides) = (w.of, w.of.sides());
+        let all = (&w.gate_up, &w.down, w.of.count);
+        let (gate_up_of, down, count) = held.map_or(all, |held| (&held.gate_up, &held.down, held.count));
+        let d = down.n / count;
         let &[_, ids, weights, gate_up, between, outputs, groups] = scratch else {
             unreachable!("a block of experts has seven buffers")
         };
@@ -260,12 +270,13 @@ impl<N: Network> Pass<'_, N> {
         };
         let stride = sides * inner;
         let up = gate_up + ((stride - inner) * 4) as u64;
-        for (w, ptr) in w.gate_up.iter().zip([gate_up, up]) {
+        for (w, ptr) in gate_up_of.iter().zip([gate_up, up]) {
             product(w, false, Rows { ptr, stride })?;
         }
+        freed()?;
         let rows = |ptr| Rows { ptr, stride };
         self.gated(gating, rows(gate_up), rows(up), between, inner, slots)?;
-        product(&w.down, true, Rows { ptr: outputs, stride: d })?;
+        product(down, true, Rows { ptr: outputs, stride: d })?;
         gpu.launch("bt_experts_sum", (d.div_ceil(256), t), 256, args![
             outputs, weights, used as i32, y, d as i32,
         ])

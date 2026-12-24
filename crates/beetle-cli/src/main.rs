@@ -637,13 +637,16 @@ fn plan(load: &Load, parallel: usize) -> Result<()> {
     } else if cpu > 0 {
         let size = gib(plan.in_ram);
         println!("layers    {gpu} in VRAM, and {cpu} with their {kind} in RAM, {size:.1} GiB, for the CPU");
+        if plan.recent > 0 {
+            println!("          and room for {:.1} GiB of these in VRAM, for the ones used lately", gib(plan.recent));
+        }
     } else if gpu > 0 {
         println!("layers    all in VRAM");
     }
     if plan.encoder_in_ram > 0 {
         println!("images    with the encoder in RAM, {:.1} GiB, from where it visits the GPU", gib(plan.encoder_in_ram));
     }
-    let used = plan.rest + plan.in_vram + plan.cache[0];
+    let used = plan.rest + plan.in_vram + plan.recent + plan.cache[0];
     let experts = match plan.places.len() {
         0 => String::new(),
         _ => format!(", of which the {kind} take {:.1} GiB", gib(used - plan.rest)),

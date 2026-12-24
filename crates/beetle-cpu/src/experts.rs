@@ -1,6 +1,7 @@
 //! The routed experts of a layer: from the activations of some tokens and the experts chosen for each to the output of
 //! every one of them.
 
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use crate::dot::{Activations, Rows};
@@ -40,11 +41,12 @@ pub struct Exchange {
     /// The activations: int8 values, `d` of each token, and an f32 scale for every 32.
     pub values: usize,
     pub scales: usize,
-    /// The experts chosen, i32.
+    /// The experts chosen, i32. The ones below 0 are for somebody else: nothing is added for them.
     pub ids: usize,
     /// The share of each of them in the output of its token, f32, if the CPU adds them up.
     pub shares: Option<usize>,
-    /// The outputs, f32: `d` values for each token, or for each expert of each token if the CPU does not add them up.
+    /// The outputs, f32: `d` values for each token, or for each expert of each token if the CPU does not add them up;
+    /// it then writes none for the ones below 0.
     pub out: usize,
     pub bytes: usize,
 }
@@ -128,8 +130,17 @@ impl Experts {
                 Out(block.add(at.out).cast::<f32>()),
             )
         };
-        let ids: Vec<usize> = ids.iter().map(|&e| e as usize).collect();
-        assert!(ids.iter().all(|&e| e < self.n_expert), "there is no such expert");
+        // where they were chosen, and the experts
+        let picks: Vec<(usize, usize)> =
+            ids.iter().enumerate().filter(|(_, e)| **e >= 0).map(|(slot, &e)| (slot, e as usize)).collect();
+        assert!(picks.iter().all(|&(_, e)| e < self.n_expert), "there is no such expert");
+        if picks.is_empty() {
+            if self.add_up {
+                // SAFETY: nobody else has it
+                unsafe { out.part(0, t * d) }.fill(0.0);
+            }
+            return;
+        }
         assert!(layer.gate.is_none_or(|gate| gate.rows.same_activations(&layer.up.rows)));
         assert_eq!(layer.gate.is_some(), self.gating.is_gated());
         let factor = |i: usize, e: usize| layer.factors[i].get(e).copied().unwrap_or(1.0);
@@ -138,15 +149,16 @@ impl Experts {
 
         // first the hidden values, a group of one expert at a time
         let size = self.gating.group();
-        let (mut h, mut h_scales) = (vec![0i8; t * used * hidden], vec![0f32; t * used * hidden / size]);
+        let (mut h, mut h_scales) = (vec![0i8; picks.len() * hidden], vec![0f32; picks.len() * hidden / size]);
         let (h_out, h_scales_out) = (Out(h.as_mut_ptr()), Out(h_scales.as_mut_ptr()));
         let groups = h_scales.len();
         self.pool.share(groups, GROUPS, &|groups| {
             let (mut gates, mut values) = ([0f32; 32], [0f32; 32]);
             let (gates, values) = (&mut gates[..size], &mut values[..size]);
             for g in groups {
-                let (slot, first) = (g * size / hidden, g * size % hidden);
-                let (e, x) = (ids[slot], &x[slot / used]);
+                let (pick, first) = (g * size / hidden, g * size % hidden);
+                let (slot, e) = picks[pick];
+                let x = &x[slot / used];
                 let factor = factor(0, e);
                 if let Some(gate) = layer.gate {
                     gate.dots(e, first, x, gates);
@@ -161,30 +173,33 @@ impl Experts {
         });
 
         // then the outputs, each piece a range of the rows of every expert
-        let x: Vec<OnceLock<Activations>> = ids.iter().map(|_| OnceLock::new()).collect();
-        self.pool.share(x.len(), 1, &|slots| {
-            for slot in slots {
+        let x: Vec<OnceLock<Activations>> = picks.iter().map(|_| OnceLock::new()).collect();
+        self.pool.share(x.len(), 1, &|picks| {
+            for pick in picks {
                 let per = hidden / size;
-                let (values, scales) = (&h[slot * hidden..][..hidden], &h_scales[slot * per..][..per]);
-                x[slot].get_or_init(|| layer.down.rows.activations(values, scales));
+                let (values, scales) = (&h[pick * hidden..][..hidden], &h_scales[pick * per..][..per]);
+                x[pick].get_or_init(|| layer.down.rows.activations(values, scales));
             }
         });
+        // the picks that go to one row of the output, and which row that is
+        let rows_of = |t: usize| picks.partition_point(|(slot, _)| *slot < t * used);
+        let sums: Vec<(usize, Range<usize>)> = if self.add_up {
+            (0..t).map(|t| (t, rows_of(t)..rows_of(t + 1))).collect()
+        } else {
+            picks.iter().enumerate().map(|(pick, (slot, _))| (*slot, pick..pick + 1)).collect()
+        };
         self.pool.share(d, piece(d, self.pool.threads()), &|rows| {
-            let (mut sums, mut products) = (vec![0f32; rows.len()], vec![0f32; rows.len()]);
-            for (slot, x) in x.iter().enumerate() {
-                let (e, x) = (ids[slot], x.get().expect("each has just been made"));
-                let factor = factor(1, e) * shares.map_or(1.0, |shares| shares[slot]);
-                let last = !self.add_up || slot % used == used - 1;
-                let token = if self.add_up { slot / used } else { slot };
-                layer.down.dots(e, rows.start, x, &mut products);
-                for ((sum, product), i) in sums.iter_mut().zip(&products).zip(rows.clone()) {
-                    *sum += factor * product;
-                    if last {
-                        // SAFETY: each row belongs to one piece
-                        unsafe { out.write(token * d + i, *sum) };
-                        *sum = 0.0;
-                    }
+            let (mut sum, mut products) = (vec![0f32; rows.len()], vec![0f32; rows.len()]);
+            for (row, of_row) in &sums {
+                sum.fill(0.0);
+                for pick in of_row.clone() {
+                    let (slot, e) = picks[pick];
+                    let factor = factor(1, e) * shares.map_or(1.0, |shares| shares[slot]);
+                    layer.down.dots(e, rows.start, x[pick].get().expect("each has just been made"), &mut products);
+                    sum.iter_mut().zip(&products).for_each(|(sum, product)| *sum += factor * product);
                 }
+                // SAFETY: each row belongs to one piece
+                unsafe { out.part(row * d + rows.start, rows.len()) }.copy_from_slice(&sum);
             }
         });
     }
@@ -282,6 +297,23 @@ mod tests {
                 let one = |slot: usize| want[slot * d + i % d] * shares[slot] * added.factors[1][ids[slot]];
                 let (got, want) = (sums[at.out / 4 + i], one(i / d * used) + one(i / d * used + 1));
                 assert!((got - want).abs() < 1e-2 * size, "{got}, not {want}");
+            }
+
+            // without some of them
+            let without = [[4, -1, -3, -4, 1, 4], [-1; 6]];
+            for ids in without {
+                unsafe {
+                    q.add(at.ids).cast::<i32>().copy_from(ids.as_ptr(), t * used);
+                    experts.run(&added, q, &at, t);
+                }
+                for i in 0..t * d {
+                    let one = |slot: usize| match ids[slot] {
+                        ..0 => 0.0,
+                        e => want[slot * d + i % d] * shares[slot] * added.factors[1][e as usize],
+                    };
+                    let (got, want) = (sums[at.out / 4 + i], one(i / d * used) + one(i / d * used + 1));
+                    assert!((got - want).abs() < 1e-2 * size, "{got}, not {want}");
+                }
             }
         }
     }

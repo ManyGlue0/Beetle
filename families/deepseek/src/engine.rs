@@ -128,6 +128,7 @@ pub(crate) fn plan(model: &Header, cfg: &Config, options: &Options, free: Free, 
         places: &[Place::Disk],
         order: None,
         keep_head: false,
+        recent: false,
         buffer: Box::new(|_, _| 0),
     };
     let wishes = Wishes {
@@ -136,6 +137,7 @@ pub(crate) fn plan(model: &Header, cfg: &Config, options: &Options, free: Free, 
         head: Some(false),
         cpu_layers: None,
         ram: options.ram,
+        recent: None,
     };
     let vram = room(free.vram).min(options.vram.unwrap_or(usize::MAX));
     footprint.plan(&wishes, Free { vram, ..free })

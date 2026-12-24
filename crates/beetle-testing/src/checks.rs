@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use beetle_core::sampling::Rng;
-use beetle_core::{Gguf, Header, Sampling, Writer, codecs};
+use beetle_core::{Gguf, Header, Sampling, TensorInfo, Writer, codecs};
 use beetle_engine::{Engine, Network, Options};
 use beetle_runtime::{Aloud, Answer, Input, Model, Placed, Row, Sound, Tone};
 use half::{bf16, f16};
@@ -137,17 +137,27 @@ pub fn lead(logits: &[f32]) -> f32 {
 /// prompts, which copy them to the GPU, and short ones, with recorded steps and with several streams.
 pub fn on_the_cpu<N: Network>(load: impl Fn(Options) -> Engine<N>, layers: usize, vocabulary: usize) {
     let mut whole = load(Options { cpu_layers: Some(0), streams: 2, ..Options::default() });
-    for (cpu_layers, record) in [(1, true), (layers, true), (layers, false)] {
-        let some = Options { cpu_layers: Some(cpu_layers), chunk: Some(64), streams: 3, record, ..Options::default() };
+    // room for a few of the experts of each layer, or for most of them
+    let of_experts = |t: &&TensorInfo| t.name.contains("_exps.");
+    let bytes: usize = whole.model().tensors.iter().filter(of_experts).map(|t| t.n_bytes as usize).sum();
+    let mut kinds = vec![(1, true, None), (layers, true, None), (layers, false, None)];
+    if bytes > 0 && layers > 1 {
+        let room = |quarters| Some(quarters * bytes / 4 + (layers << 13));
+        kinds.extend([(layers, true, room(3)), (layers, false, room(3)), (layers, true, room(4))]);
+    }
+    for (cpu_layers, record, recent) in kinds {
+        let chunk = Some(64);
+        let some = Options { cpu_layers: Some(cpu_layers), chunk, streams: 3, record, recent, ..Options::default() };
         let mut e = load(some);
         assert_eq!((whole.cpu_layers(), e.cpu_layers()), (0, cpu_layers));
+        assert_eq!(e.recent_experts() > 0, recent.is_some());
         // chunks of 64 and a rest for the GPU, a rest for the CPU, only that, and one token
         for n in [170, 130, 5, 1] {
             let prompt = input(&text(n, n as u64, vocabulary));
             let (_, _, want) = ask(&mut whole, 0, &prompt);
             let off = apart(&want, &ask(&mut e, 0, &prompt).2);
             assert!(off < ROUNDING, "{cpu_layers} layers, {n} tokens: {off}");
-            for token in text(5, 1, vocabulary) {
+            for token in text(12, 1, vocabulary) {
                 for e in [&mut whole, &mut e] {
                     e.step(0, token).unwrap();
                 }
