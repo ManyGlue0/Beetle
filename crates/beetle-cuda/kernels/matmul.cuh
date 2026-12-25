@@ -21,7 +21,7 @@ namespace mmq {
 // formats whose two halves of a group have their own scale (s0 != s1)
 __host__ __device__ constexpr bool two_sc(int f) { return f == 10 || f == 11 || f == 14 || f == 17 || f == 22 || f == 29; }
 // formats with an offset (m != 0)
-__host__ __device__ constexpr bool has_min(int f) { return f == 7 || f == 10 || f == 12 || f == 13 || f == 19; }
+__host__ __device__ constexpr bool has_min(int f) { return f == 3 || f == 7 || f == 10 || f == 12 || f == 13 || f == 19; }
 // formats with an offset per half (m0 != m1)
 __host__ __device__ constexpr bool two_min(int f) { return f == 10; }
 

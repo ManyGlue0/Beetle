@@ -23,6 +23,10 @@ impl Family for Muse {
         &[ARCHITECTURE]
     }
 
+    fn drafter(&self, name: &str) -> bool {
+        dflash::named(name)
+    }
+
     fn options(&self) -> &[&str] {
         &["cpu-layers", "drafter", "images", "kv", "lora", "no-record"]
     }

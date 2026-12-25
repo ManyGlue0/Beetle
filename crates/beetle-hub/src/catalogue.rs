@@ -1,7 +1,7 @@
 //! The models with a short name, and how the files of a repository are told apart.
 
 use anyhow::{Context, Result, bail, ensure};
-use beetle_core::split_name;
+use beetle_core::{SHARED, split_name};
 
 use crate::RemoteFile;
 
@@ -248,23 +248,35 @@ impl Quant {
     }
 }
 
-/// The complete quantizations of a model among a repository's files, the smallest first.
+/// The complete quantizations of a model among a repository's files, the smallest first. If all of them share their
+/// last part, they have the smallest version of that.
 pub fn quants(entry: &Entry, files: &[RemoteFile]) -> Vec<Quant> {
     let mut found: Vec<(String, usize, Quant)> = Vec::new();
     for file in files {
         let Some(path) = file.path.strip_suffix(".gguf") else { continue };
         let Ok(split) = split_name(path) else { continue };
         let (base, parts) = split.unwrap_or((path, 1));
+        if base.rsplit('/').nth(1) == Some(SHARED) {
+            continue;
+        }
         let Some(name) = entry.quant(base.rsplit('/').next().unwrap_or(base)) else { continue };
         match found.iter_mut().find(|(b, n, _)| b == base && *n == parts) {
             Some((.., quant)) => quant.files.push(file.clone()),
             None => found.push((base.into(), parts, Quant { name: name.into(), files: vec![file.clone()] })),
         }
     }
+    for (base, parts, quant) in &mut found {
+        let last = format!("{base}-{parts:05}-of-{parts:05}.gguf");
+        if quant.files.len() + 1 == *parts && quant.files.iter().all(|f| f.path != last) {
+            let folder = format!("{}{SHARED}/", &base[..base.rfind('/').map_or(0, |at| at + 1)]);
+            let shared = files.iter().filter(|f| f.path.starts_with(&folder) && f.path.ends_with(".gguf"));
+            quant.files.extend(shared.min_by_key(|f| f.size).cloned());
+        }
+    }
     let complete = found.into_iter().filter(|(_, parts, quant)| quant.files.len() == *parts);
     let mut quants: Vec<Quant> = complete.map(|(.., quant)| quant).collect();
     for quant in &mut quants {
-        quant.files.sort_by(|a, b| a.path.cmp(&b.path));
+        quant.files.sort_by_key(|f| (f.path.contains(&format!("{SHARED}/")), f.path.clone()));
     }
     quants.sort_by_key(Quant::size);
     quants
@@ -312,5 +324,16 @@ mod tests {
         let got: Vec<_> = quants.iter().map(|q| (q.name.as_str(), q.size(), q.files.len())).collect();
         assert_eq!(got, [("UD-Q2", 20, 1), ("UD-Q4", 31, 2)]);
         assert!(quants[1].files[0].path.contains("00001-of"));
+
+        let entry = Name::parse("some/One-GGUF").entry().unwrap();
+        let files = [
+            file("ngram/One-ngram-BF16.gguf", 40),
+            file("ngram/One-ngram-Q8_0.gguf", 20),
+            file("One-IQ3-00001-of-00002.gguf", 2),
+            file("One-IQ2-00002-of-00002.gguf", 1), // the first part is missing
+        ];
+        let quants = super::quants(&entry, &files);
+        let got: Vec<_> = quants.iter().map(|q| (q.name.as_str(), q.size(), q.files[1].path.as_str())).collect();
+        assert_eq!(got, [("IQ3", 22, "ngram/One-ngram-Q8_0.gguf")]);
     }
 }

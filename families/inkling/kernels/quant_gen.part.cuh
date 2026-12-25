@@ -194,14 +194,20 @@ extern "C" __global__ void __launch_bounds__(128) ink_gemm_gen(GemmGen A) {
             }
 }
 
-// ---- token embedding gather for a natively stored table: out[b] = rmsnorm(dequant(emb[tok[b]])) * w, grid = tokens
+// ---- token embedding gather for a table as in the file, also of floats: out[b] = rmsnorm(dequant(emb[tok[b]])) * w, grid = tokens
 // (decode passes the step buffer: its first int is the token)
 extern "C" __global__ void ink_embed_gen(const uint8_t* __restrict__ emb, int fmt, const int* __restrict__ tokens, const float* __restrict__ w,
                                          float* __restrict__ out, int D, float eps) {
     const uint8_t* row = emb + (size_t)tokens[blockIdx.x] * cdc::row_bytes(fmt, D);
     out += (size_t)blockIdx.x * D;
     float ss = 0.0f;
-    for (int g = threadIdx.x; g < D / 32; g += blockDim.x) {
+    if (cdc::is_float(fmt)) {
+        for (int i = threadIdx.x; i < D; i += blockDim.x) {
+            const float v = cdc::float_value(fmt, row, i);
+            out[i] = v;
+            ss += v * v;
+        }
+    } else for (int g = threadIdx.x; g < D / 32; g += blockDim.x) {
         const cdc::G32 q = cdc::g32(fmt, row, g);
 #pragma unroll
         for (int i = 0; i < 32; ++i) {

@@ -168,6 +168,11 @@ pub fn shape(path: &Path, model: &Shape, kv: KvFormats, (pass, check): (f32, f32
     })
 }
 
+/// Whether a file with this name, in lower case, has such a drafter.
+pub fn named(name: &str) -> bool {
+    name.contains("dflash") && name.ends_with(".gguf")
+}
+
 /// The options with the drafter that is beside the model in the file `path`, if there is one, unless they name another
 /// or want none.
 pub fn beside(options: Options, path: &Path, model: &Shape) -> Options {
@@ -176,7 +181,7 @@ pub fn beside(options: Options, path: &Path, model: &Shape) -> Options {
     }
     let drafter = beetle_runtime::beside(path, |path, name| {
         let fits = || Header::read(path).is_ok_and(|file| Config::from_gguf(&file, model).is_ok());
-        (name.contains("dflash") && name.ends_with(".gguf") && fits()).then(|| name.to_owned())
+        (named(name) && fits()).then(|| name.to_owned())
     });
     Options { drafter, ..options }
 }

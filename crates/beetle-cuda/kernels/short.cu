@@ -144,6 +144,7 @@ __device__ __forceinline__ void mvqt_rows(const uint8_t* __restrict__ W, int N, 
         } \
     }
 BT_MV_QT(2)
+BT_MV_QT(3)
 BT_MV_QT(6)
 BT_MV_QT(7)
 BT_MV_QT(8)
@@ -276,6 +277,7 @@ __device__ __forceinline__ void mvqr_rows(const uint8_t* __restrict__ W, int N, 
     BT_MV_QR_OF(FM, 2) BT_MV_QR_OF(FM, 3) BT_MV_QR_OF(FM, 4) BT_MV_QR_OF(FM, 5) BT_MV_QR_OF(FM, 6) BT_MV_QR_OF(FM, 7) \
     BT_MV_QR_OF(FM, 8)
 BT_MV_QR(2)
+BT_MV_QR(3)
 BT_MV_QR(6)
 BT_MV_QR(7)
 BT_MV_QR(8)

@@ -21,6 +21,19 @@ fn q2_k_matches_ggml() {
     assert_eq!(dequant_row(Q2_K, &row, 1024), expected);
 }
 
+/// ggml's `dequantize_row_q4_1`, transcribed.
+#[test]
+fn q4_1_matches_ggml() {
+    let row = random_rows(Q4_1, 256, 1, 7);
+    let mut expected = Vec::new();
+    for b in row.chunks_exact(20) {
+        let (d, m) = (f16(b), f16(&b[2..]));
+        expected.extend(b[4..].iter().map(|v| (v & 15) as f32 * d + m));
+        expected.extend(b[4..].iter().map(|v| (v >> 4) as f32 * d + m));
+    }
+    assert_eq!(dequant_row(Q4_1, &row, 256), expected);
+}
+
 #[test]
 fn every_format_decodes_to_finite_varied_values() {
     for &fmt in QUANTIZED {

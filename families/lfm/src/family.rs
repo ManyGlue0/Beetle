@@ -23,6 +23,10 @@ impl Family for Lfm {
         &ARCHITECTURES
     }
 
+    fn drafter(&self, name: &str) -> bool {
+        dflash::named(name)
+    }
+
     fn options(&self) -> &[&str] {
         &["cpu-layers", "drafter", "forget", "images", "kv", "lora", "no-record", "ram"]
     }

@@ -17,6 +17,30 @@ goes on with the same command. Models go to `~/.beetle/models`, or to the first 
 also be given by its `.gguf` file or folder, and one from another repository on Hugging Face as
 `owner/name:quantization`.
 
+## Whose files
+
+It does not matter who made a GGUF file, only which family the model is of and which formats its matrices have. Files by
+Unsloth, Atomic Chat and others work, and so do those made with GSQ and RCO, which choose better values and a format for
+each matrix, but no new formats:
+
+```
+beetle pull ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF:IQ3_S
+beetle pull AtomicChat/Qwen4-35B-A3B-GGUF:AD-IQ4_XS
+```
+
+`pull` looks at the formats first and says so if there is one that Beetle does not read. It takes a drafter along if the
+repository has one, and the n-gram table of Qwen4 if that is in a folder `ngram` for all versions together: the smallest,
+if there are several. If you download by hand, leave that folder beside the model's file.
+
+| | Formats |
+|---|---|
+| Most families | F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q5_1, Q5_0, Q4_K, Q4_1, Q4_0, Q3_K, Q2_K, Q2_0, all IQ1 to IQ4, MXFP4 |
+| Inkling | the same without Q4_1, Q4_0 and Q2_K, but with NVFP4 for the experts, which cannot be floats |
+| GLM | F32, F16, BF16, Q8_0, Q6_K, Q5_K, Q4_K, Q3_K, Q2_K, IQ4_XS, IQ3_XXS, IQ2_S, IQ2_XXS |
+| DeepSeek | only files like antirez's: experts in IQ2_XXS and Q2_K, the rest in Q8_0, F16 and F32 |
+
+The ternary formats TQ1_0 and TQ2_0 are not read. Names like Q4_K_M or UD-Q4_K_XL stand for a mix of these formats.
+
 ## What goes where
 
 What does not fit is worked out when the model is loaded: smaller chunks of the prompt come first, then a context of

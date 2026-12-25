@@ -7,6 +7,7 @@ BT_MM_Q(14)
 BT_MM_Q(108)
 BT_MM_Q(8)
 BT_MM_Q(2)
+BT_MM_Q(3)
 BT_MM_Q(6)
 
 // The tiles that bt_mm_q cut into slices: y of tile whole + i = sum of parts[i slices .. (i + 1) slices][BN][BM].

@@ -6,8 +6,8 @@ use std::arch::x86_64::*;
 
 use beetle_core::codec_tables::*;
 use beetle_core::codecs::{
-    self, F16, F32, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, MXFP4, Q2_K, Q3_K, Q4_0, Q4_K, Q5_0,
-    Q5_1, Q5_K, Q6_K, Q8_0, Q8_0R,
+    self, F16, F32, IQ1_S, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS, IQ4_NL, IQ4_XS, MXFP4, Q2_K, Q3_K, Q4_0, Q4_1, Q4_K,
+    Q5_0, Q5_1, Q5_K, Q6_K, Q8_0, Q8_0R,
 };
 
 use super::{Activations, Layout, NVFP4_VALUES};
@@ -471,6 +471,11 @@ pub unsafe fn dots(fmt: u32, row: &[u8], k: usize, xs: &[Activations], out: &mut
             let eight = _mm256_set1_epi8(8);
             let block = |b: *const u8| signed(_mm256_sub_epi8(nibbles(b.add(2)), eight), f16(b));
             dots_of_groups::<false>((row, k, 18), xs, out, block);
+            return true;
+        }
+        Q4_1 => {
+            let block = |b: *const u8| Block { q: nibbles(b.add(4)), scale: f16(b), min: f16(b.add(2)) };
+            dots_of_groups::<true>((row, k, 20), xs, out, block);
             return true;
         }
         Q5_0 => {

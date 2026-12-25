@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-use beetle_core::{Header, split_name};
+use beetle_core::{Header, SHARED, parts, split_name};
 
 use crate::catalogue::{Entry, Name};
 
@@ -50,7 +50,7 @@ fn walk(folder: &Path, depth: usize, known: &dyn Fn(&str) -> bool, found: &mut V
     paths.sort();
     for path in &paths {
         if path.is_dir() {
-            if depth > 0 {
+            if depth > 0 && !path.ends_with(SHARED) {
                 walk(path, depth - 1, known, found);
             }
         } else if let Some(model) = open(path, known) {
@@ -66,15 +66,11 @@ fn open(path: &Path, known: &dyn Fn(&str) -> bool) -> Option<Local> {
     if ["mmproj", "mtp-", "vocoder-", "tokenizer-"].iter().any(|start| whole.starts_with(start)) {
         return None;
     }
-    let (stem, parts) = split_name(whole).ok()?.unwrap_or((whole, 1));
-    if parts > 1 && !whole.ends_with(&format!("-00001-of-{parts:05}")) {
+    let (stem, count) = split_name(whole).ok()?.unwrap_or((whole, 1));
+    if count > 1 && !whole.ends_with(&format!("-00001-of-{count:05}")) {
         return None;
     }
-    let part = |i| match whole == stem {
-        true => path.to_owned(),
-        false => path.with_file_name(format!("{stem}-{i:05}-of-{parts:05}.gguf")),
-    };
-    let size = (1..=parts).map(|i| Some(std::fs::metadata(part(i)).ok()?.len())).sum::<Option<u64>>()?;
+    let size = parts(path).ok()?.iter().map(|part| Some(std::fs::metadata(part).ok()?.len())).sum::<Option<u64>>()?;
     let arch = Header::read_arch(path).ok().filter(|arch| known(arch))?;
     Some(Local { path: path.to_owned(), size, stem: stem.into(), arch })
 }
@@ -152,6 +148,7 @@ mod tests {
     fn finds_models() {
         let folder = std::env::temp_dir().join(format!("beetle-local-{}", std::process::id()));
         let (unsloth, own) = (folder.join("unsloth/Qwen4-35B-A3B-GGUF"), folder.join("me/Qwen4-35B-A3B-GGUF"));
+        let shared = folder.join("some/one");
         for path in [
             unsloth.join("UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"),
             unsloth.join("UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"),
@@ -159,6 +156,8 @@ mod tests {
             unsloth.join("mmproj-BF16.gguf"),
             own.join("Qwen4-35B-A3B-Q8_0.gguf"),
             own.join("Tuned.gguf"),
+            shared.join("Shared-00001-of-00002.gguf"),
+            shared.join("ngram/Table.gguf"), // its other part
         ] {
             gguf(&path, "a");
         }
@@ -166,7 +165,7 @@ mod tests {
         let folders = [folder.clone()];
         let known = |arch: &str| arch == "a";
         let names: Vec<String> = scan(&folders, &known).iter().map(Local::name).collect();
-        assert_eq!(names, ["qwen4-35b:Q8_0", "Tuned", "qwen4-35b:UD-IQ4_XS"]);
+        assert_eq!(names, ["qwen4-35b:Q8_0", "Tuned", "Shared", "qwen4-35b:UD-IQ4_XS"]);
 
         let find = |text: &str| resolve(text, &folders, &known).map(|path| path.map(|p| {
             p.file_name().unwrap().to_string_lossy().into_owned()

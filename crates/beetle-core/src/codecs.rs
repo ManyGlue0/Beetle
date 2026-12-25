@@ -12,6 +12,7 @@ use crate::types::GgmlType;
 pub const F32: u32 = 0;
 pub const F16: u32 = 1;
 pub const Q4_0: u32 = 2;
+pub const Q4_1: u32 = 3;
 pub const Q8_0: u32 = 8;
 pub const BF16: u32 = 30;
 pub const Q5_0: u32 = 6;
@@ -47,8 +48,8 @@ pub struct G32 {
 
 /// The quantized formats with a decoder.
 pub const QUANTIZED: &[u32] = &[
-    Q4_0, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS,
-    IQ1_M, MXFP4, Q2_0, Q8_0R,
+    Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ4_NL, IQ3_S, IQ2_S,
+    IQ4_XS, IQ1_M, MXFP4, Q2_0, Q8_0R,
 ];
 
 /// Whether weights in this format can be used.
@@ -115,6 +116,18 @@ pub fn g32(fmt: u32, row: &[u8], g: usize) -> G32 {
             }
             r.s0 = f16(b);
             r.s1 = r.s0;
+        }
+        Q4_1 => {
+            // d, m | qs 16: w = d q + m
+            let b = &row[g * 20..];
+            for l in 0..16 {
+                r.q[l] = (b[4 + l] & 15) as i8;
+                r.q[l + 16] = (b[4 + l] >> 4) as i8;
+            }
+            r.s0 = f16(b);
+            r.s1 = r.s0;
+            r.m0 = -f16(&b[2..]);
+            r.m1 = r.m0;
         }
         Q8_0 => {
             let b = &row[g * 34..];
@@ -456,7 +469,7 @@ pub fn random_rows(fmt: u32, k: usize, n: usize, seed: u64) -> Vec<u8> {
     // the high byte of each f16 scale of a block; its exponent becomes 2^-6
     let scales: &[usize] = match fmt {
         F16 => &[1],
-        Q5_1 | Q4_K | Q5_K => &[1, 3],
+        Q4_1 | Q5_1 | Q4_K | Q5_K => &[1, 3],
         Q2_K => &[81, 83],
         Q3_K => &[109],
         Q6_K => &[209],

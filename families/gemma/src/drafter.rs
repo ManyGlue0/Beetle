@@ -97,13 +97,17 @@ pub fn shape(path: &Path, model: &Config) -> Result<DrafterShape> {
     })
 }
 
+/// Whether a file with this name, in lower case, has a drafter.
+pub fn named(name: &str) -> bool {
+    ["mtp", "assistant"].iter().any(|word| name.contains(word)) && name.ends_with(".gguf")
+}
+
 /// The drafter for a model in the file `path`, if there is one beside it.
 pub fn beside(path: &Path, model: &Header) -> Option<PathBuf> {
     let model = Config::from_gguf(model).ok()?;
     beetle_runtime::beside(path, |path, name| {
         let fits = || Header::read(path).is_ok_and(|file| Sizes::from_gguf(&file, &model).is_ok());
-        let named = ["mtp", "assistant"].iter().any(|word| name.contains(word)) && name.ends_with(".gguf");
-        (named && fits()).then(|| name.to_owned())
+        (named(name) && fits()).then(|| name.to_owned())
     })
 }
 

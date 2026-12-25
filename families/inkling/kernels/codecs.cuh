@@ -15,6 +15,9 @@ namespace cdc {
 
 enum : int { Q5_0 = 6, Q5_1 = 7, Q3_K = 11, Q4_K = 12, Q5_K = 13, Q6_K = 14, IQ2_XXS = 16, IQ2_XS = 17, IQ3_XXS = 18, IQ1_S = 19, IQ4_NL = 20,
              IQ3_S = 21, IQ2_S = 22, IQ4_XS = 23, IQ1_M = 29, MXFP4 = 39, Q2_0 = 42 };
+// only for the token embeddings
+enum : int { F32 = 0, F16 = 1, BF16 = 30 };
+__host__ __device__ constexpr bool is_float(int f) { return f == F32 || f == F16 || f == BF16; }
 
 struct G32 {
     int q[8];  // 32 int8, little-endian in 8 words
@@ -26,9 +29,17 @@ __host__ __device__ constexpr int blk_bytes(int f) {
     return f == 6 ? 22 : f == 7 ? 24 : f == 29 ? 56 : f == Q3_K ? 110 : f == Q4_K ? 144 : f == Q5_K ? 176 : f == Q6_K ? 210 : f == 16 ? 66 : f == 17 ? 74 : f == 18 ? 98
          : f == 19 ? 50 : f == 20 ? 18 : f == 21 ? 110 : f == 22 ? 82 : f == 23 ? 136 : f == 39 ? 17 : f == 42 ? 18 : 0;
 }
-__host__ __device__ inline size_t row_bytes(int f, int k) { return (size_t)(k / blk_elems(f)) * blk_bytes(f); }
+__host__ __device__ inline size_t row_bytes(int f, int k) {
+    return is_float(f) ? (size_t)k * (f == F32 ? 4 : 2) : (size_t)(k / blk_elems(f)) * blk_bytes(f);
+}
 
 __device__ __forceinline__ float h2f(uint16_t x) { return __half2float(__ushort_as_half(x)); }
+// value i of a row of floats
+__device__ __forceinline__ float float_value(int f, const uint8_t* row, int i) {
+    return f == F32 ? reinterpret_cast<const float*>(row)[i]
+         : f == F16 ? __half2float(reinterpret_cast<const __half*>(row)[i])
+                    : __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(row)[i]);
+}
 // Plain loads, not __ldg (measured ~1% faster in the generic decode kernels).
 __device__ __forceinline__ uint16_t ld16(const uint8_t* p) { return *reinterpret_cast<const unsigned short*>(p); }
 // 32-bit load from any byte address (two aligned loads + funnel shift)

@@ -13,7 +13,7 @@ mod tokenizer;
 mod types;
 mod writer;
 
-pub use gguf::{Gguf, Header, TensorInfo, Value, split_name};
+pub use gguf::{Gguf, Header, SHARED, TensorInfo, Value, parts, split_name};
 pub use lora::Lora;
 pub use ram::{free_commit, free_ram, grow_commit};
 pub use sampling::Sampling;

@@ -38,6 +38,7 @@ BT_KERNEL void bt_quant_q8_1(const float* __restrict__ x, int8_t* __restrict__ x
                     (size_t)ids[s] * N, tpr); \
     }
 BT_MV_Q(2)
+BT_MV_Q(3)
 BT_MV_Q(6)
 BT_MV_Q(7)
 BT_MV_Q(8)

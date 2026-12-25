@@ -10,7 +10,7 @@
 
 namespace cdc {
 
-enum : int { Q4_0 = 2, Q8_0 = 8, Q5_0 = 6, Q5_1 = 7, Q2_K = 10, Q3_K = 11, Q4_K = 12, Q5_K = 13, Q6_K = 14, IQ2_XXS = 16, IQ2_XS = 17, IQ3_XXS = 18, IQ1_S = 19, IQ4_NL = 20,
+enum : int { Q4_0 = 2, Q4_1 = 3, Q8_0 = 8, Q5_0 = 6, Q5_1 = 7, Q2_K = 10, Q3_K = 11, Q4_K = 12, Q5_K = 13, Q6_K = 14, IQ2_XXS = 16, IQ2_XS = 17, IQ3_XXS = 18, IQ1_S = 19, IQ4_NL = 20,
              IQ3_S = 21, IQ2_S = 22, IQ4_XS = 23, IQ1_M = 29, MXFP4 = 39, Q2_0 = 42, Q8_0R = 108 };
 
 struct G32 {
@@ -18,9 +18,9 @@ struct G32 {
     float s0, s1, m0, m1;
 };
 
-__host__ __device__ constexpr int blk_elems(int f) { return f == 2 || f == 8 || f == 20 || f == 39 || f == 6 || f == 7 ? 32 : f == 42 ? 64 : 256; }
+__host__ __device__ constexpr int blk_elems(int f) { return f == 2 || f == 3 || f == 8 || f == 20 || f == 39 || f == 6 || f == 7 ? 32 : f == 42 ? 64 : 256; }
 __host__ __device__ constexpr int blk_bytes(int f) {
-    return f == 108 ? 272 : f == 2 ? 18 : f == 8 ? 34 : f == 6 ? 22 : f == 7 ? 24 : f == 29 ? 56 : f == Q2_K ? 84 : f == Q3_K ? 110 : f == Q4_K ? 144 : f == Q5_K ? 176 : f == Q6_K ? 210 : f == 16 ? 66 : f == 17 ? 74 : f == 18 ? 98
+    return f == 108 ? 272 : f == 2 ? 18 : f == 3 ? 20 : f == 8 ? 34 : f == 6 ? 22 : f == 7 ? 24 : f == 29 ? 56 : f == Q2_K ? 84 : f == Q3_K ? 110 : f == Q4_K ? 144 : f == Q5_K ? 176 : f == Q6_K ? 210 : f == 16 ? 66 : f == 17 ? 74 : f == 18 ? 98
          : f == 19 ? 50 : f == 20 ? 18 : f == 21 ? 110 : f == 22 ? 82 : f == 23 ? 136 : f == 39 ? 17 : f == 42 ? 18 : 0;
 }
 __host__ __device__ inline size_t row_bytes(int f, int k) { return (size_t)(k / blk_elems(f)) * blk_bytes(f); }
@@ -458,6 +458,21 @@ __device__ __forceinline__ G32 g32_q4_0(const uint8_t* row, int g) {
     return r;
 }
 
+// Q4_1 (20 B per 32): d | m | 16 bytes; Q4_0's nibbles without the -8, value = d q + m
+__device__ __forceinline__ G32 g32_q4_1(const uint8_t* row, int g) {
+    const uint8_t* b = row + (size_t)g * 20;
+    G32 r;
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        const uint32_t v = ldu32(b + 4 + 4 * w);
+        r.q[w] = (int)(v & 0x0F0F0F0Fu);
+        r.q[w + 4] = (int)((v >> 4) & 0x0F0F0F0Fu);
+    }
+    r.s0 = r.s1 = h2f(ld16(b));
+    r.m0 = r.m1 = -h2f(ld16(b + 2));
+    return r;
+}
+
 // Q8_0 (34 B per 32, 2-byte aligned): d | 32 int8
 __device__ __forceinline__ G32 g32_q8_0(const uint8_t* row, int g) {
     const uint8_t* b = row + (size_t)g * 34;
@@ -486,6 +501,7 @@ __device__ __forceinline__ G32 g32_q8_0r(const uint8_t* row, int g) {
 __device__ __forceinline__ G32 g32t(int f, const uint8_t* row, int g, const Tabs& T) {
     switch (f) {
         case Q4_0: return g32_q4_0(row, g);
+        case Q4_1: return g32_q4_1(row, g);
         case Q8_0: return g32_q8_0(row, g);
         case Q5_0: return g32_q5_0(row, g);
         case Q5_1: return g32_q5_1(row, g);
@@ -521,6 +537,7 @@ __device__ __forceinline__ G32 g32(int f, const uint8_t* row, int g) { return g3
 #define CDC_DISPATCH(f, CALL) \
     switch (f) { \
         case 2: CALL(2); break; \
+        case 3: CALL(3); break; \
         case 6: CALL(6); break; \
         case 7: CALL(7); break; \
         case 8: CALL(8); break; \

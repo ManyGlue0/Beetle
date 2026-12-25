@@ -277,8 +277,10 @@ To make it known:
 5. The family in the README's table.
 
 `beetle pull <name> --dry-run` shows what it would download. On a large card that is a larger file than the usual one, so try
-that one too: the largest have some matrices in F16 or BF16. `Loader::quantized` turns those into Q8_0 where the kernels
-need it. If the family cannot read some format, `Family::reads` has to say so, and `pull` passes over such files.
+that one too: the largest have some matrices in F16 or BF16, and so do small ones made with GSQ and RCO.
+`Loader::quantized` turns those into Q8_0 where the kernels need it. If the family cannot read some format,
+`Family::reads` has to say so, and `pull` passes over such files. `Family::drafter` knows the names of files with
+drafters, so that `pull` takes one along from repositories that are not in the catalogue.
 
 ## 9. Tests
 

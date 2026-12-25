@@ -63,12 +63,13 @@ extern "C" __global__ void tr_copy2d(const float* src, int lds, float* dst, int 
     *d = accum ? *d + v : v;
 }
 
-// token embedding rows (any format with a generic decoder): out[t][0..K) = row tok[t]; block per token
+// token embedding rows (floats, or any format with a generic decoder): out[t][0..K) = row tok[t]; block per token
 extern "C" __global__ void tr_embed(const int* tok, const uint8_t* emb, int fmt, int K, float* out) {
     const int t = blockIdx.x;
+    const int kind = !cdc::is_float(fmt) ? trn::K_NATIVE : fmt == cdc::F32 ? trn::K_F32 : fmt == cdc::F16 ? trn::K_F16 : trn::K_BF16;
     float v[32];
     for (int g = threadIdx.x; g < K / 32; g += blockDim.x) {
-        trn::group32(trn::K_NATIVE, fmt, emb, nullptr, (size_t)tok[t], K, g, v);
+        trn::group32(kind, fmt, emb, nullptr, (size_t)tok[t], K, g, v);
 #pragma unroll
         for (int i = 0; i < 32; ++i) out[(size_t)t * K + 32 * g + i] = v[i];
     }

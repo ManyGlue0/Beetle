@@ -24,6 +24,12 @@ pub trait Family: Sync {
         codecs::supported(matrix.ty.id())
     }
 
+    /// Whether a file with this name, in lower case, has a model that guesses tokens for one of these, if that makes
+    /// them write faster.
+    fn drafter(&self, _name: &str) -> bool {
+        false
+    }
+
     /// What the names of a model's tensors with experts have after the number of the layer, if the family reads single
     /// experts from the disk: usually the gate, up and down matrices.
     fn streamed<'a>(&self, _model: &'a Header) -> Option<Vec<&'a str>> {

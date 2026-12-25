@@ -84,7 +84,7 @@ fn dense_batches_match_single_products() {
         let check = |what: &str, t: usize| {
             let e = error(&b.result(t), &want[..t * N]);
             // wide tiles multiply the offsets of these as halves; the rounding of the activations is far more than that
-            let limit = if t > 64 && [7, 12, 13, 19].contains(&fmt) { 1e-4 } else { 1e-5 };
+            let limit = if t > 64 && [3, 7, 12, 13, 19].contains(&fmt) { 1e-4 } else { 1e-5 };
             assert!(e < limit, "format {fmt}, {t} tokens, {what}: {e}");
             b.clear();
         };

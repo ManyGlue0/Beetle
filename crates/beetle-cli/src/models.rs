@@ -76,16 +76,21 @@ pub fn pull(text: &str, folders: &[PathBuf], images: bool, then: Then) -> Result
     let all = hub.files(Repo::model(&entry.repo))?;
     let quants: Vec<Quant> = beetle_hub::quants(&entry, &all);
     ensure!(!quants.is_empty(), "{} has no GGUF files named {}*", entry.repo, entry.prefix);
-    let drafter = drafter(&hub, &entry, &all)?;
+    let mut drafter = drafter(&hub, &entry, &all)?;
     let quant = match name.quant {
-        Some(_) => {
-            let quant = &quants[name.choose(&quants.iter().map(|q| q.name.as_str()).collect::<Vec<_>>())?];
-            let model = hub.header(Repo::model(&entry.repo), quant)?;
-            known_formats(beetle_families::of(&model)?, &model)?;
-            quant
-        }
+        Some(_) => &quants[name.choose(&quants.iter().map(|q| q.name.as_str()).collect::<Vec<_>>())?],
         None => suitable(&hub, &entry, &quants, drafter.as_ref().map_or(0, |f| f.size as usize))?,
     };
+    // about someone's own repository the catalogue says nothing
+    let own = entry.default.is_none();
+    if own || name.quant.is_some() {
+        let model = hub.header(Repo::model(&entry.repo), quant)?;
+        let family = beetle_families::of(&model)?;
+        known_formats(family, &model)?;
+        if own {
+            drafter = any_drafter(family, &quants, quant, &all);
+        }
+    }
     let mut files = quant.files.clone();
     let elsewhere = entry.drafter_repo != entry.repo;
     let (own, other) = if elsewhere { (None, drafter) } else { (drafter, None) };
@@ -98,6 +103,7 @@ pub fn pull(text: &str, folders: &[PathBuf], images: bool, then: Then) -> Result
     let size: u64 = files.iter().chain(&other).map(|f| f.size).sum();
     let (label, gibs) = (&quant.name, gib(size as usize));
     println!("{label} of {}, {gibs:.1} GiB, into {}", entry.repo, folder.display());
+    files.iter().chain(&other).for_each(|f| println!("  {}", f.path));
     if then == Then::Stop {
         return Ok(None);
     }
@@ -126,8 +132,8 @@ const SMALLER: f64 = 0.6;
 /// it. If the one the catalogue recommends isn't either, that one if it runs here, or for a dense model a smaller one
 /// that is, and else the largest that runs. `drafter`: the bytes of a model that goes with it.
 fn suitable<'a>(hub: &Hub, entry: &Entry, quants: &'a [Quant], drafter: usize) -> Result<&'a Quant> {
-    // the kernels need quantized weights, and know no Q4_1
-    let without = ["BF16", "F16", "F32", "Q4_1"];
+    // the kernels need quantized weights
+    let without = ["BF16", "F16", "F32"];
     let quants: Vec<&Quant> = quants.iter().filter(|q| !without.contains(&q.name.as_str())).collect();
     let names = || quants.iter().map(|q| q.name.as_str()).collect::<Vec<_>>().join(", ");
     let default = entry.default.as_ref().and_then(|name| quants.iter().position(|q| q.name == *name));
@@ -212,6 +218,26 @@ fn drafter(hub: &Hub, entry: &Entry, files: &[RemoteFile]) -> Result<Option<Remo
     Ok(of(&hub.files(Repo::model(&entry.drafter_repo))?))
 }
 
+/// A drafter in a repository that is not in the catalogue, where the family looks for one: in the model's folder or the
+/// one above.
+fn any_drafter(family: &dyn Family, quants: &[Quant], quant: &Quant, files: &[RemoteFile]) -> Option<RemoteFile> {
+    let folder = Path::new(&quant.files[0].path).parent()?;
+    let near = |f: &&RemoteFile| {
+        let path = Path::new(&f.path);
+        let name = path.file_name().map(|name| name.to_string_lossy().to_lowercase());
+        let there = path.parent().is_some_and(|its| its == folder || Some(its) == folder.parent());
+        there && name.is_some_and(|name| family.drafter(&name))
+    };
+    // models with a layer for drafting can have names like it
+    let model = |f: &&RemoteFile| quants.iter().any(|q| q.files.iter().any(|part| part.path == f.path));
+    largest(files.iter().filter(near).filter(|f| !model(f)))
+}
+
+/// The largest file up to 8 bits, or of all if there is none.
+fn largest<'a>(files: impl Iterator<Item = &'a RemoteFile>) -> Option<RemoteFile> {
+    files.max_by_key(|f| (!f.path.ends_with("F16.gguf") && !f.path.ends_with("F32.gguf"), f.size)).cloned()
+}
+
 fn encoder(entry: &Entry, files: &[RemoteFile]) -> Result<RemoteFile> {
     let named = files.iter().find(|f| Some(&f.path) == entry.encoder.as_ref());
     let any = || files.iter().find(|f| f.path.starts_with("mmproj") && f.path.ends_with("F16.gguf"));
@@ -220,8 +246,7 @@ fn encoder(entry: &Entry, files: &[RemoteFile]) -> Result<RemoteFile> {
 
 /// The file with a part of a model's voice, if that is not in the encoder's: the largest up to 8 bits.
 fn voice(part: &str, files: &[RemoteFile]) -> Option<RemoteFile> {
-    let of_it = files.iter().filter(|f| f.path.starts_with(part) && f.path.ends_with(".gguf"));
-    of_it.max_by_key(|f| (!f.path.ends_with("F16.gguf") && !f.path.ends_with("F32.gguf"), f.size)).cloned()
+    largest(files.iter().filter(|f| f.path.starts_with(part) && f.path.ends_with(".gguf")))
 }
 
 pub fn download(hub: &Hub, repo: Repo, files: &[RemoteFile], folder: &Path) -> Result<()> {

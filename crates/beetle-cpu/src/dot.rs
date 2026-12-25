@@ -263,7 +263,8 @@ mod tests {
         for &fmt in codecs::QUANTIZED.iter().chain(&[codecs::F32, codecs::F16, codecs::BF16]) {
             // whole blocks of 256 values have functions of their own in some formats
             for k in [512, 32 * 5] {
-                let blocks = [codecs::Q4_0, codecs::Q8_0, codecs::IQ4_NL, codecs::MXFP4, codecs::Q5_0, codecs::Q5_1];
+                use codecs::{IQ4_NL, MXFP4, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0};
+                let blocks = [Q4_0, Q4_1, Q8_0, IQ4_NL, MXFP4, Q5_0, Q5_1];
                 if k % 256 != 0 && !blocks.contains(&fmt) && !codecs::is_float(fmt) {
                     continue;
                 }

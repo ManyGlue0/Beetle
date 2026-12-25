@@ -137,7 +137,7 @@ impl Header {
     /// Read the headers of a model. The tensor data does not have to be there (a header-only copy, a download still
     /// running).
     pub fn read(path: impl AsRef<Path>) -> Result<Self> {
-        Self::read_files(shard_paths(path.as_ref())?, false)
+        Self::read_files(parts(path.as_ref())?, false)
     }
 
     /// Read one file on its own, without looking for the other parts of a split model.
@@ -294,7 +294,7 @@ impl Drop for Gguf {
 impl Gguf {
     /// Open a model from any of its files. Every tensor must lie inside its file.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let header = Header::read_files(shard_paths(path.as_ref())?, true)?;
+        let header = Header::read_files(parts(path.as_ref())?, true)?;
         let files = header.paths.iter().map(|p| open(p)).collect::<Result<Vec<_>>>()?;
         let maps = files
             .iter()
@@ -477,18 +477,34 @@ pub fn split_name(stem: &str) -> Result<Option<(&str, usize)>> {
     Ok(Some((&stem[..cut], total))) // the tail is ASCII, so this is a char boundary
 }
 
+/// The folder beside a model's files with the last part of it, if all its quantizations share that: the n-gram table of
+/// Qwen4 in some repositories. The file can have any name.
+pub const SHARED: &str = "ngram";
+
 /// All files of the model `path` belongs to.
-fn shard_paths(path: &Path) -> Result<Vec<PathBuf>> {
+pub fn parts(path: &Path) -> Result<Vec<PathBuf>> {
     let name = path.file_name().and_then(|n| n.to_str()).with_context(|| format!("bad path {}", path.display()))?;
     let Some((base, total)) = split_name(name.strip_suffix(".gguf").unwrap_or(name))? else {
         return Ok(vec![path.to_path_buf()]);
     };
-    let paths: Vec<PathBuf> =
+    let mut paths: Vec<PathBuf> =
         (1..=total).map(|i| path.with_file_name(format!("{base}-{i:05}-of-{total:05}.gguf"))).collect();
+    if let Some(last) = paths.last_mut().filter(|last| total > 1 && !last.is_file())
+        && let Some(shared) = shared(path)
+    {
+        *last = shared;
+    }
     if let Some(p) = paths.iter().find(|p| !p.is_file()) {
         bail!("missing {} (a split model needs all its {total} files in one folder)", p.display());
     }
     Ok(paths)
+}
+
+/// The most exact of the last parts that the quantizations beside `path` share.
+fn shared(path: &Path) -> Option<PathBuf> {
+    let files = std::fs::read_dir(path.with_file_name(SHARED)).ok()?.filter_map(|entry| Some(entry.ok()?.path()));
+    let files = files.filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "gguf"));
+    files.max_by_key(|p| std::fs::metadata(p).map_or(0, |m| m.len()))
 }
 
 struct Reader<R: Read> {

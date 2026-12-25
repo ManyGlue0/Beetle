@@ -134,6 +134,11 @@ pub struct Weights {
 }
 
 pub const EMBEDDINGS: &str = "token_embd.weight";
+
+/// Whether there are kernels for embeddings in this format.
+pub fn reads_embeddings(id: u32) -> bool {
+    codecs::is_float(id) || Format::of(id).is_some_and(|f| f != Format::Nvfp4)
+}
 const EXPERTS: [&str; 2] = ["ffn_gate_up_exps", "ffn_down_exps"];
 
 /// Bytes of a layer's experts.
@@ -204,7 +209,7 @@ impl<'a> Loader<'a> {
         let t = self.model.require(EMBEDDINGS)?;
         let id = t.ty.id();
         check(t, self.cfg.n_vocab, WIDTH)?;
-        ensure!(Format::of(id).is_some_and(|f| f != Format::Nvfp4), "{EMBEDDINGS}: no kernel for {}", t.ty);
+        ensure!(reads_embeddings(id), "{EMBEDDINGS}: no kernel for {}", t.ty);
         let bytes = t.n_bytes as usize;
         let data = self.model.data(t);
         let memory = match self.gpu.alloc_pinned(bytes + SLACK) {
@@ -268,12 +273,12 @@ impl<'a> Loader<'a> {
         };
         let mut at = (0, 0);
         for t in tensors {
-            let data = self.model.read(t, &mut scratch.read)?;
+            let (_, data) = codecs::quantized(t.ty.id(), k, self.model.read(t, &mut scratch.read)?);
             let sizes = format.sizes(t.n_elements() as usize);
             let (values, scales) = (&mut values[at.0..][..sizes.0], &mut scales[at.1..][..sizes.1]);
             match format {
-                Format::Stored(_) => values.copy_from_slice(data),
-                _ => split(format.id(), k, data, values, scales).with_context(|| t.name.clone())?,
+                Format::Stored(_) => values.copy_from_slice(&data),
+                _ => split(format.id(), k, &data, values, scales).with_context(|| t.name.clone())?,
             }
             at = (at.0 + sizes.0, at.1 + sizes.1);
         }
@@ -302,7 +307,7 @@ impl<'a> Loader<'a> {
     }
 
     /// Matrices with rows of `k` values and the same format as one: names and rows. Those outside the experts have fast
-    /// kernels for Q8_0; other formats stay as in the file.
+    /// kernels for Q8_0, which floats are rounded to; other formats stay as in the file.
     pub fn matrices(&self, all: &[(&str, usize)], k: usize) -> Result<Table> {
         let mut tensors = Vec::new();
         for &(name, rows) in all {
@@ -314,6 +319,7 @@ impl<'a> Loader<'a> {
         }
         let format = match Format::of(tensors[0].ty.id()) {
             Some(Format::Q8) => Format::Q8,
+            None if codecs::is_float(tensors[0].ty.id()) && k % 32 == 0 => Format::Q8,
             Some(Format::Split(id) | Format::Stored(id)) => Format::Stored(id),
             Some(Format::Nvfp4) | None => bail!("{}: no kernel for a matrix in {}", all[0].0, tensors[0].ty),
         };

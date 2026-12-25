@@ -4,8 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::Result;
-use beetle_core::codecs::{BF16, F32};
-use beetle_core::{Gguf, Header, TensorInfo, Tokenizer};
+use beetle_core::{Gguf, Header, TensorInfo, Tokenizer, codecs};
 use beetle_cuda::{Gpu, Limits};
 use beetle_runtime::{Adapter, ChatFormat, Family, Free, ImageEncoder, Plan};
 use beetle_vision::{Encoder, Home, Senses, Vision};
@@ -16,6 +15,7 @@ use crate::draft::Size;
 use crate::drafting::DRAFTS;
 use crate::format::Format;
 use crate::train::Trainer;
+use crate::weights::{EMBEDDINGS, reads_embeddings};
 use crate::{Config, Engine, Options};
 
 pub struct Inkling;
@@ -30,12 +30,15 @@ impl Family for Inkling {
     }
 
     fn reads(&self, matrix: &TensorInfo) -> bool {
-        // those that `Loader::bf16` reads
-        let small = ["attn_sink_proj", "attn_k_conv_proj", "attn_v_conv_proj"];
         match matrix.ty.id() {
-            BF16 => small.iter().any(|name| matrix.name.contains(name)),
-            id => id == F32 || Format::of(id).is_some(),
+            id if matrix.name == EMBEDDINGS => reads_embeddings(id),
+            id if codecs::is_float(id) => !matrix.name.contains("_exps."),
+            id => Format::of(id).is_some(),
         }
+    }
+
+    fn drafter(&self, name: &str) -> bool {
+        dspark(name)
     }
 
     fn options(&self) -> &[&str] {
@@ -100,10 +103,14 @@ fn from(options: &beetle_runtime::Options, model: &Header) -> Result<Options> {
     })
 }
 
+fn dspark(name: &str) -> bool {
+    name.starts_with("dspark") && name.ends_with(".gguf")
+}
+
 /// A model that guesses tokens for this one.
 fn drafter_beside(model: &Path) -> Option<PathBuf> {
     beetle_runtime::beside(model, |path, name| {
-        let dspark = name.starts_with("dspark") && name.ends_with(".gguf");
+        let dspark = dspark(name);
         let dflash2 = name.contains("dflash2") && path.is_dir();
         // more guesses of a DFlash2 are right
         ((dspark || dflash2) && Size::of(path).is_ok()).then_some(dspark)
