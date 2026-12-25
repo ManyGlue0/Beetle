@@ -65,7 +65,7 @@ struct Part {
     n: i32,
     stride: i32,
     end: i32,
-    unused: i32,
+    fmt: i32,
 }
 
 #[repr(C)]
@@ -81,7 +81,8 @@ impl Parts {
         let (mut parts, mut end) = (Self::default(), 0);
         for (part, (w, y)) in parts.0.iter_mut().zip(products) {
             end += blocks(w.n);
-            *part = Part { w: w.ptr, y: y.ptr, n: w.n as i32, stride: y.stride as i32, end: end as i32, unused: 0 };
+            let fmt = (w.fmt - codecs::WOVEN) as i32;
+            *part = Part { w: w.ptr, y: y.ptr, n: w.n as i32, stride: y.stride as i32, end: end as i32, fmt };
         }
         (parts, end)
     }
@@ -100,6 +101,18 @@ pub(crate) fn products(
     })
 }
 
+/// The products of up to 8 tokens with the woven matrices among `all`, if they are of several formats, with as few
+/// launches as that takes. The matrices that are left for others to multiply.
+pub(crate) fn mixed(gpu: &Gpu, all: &[(Weights, Rows)], q: Q8, t: usize) -> Result<Vec<(Weights, Rows)>> {
+    let k = all.iter().find(|(w, _)| w.is_woven()).map_or(0, |(w, _)| w.k);
+    let (woven, others): (Vec<_>, Vec<_>) = all.iter().partition(|(w, _)| w.is_woven() && w.k == k);
+    if t > SHORT || woven.iter().all(|(w, _)| w.fmt == woven[0].0.fmt) {
+        return Ok(all.to_vec());
+    }
+    woven.chunks(MATRICES).try_for_each(|products| few(gpu, products, q, t, split(gpu, products)))?;
+    Ok(others)
+}
+
 /// In how many parts of K to cut the matrices, for enough warps to wait for the memory at once: 6 per multiprocessor
 /// (measured on an RTX 3090).
 fn split(gpu: &Gpu, products: &[(Weights, Rows)]) -> usize {
@@ -112,11 +125,14 @@ fn split(gpu: &Gpu, products: &[(Weights, Rows)]) -> usize {
     split
 }
 
-/// `products` for up to 8 tokens, cut into `split` parts of K: 1, 2, 4 or 8.
+/// `products` for up to 8 tokens, cut into `split` parts of K: 1, 2, 4 or 8. The formats can differ.
 pub fn few(gpu: &Gpu, products: &[(Weights, Rows)], q: Q8, t: usize, split: usize) -> Result<()> {
     let w = products[0].0;
     let (parts, blocks) = Parts::new(products, |n| n.div_ceil(TOGETHER * 8 / split));
     let args = args![parts, w.k as i32, q.values, q.scales, t as i32, split as i32];
+    if products.iter().any(|(other, _)| other.fmt != w.fmt) {
+        return gpu.launch("bt_wv_mixed", blocks, 256, args);
+    }
     gpu.launch(&format!("bt_wv_{}", w.fmt - codecs::WOVEN), blocks, 256, args)
 }
 

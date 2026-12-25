@@ -345,7 +345,7 @@ __device__ __forceinline__ void add_product(float (&a)[4], const RowPart<S>& w, 
 struct Part {
     const uint8_t* w;
     float* y;
-    int n, ldy, end, unused;
+    int n, ldy, end, fmt;
 };
 struct Parts {
     Part a, b, c, d;

@@ -85,7 +85,8 @@ checks the number and size of the arguments of every launch against the kernel.
 **Woven weights.** The GGUF formats keep a row's values together. The tensor cores multiply 16 rows at a time, and each thread
 wants 8 values of two of them. So when a matrix that is only used for products goes to the GPU, `beetle_cuda::woven` sorts the
 bytes of 16 rows at a time into the order in which the threads read them. The values and the size stay the same. Checking
-several drafts then takes little longer than reading the weights once. Matrices of which some rows are read alone stay as they
+several drafts then takes little longer than reading the weights once. Woven matrices that read the same activations share a
+launch, whatever their formats. Matrices of which some rows are read alone stay as they
 are in the file: embeddings, and experts. So do those in RAM, in rare formats, and on cards before the RTX 30.
 
 **The shared engine.** Qwen4, GLM, Inkling and DeepSeek have engines of their own, as they had before. Dense models differ

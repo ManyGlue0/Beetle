@@ -147,6 +147,45 @@ fn woven_matrices_match_single_products() {
     assert_eq!(formats, expected);
 }
 
+/// Woven matrices of several formats share launches, also with ones that are not woven beside them.
+#[test]
+fn woven_matrices_of_several_formats_match_single_products() {
+    let b = Bench::new(9);
+    let rows = |i: usize| [N, 33, 1, 64, 16][i % 5];
+    let load = |(i, &fmt): (usize, &u32)| {
+        let data = codecs::random_rows(fmt, K, rows(i), fmt as u64);
+        let whole = Matrix::upload(&b.gpu, fmt, K, &data).unwrap();
+        (Matrix::for_products(&b.gpu, fmt, K, &[&data]).unwrap(), whole)
+    };
+    let matrices: Vec<_> = QUANTIZED.iter().enumerate().map(load).collect();
+    let stride: usize = matrices.iter().map(|(w, _)| w.n).sum();
+    let y = b.gpu.alloc(9 * stride * 4).unwrap();
+    let mut start = 0;
+    let place = |(w, _): &(Matrix, Matrix)| {
+        start += w.n;
+        (**w, Rows { ptr: y.at((start - w.n) * 4), stride })
+    };
+    let products: Vec<(Weights, Rows)> = matrices.iter().map(place).collect();
+    for t in [1, 2, 5, 6, 8, 9] {
+        b.gpu.write(y.ptr, &vec![f32::NAN; 9 * stride]).unwrap();
+        if t == 1 {
+            let products: Vec<_> = products.iter().map(|&(w, y)| (w, y.ptr)).collect();
+            ops::matvecs(&b.gpu, &products, b.x.ptr, b.q.q8()).unwrap();
+        } else {
+            ops::products(&b.gpu, &products, b.x.ptr, b.q.q8(), t, Some(&b.scratch)).unwrap();
+        }
+        let got: Vec<f32> = b.gpu.read(y.ptr, 9 * stride).unwrap();
+        for ((_, to), (_, whole)) in products.iter().zip(&matrices) {
+            for i in 0..t {
+                let first = (to.ptr - y.ptr) as usize / 4 + i * stride;
+                let e = error(&got[first..first + whole.n], &b.product(**whole, i));
+                assert!(e < 1e-5, "format {}, token {i} of {t}: {e}", whole.fmt);
+            }
+        }
+        assert!(got[t * stride..].iter().all(|v| v.is_nan()), "tokens past the last");
+    }
+}
+
 #[test]
 fn float_batches_match_single_products() {
     let t = 137;

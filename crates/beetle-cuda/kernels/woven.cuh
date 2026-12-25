@@ -653,13 +653,14 @@ __device__ __forceinline__ void add_group(float (&acc)[4], const W& w, float2 sc
 }
 
 // Up to 8 tokens, each a row of K activations. S warps share 16 rows, each with a part of K; a block has 8 / S times 16 rows.
-// Up to four matrices of the same format and K: the blocks of the first come first.
-template <int FM>
-__device__ __forceinline__ void few(const mmq::Parts& parts, int K, const int8_t* __restrict__ xq, const float* __restrict__ xd, int T, int S) {
+// Up to four matrices of the same K: the blocks of the first come first. FM is the format of the one that this block is for.
+// `table` and `sums` are shared memory.
+template <int FM, int SIZE>
+__device__ __forceinline__ void few(const mmq::Parts& parts, int K, const int8_t* __restrict__ xq, const float* __restrict__ xd, int T, int S,
+                                    uint32_t (&table)[SIZE], float (&sums)[8][128]) {
 #if __CUDA_ARCH__ >= 800
     using W = Woven<FM>;
-    __shared__ uint32_t table[W::TABLE ? W::TABLE : 1];
-    __shared__ float sums[8][128];
+    static_assert(W::TABLE <= SIZE, "no room for the codebook");
     fill<W>(table);
     if (W::TABLE) __syncthreads();
     int block = blockIdx.x;
@@ -931,7 +932,9 @@ __device__ __forceinline__ void many(const mmq::Parts& parts, int K, const int8_
     } \
     BT_KERNEL void __launch_bounds__(256) \
         bt_wv_##FM(mmq::Parts parts, int K, const int8_t* __restrict__ xq, const float* __restrict__ xd, int T, int S) { \
-        woven::few<FM>(parts, K, xq, xd, T, S); \
+        __shared__ uint32_t table[woven::Woven<FM>::TABLE ? woven::Woven<FM>::TABLE : 1]; \
+        __shared__ float sums[8][128]; \
+        woven::few<FM>(parts, K, xq, xd, T, S, table, sums); \
     } \
     BT_WOVEN_MANY(FM, 32) BT_WOVEN_MANY(FM, 64) BT_WOVEN_MANY(FM, 128)
 #define BT_WOVEN_MANY(FM, BN) \

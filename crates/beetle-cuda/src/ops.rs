@@ -231,6 +231,8 @@ unsafe impl Param for MixedParts {}
 
 /// y = W x for several matrices with the same x, with one launch for those whose formats have the kernels for it.
 pub fn matvecs(gpu: &Gpu, products: &[(Weights, u64)], x: u64, q: Q8) -> Result<()> {
+    let all: Vec<_> = products.iter().map(|&(w, y)| (w, Rows { ptr: y, stride: w.n })).collect();
+    let products: Vec<_> = woven::mixed(gpu, &all, q, 1)?.into_iter().map(|(w, y)| (w, y.ptr)).collect();
     let k = products.first().map_or(0, |(w, _)| w.k);
     let mixable = |w: &Weights| w.k == k && (TOGETHER.contains(&w.fmt) || codecs::is_float(w.fmt));
     let (mixed, mut left): (Vec<_>, Vec<_>) = products.iter().partition(|(w, _)| mixable(w));
@@ -537,7 +539,7 @@ pub fn matmul(gpu: &Gpu, w: &Weights, q: Q8, y: Rows, t: usize, scratch: Option<
 
 /// `matmul` of several quantized matrices with the same activations, with one launch for those of the same format.
 pub fn matmuls(gpu: &Gpu, products: &[(Weights, Rows)], q: Q8, t: usize, scratch: Option<&DevBuf>) -> Result<()> {
-    let mut left = products.to_vec();
+    let mut left = woven::mixed(gpu, products, q, t)?;
     while let Some(&(first, _)) = left.first() {
         let (alike, others): (Vec<_>, Vec<_>) =
             left.into_iter().partition(|(w, _)| (w.fmt, w.k) == (first.fmt, first.k));
