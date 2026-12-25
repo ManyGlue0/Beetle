@@ -6,6 +6,8 @@
 //                  byte c / 4, bits 2 (c % 4)) | 8 f16 scales. Values q - 32 with q in 1..63 (symmetric).
 //   3 q4  (144 B): 128 B nibbles (as q6) | 8 f16 scales. Values q - 8 with q in 0..15, scale = the group's signed
 //                  extreme / -8 (as ggml q4_0: the largest magnitude is exact).
+//   4 q5  (176 B): 128 B low nibbles (as q6) | 32 B high bits (channel c: byte c / 8, bit c % 8) | 8 f16 scales.
+//                  Values q - 16 with q in 1..31 (symmetric).
 // Quant groups are 32 channels (one warp of the writing block) with an f16 scale at the end of the row.
 #pragma once
 #include "common.cuh"
@@ -22,9 +24,11 @@ __device__ __forceinline__ int ring_lo(int nblk, int bs, int wrap) {
     return wrap ? max(0, nblk - (wrap / bs - 1 - (8 + bs - 1) / bs)) : 0;
 }
 
-enum : int { KV_F16 = 0, KV_Q8 = 1, KV_Q6 = 2, KV_Q4 = 3 };
+enum : int { KV_F16 = 0, KV_Q8 = 1, KV_Q6 = 2, KV_Q4 = 3, KV_Q5 = 4 };
 // offset of the scales in a row
-__host__ __device__ constexpr int kv_sc(int fmt, int hd) { return fmt == KV_Q8 ? hd : fmt == KV_Q6 ? hd * 3 / 4 : hd / 2; }
+__host__ __device__ constexpr int kv_sc(int fmt, int hd) {
+    return fmt == KV_Q8 ? hd : fmt == KV_Q6 ? hd * 3 / 4 : fmt == KV_Q5 ? hd * 5 / 8 : hd / 2;
+}
 __host__ __device__ constexpr int kv_row(int fmt, int hd) { return fmt == KV_F16 ? 2 * hd : (kv_sc(fmt, hd) + hd / 16 + 7) / 8 * 8; }
 
 __device__ __forceinline__ float kv_h2f(uint16_t h) {
@@ -59,10 +63,11 @@ __device__ __forceinline__ void kv_store(void* cache, int fmt, int hd, size_t ro
     }
     int q;
     uint16_t sh;
-    if (fmt == KV_Q6) {
-        sh = kv_f2h(__fdiv_rn(amax, 31.0f));
+    if (fmt == KV_Q6 || fmt == KV_Q5) {
+        const int most = fmt == KV_Q6 ? 31 : 15;
+        sh = kv_f2h(__fdiv_rn(amax, (float)most));
         const float s = kv_h2f(sh);
-        q = (s == 0.0f ? 0 : (int)fminf(fmaxf(rintf(__fdiv_rn(v, s)), -31.0f), 31.0f)) + 32;
+        q = (s == 0.0f ? 0 : (int)fminf(fmaxf(rintf(__fdiv_rn(v, s)), (float)-most), (float)most)) + most + 1;
     } else {
         // the group's signed extreme (the first lane with the largest magnitude) maps to -8
         const unsigned m = __ballot_sync(0xffffffffu, fabsf(v) == amax);
@@ -74,6 +79,10 @@ __device__ __forceinline__ void kv_store(void* cache, int fmt, int hd, size_t ro
     const int q1 = __shfl_down_sync(0xffffffffu, q, 1), q2 = __shfl_down_sync(0xffffffffu, q, 2), q3 = __shfl_down_sync(0xffffffffu, q, 3);
     if ((c & 1) == 0) r[c >> 1] = (uint8_t)((q & 15) | ((q1 & 15) << 4));
     if (fmt == KV_Q6 && (c & 3) == 0) r[hd / 2 + (c >> 2)] = (uint8_t)((q >> 4) | ((q1 >> 4) << 2) | ((q2 >> 4) << 4) | ((q3 >> 4) << 6));
+    if (fmt == KV_Q5) {
+        const uint32_t high = __ballot_sync(0xffffffffu, q & 16);  // bit i: channel i of the group
+        if (lane == 0) reinterpret_cast<uint32_t*>(r + hd / 2)[c >> 5] = high;
+    }
     if (lane == 0) sc[c >> 5] = sh;
 }
 
@@ -132,6 +141,10 @@ __device__ __forceinline__ void kv_load(const void* cache, int fmt, int hd, size
             hi = M == 8 ? *reinterpret_cast<const uint16_t*>(r + hd / 2 + c / 4) : r[hd / 2 + c / 4] >> (2 * (c % 4));
 #pragma unroll
             for (int i = 0; i < M; ++i) o[M * u + i] = (float)((int)(((lo >> (4 * i)) & 15) | (((hi >> (2 * i)) & 3) << 4)) - 32) * s;
+        } else if (fmt == KV_Q5) {
+            hi = r[hd / 2 + c / 8] >> (c % 8);
+#pragma unroll
+            for (int i = 0; i < M; ++i) o[M * u + i] = (float)((int)(((lo >> (4 * i)) & 15) | (((hi >> i) & 1) << 4)) - 16) * s;
         } else {
 #pragma unroll
             for (int i = 0; i < M; ++i) o[M * u + i] = (float)((int)((lo >> (4 * i)) & 15) - 8) * s;

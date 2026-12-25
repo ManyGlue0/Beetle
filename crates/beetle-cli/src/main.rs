@@ -250,8 +250,8 @@ struct Load {
 #[derive(Args)]
 #[command(next_help_heading = "Options of some families")]
 struct Special {
-    /// KV cache format: f16, q8, q6 or q4, or two of them for keys and values, as in q8:q4; Inkling also q5; GLM: only
-    /// f16 or q8; DeepSeek: none
+    /// KV cache format: f16, q8, q6, q5 or q4, or two of them for keys and values, as in q8:q4; GLM: only f16 or q8;
+    /// DeepSeek: none
     #[arg(long)]
     kv: Option<String>,
     /// Qwen4: let the guesses look at only so many of the last tokens, which leaves room for more context

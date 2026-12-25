@@ -12,6 +12,7 @@ pub enum KvFormat {
     Q8 = 1,
     Q6 = 2,
     Q4 = 3,
+    Q5 = 4,
 }
 
 impl KvFormat {
@@ -21,6 +22,7 @@ impl KvFormat {
             Self::F16 => return 2 * size,
             Self::Q8 => size,
             Self::Q6 => size * 3 / 4,
+            Self::Q5 => size * 5 / 8,
             Self::Q4 => size / 2,
         };
         (values + size / 16).next_multiple_of(8)
@@ -55,8 +57,9 @@ impl FromStr for KvFormat {
             "f16" => Self::F16,
             "q8" => Self::Q8,
             "q6" => Self::Q6,
+            "q5" => Self::Q5,
             "q4" => Self::Q4,
-            _ => bail!("unknown KV cache format `{s}` (f16, q8, q6 or q4)"),
+            _ => bail!("unknown KV cache format `{s}` (f16, q8, q6, q5 or q4)"),
         })
     }
 }
@@ -76,6 +79,7 @@ impl fmt::Display for KvFormat {
             Self::F16 => "f16",
             Self::Q8 => "q8",
             Self::Q6 => "q6",
+            Self::Q5 => "q5",
             Self::Q4 => "q4",
         })
     }
@@ -93,10 +97,10 @@ mod tests {
 
     #[test]
     fn names() {
-        for s in ["f16", "q6", "q8:q4"] {
+        for s in ["f16", "q6", "q5", "q8:q4"] {
             assert_eq!(s.parse::<KvFormats>().unwrap().to_string(), s);
         }
         assert_eq!("Q6:q6".parse::<KvFormats>().unwrap(), KvFormats::default());
-        assert!("q5".parse::<KvFormats>().is_err());
+        assert!("q7".parse::<KvFormats>().is_err());
     }
 }

@@ -54,6 +54,10 @@ fn kv_row(fmt: KvFormat, size: usize, row: &[u8]) -> Vec<f32> {
             let high = (row[size / 2 + c / 4] >> (2 * (c % 4)) & 3) as i32;
             (low(c) + 16 * high - 32) as f32 * half(&row[size * 3 / 4..], c / 32)
         }
+        KvFormat::Q5 => {
+            let high = (row[size / 2 + c / 8] >> (c % 8) & 1) as i32;
+            (low(c) + 16 * high - 16) as f32 * half(&row[size * 5 / 8..], c / 32)
+        }
         KvFormat::Q4 => (low(c) - 8) as f32 * half(&row[size / 2..], c / 32),
     };
     (0..size).map(value).collect()
@@ -267,6 +271,7 @@ fn attention_of(case: Case) {
             KvFormat::F16 => 1e-3,
             KvFormat::Q8 => 0.51 / 127.0,
             KvFormat::Q6 => 0.51 / 31.0,
+            KvFormat::Q5 => 0.51 / 15.0,
             KvFormat::Q4 => 0.13,
         };
         close(&format!("{what}: cache"), &rows.concat(), &want[(T - cells) * kv * size..], step);
@@ -326,7 +331,7 @@ const CASE: Case = Case {
 
 #[test]
 fn every_cache_format() {
-    for formats in ["f16", "q8", "q6", "q4", "q8:q4"] {
+    for formats in ["f16", "q8", "q6", "q5", "q4", "q8:q4", "q6:q5"] {
         attention_of(Case { formats, ..CASE });
         attention_of(Case { formats, size: 128, n_rot: 128, ..CASE });
         attention_of(Case { formats, size: 64, ..CASE });

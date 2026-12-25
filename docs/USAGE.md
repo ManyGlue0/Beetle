@@ -1,6 +1,6 @@
 # Using Beetle
 
-[Models](#models) · [What goes where](#what-goes-where) · [Chatting](#chatting) ·
+[Models](#models) · [What goes where](#what-goes-where) · [KV cache](#kv-cache) · [Chatting](#chatting) ·
 [Pictures, sounds and videos](#pictures-sounds-and-videos) · [Speech](#speech) · [Drafts](#drafts) ·
 [LoRA adapters](#lora-adapters) · [Decisions](#decisions) · [Updating and removing](#updating-and-removing) ·
 the server has [a page of its own](SERVER.md)
@@ -36,6 +36,22 @@ half times. For Qwen4, `--chunk 4096` makes long prompts faster still, but takes
 Of Mistral 5 Nano, `mistral-5-nano:UD-IQ2_XXS` (27 GB) writes fastest. The usual `UD-IQ3_XXS` (41 GB) foresees texts
 almost as well as `UD-Q4_K_XL` (53 GB) and is much faster than that: [the
 numbers](PORTS.md#mistral-5-nano-against-llamacpp).
+
+## KV cache
+
+What a model has read is kept in the KV cache, and `--kv` says how exactly. Smaller formats leave room for a longer context:
+
+| `--kv` | Size | |
+|---|--:|---|
+| `f16` | 100% | the most exact |
+| `q8` | 53% | |
+| `q6` | 41% | |
+| `q5` | 34% | |
+| `q4` | 28% | the least exact |
+
+Two of them with a colon are for keys and values, as in `--kv q8:q4`. If nothing is said, Gemma, Mistral and LFM have `q8`,
+Qwen, Inkling and Muse `q6`, and d1 and GLM `f16`. GLM can only have `f16` or `q8`, and DeepSeek has a compressed cache of its
+own, without a choice. `beetle plan qwen4-35b --kv q4` tells how much context fits.
 
 ## Chatting
 
