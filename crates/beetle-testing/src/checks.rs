@@ -121,9 +121,19 @@ pub fn going_back<N: Network>(e: &mut Engine<N>, vocabulary: usize, cases: &[(us
         assert!(apart < ROUNDING, "{what}: {apart}");
         // rounding decides between tokens that are about as likely
         if lead(&want) > ROUNDING {
-            assert_eq!(go_on(e, 0, 5), after, "{what}");
+            let again = go_on(e, 0, 5);
+            if let Some(i) = (0..after.len()).find(|&i| again[i] != after[i]) {
+                // `next` and the best token after it, which is not in `after`
+                let best = best(&want);
+                let start = [&next[..], &[best], &after[..i]].concat();
+                [again[i], after[i]].into_iter().for_each(|token| leads_to(e, &start, token));
+            }
         }
     }
+}
+
+fn best(logits: &[f32]) -> u32 {
+    (0..logits.len()).max_by(|&a, &b| logits[a].total_cmp(&logits[b])).unwrap() as u32
 }
 
 /// How far the best token is ahead of the next one, as a part of the largest logit.

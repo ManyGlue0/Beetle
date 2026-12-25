@@ -272,13 +272,25 @@ fn images_in_prompts() {
     assert_eq!(ask(&mut e, 0, &input(&words)).2, alone);
 
     // drafts, and streams with images of their own
-    let mut drafting = load(64, 2, 2);
+    let (mut drafting, mut spare_text) = (load(64, 2, 2), load(64, 1, 0));
     ask(&mut drafting, 0, &first);
     ask(&mut drafting, 1, &changed);
-    assert_eq!(go_on(&mut drafting, 0, 12), written[1..]);
-    ask(&mut e, 0, &changed);
-    let other_text = go_on(&mut e, 0, 12);
-    assert_eq!(go_on(&mut drafting, 1, 12), other_text);
+    let (_, token, _) = ask(&mut e, 0, &changed);
+    let other_text = [vec![token], go_on(&mut e, 0, 12)].concat();
+    for (stream, start, want) in [(0, &first, &written), (1, &changed, &other_text)] {
+        let got = go_on(&mut drafting, stream, 12);
+        // the same text, unless rounding decides between two tokens
+        if let Some(i) = (0..12).find(|&i| got[i] != want[i + 1]) {
+            let mut start = start.clone();
+            start.extend(want[..i + 1].to_vec().into());
+            let (_, best, logits) = ask(&mut spare_text, 0, &start);
+            for other in [got[i], want[i + 1]] {
+                let ahead = (logits[best as usize] - logits[other as usize]) / logits[best as usize].abs();
+                println!("stream {stream}, token {i}: {best} is {ahead} ahead of {other}");
+                assert!(ahead < ROUNDING, "stream {stream}, token {i}: {best} is {ahead} ahead of {other}");
+            }
+        }
+    }
 
     let mut wrong = first.clone();
     wrong.images[0].first += 1;
