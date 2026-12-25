@@ -2,6 +2,7 @@
 
 Each family is measured against the engine it comes from, or llama.cpp if it comes from none, on the same machine and
 with the same model file, one run of each after the other. The rules are in [DESIGN.md](DESIGN.md#checking-a-port).
+The speeds are those of the version that was ported then, 0.1.0 or before; [PERFORMANCE.md](PERFORMANCE.md) has the current ones.
 
 Machine: RTX 3090 (24 GB), Ryzen 9 5950X, 32 GB DDR4-3200, Windows 11.
 

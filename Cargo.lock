@@ -209,7 +209,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "beetle-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -228,7 +228,7 @@ dependencies = [
 
 [[package]]
 name = "beetle-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -240,7 +240,7 @@ dependencies = [
 
 [[package]]
 name = "beetle-cpu"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "beetle-core",
  "half",
@@ -248,7 +248,7 @@ dependencies = [
 
 [[package]]
 name = "beetle-cuda"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "beetle-core",
@@ -260,7 +260,7 @@ dependencies = [
 
 [[package]]
 name = "beetle-deepseek"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "beetle-core",
@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "beetle-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "beetle-core",
@@ -289,7 +289,7 @@ dependencies = [
 
 [[package]]
 name = "beetle-families"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "beetle-core",
@@ -307,7 +307,7 @@ dependencies = [
 
 [[package]]
 name = "beetle-gemma"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "beetle-core",
@@ -322,7 +322,7 @@ dependencies = [
 
 [[package]]
 name = "beetle-glm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "beetle-core",
@@ -336,7 +336,7 @@ dependencies = [
 
 [[package]]
 name = "beetle-hub"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "beetle-core",
@@ -347,7 +347,7 @@ dependencies = [
 
 [[package]]
 name = "beetle-inkling"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "beetle-core",
@@ -362,7 +362,7 @@ dependencies = [
 
 [[package]]
 name = "beetle-lfm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "beetle-core",
@@ -376,7 +376,7 @@ dependencies = [
 
 [[package]]
 name = "beetle-mistral"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "beetle-core",
@@ -391,7 +391,7 @@ dependencies = [
 
 [[package]]
 name = "beetle-muse"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "beetle-core",
@@ -405,14 +405,14 @@ dependencies = [
 
 [[package]]
 name = "beetle-nvcc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "beetle-qwen35"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "beetle-core",
@@ -426,7 +426,7 @@ dependencies = [
 
 [[package]]
 name = "beetle-qwen4"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "beetle-core",
@@ -441,7 +441,7 @@ dependencies = [
 
 [[package]]
 name = "beetle-runtime"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "beetle-core",
@@ -453,7 +453,7 @@ dependencies = [
 
 [[package]]
 name = "beetle-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -472,7 +472,7 @@ dependencies = [
 
 [[package]]
 name = "beetle-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "beetle-core",
@@ -481,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "beetle-testing"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "beetle-core",
  "beetle-engine",
@@ -492,7 +492,7 @@ dependencies = [
 
 [[package]]
 name = "beetle-train"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "beetle-core",
@@ -503,7 +503,7 @@ dependencies = [
 
 [[package]]
 name = "beetle-vision"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "beetle-core",

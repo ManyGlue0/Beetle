@@ -13,17 +13,17 @@ guesses ahead and the large one checks the guesses:
 
 | | Size | llama.cpp | Beetle |
 |---|--:|--:|--:|
-| Qwen4-35B, UD-IQ4_XS | 32 GB | 110 / 138 | **183 / 230** |
-| Inkling 2 Mini, UD-Q4_K_XL | 18 GB | 89 / 100 | **125 / 143** |
-| Gemma 4 26B-A4B, UD-Q4_K_XL | 17 GB | 121 / 169 | **156 / 233** |
-| Gemma 4 12B, UD-Q4_K_XL | 7 GB | 78 / 137 | **87 / 165** |
+| Qwen4-35B, UD-IQ4_XS | 32 GB | 110 / 138 | **183 / 250** |
+| Inkling 2 Mini, UD-Q4_K_XL | 18 GB | 89 / 100 | **125 / 152** |
+| Gemma 4 26B-A4B, UD-Q4_K_XL | 17 GB | 121 / 169 | **156 / 236** |
+| Gemma 4 12B, UD-Q4_K_XL | 7 GB | 78 / 137 | **87 / 188** |
 | Qwen3.8-27B, UD-Q4_K_XL | 17 GB | 41 / 77 | **43 / 85** |
-| Muse Glimmer 1.5, UD-Q4_K_XL | 16 GB | 45 / **111** | **47** / 101 |
+| Muse Glimmer 1.5, UD-Q4_K_XL | 16 GB | 45 / 111 | **47 / 124** |
 | LFM2.5-24B-A2B, UD-Q4_K_XL | 15 GB | 213 | **274** |
-| LFM3-1.7B, Q8_0 | 2 GB | 251 / 329 | **328 / 541** |
+| LFM3-1.7B, Q8_0 | 2 GB | 251 / 329 | **328 / 567** |
 | Mistral 5 Nano, UD-IQ3_XXS | 41 GB | 31 | **52** |
-| DeepSeek V4 Flash, IQ2_XXS | 87 GB | | 7.5 |
-| GLM-5.3-Flash, UD-IQ2_XXS | 102 GB | | 5.2 |
+| DeepSeek V4 Flash, IQ2_XXS | 87 GB | | 9.3 |
+| GLM-5.3-Flash, UD-IQ2_XXS | 102 GB | | 7.7 |
 
 The experts of the last three do not fit in VRAM, and llama.cpp was not measured with the last two.
 [docs/PERFORMANCE.md](docs/PERFORMANCE.md) has all models, prompts, long contexts, and how it was measured.
