@@ -107,9 +107,15 @@ A smaller card also computes more slowly, so take these as the most that it coul
 suffer much more, because all of their weights are needed for every token: the Qwen3.8-27B with 24 of its 64 feed-forward
 blocks in RAM writes 8 tok/s in both programs, and Beetle reads prompts at 1,215 tok/s where llama.cpp reads 658.
 
-So for a dense model take a version that fits whole. ISTA-DASLab's GSQ-RCO `IQ3_S-mtp` of the same Qwen3.8-27B (12.1 GB, with
-the head that guesses tokens) needs 14.3 GiB of VRAM with a context of 8,192 tokens. Held to 14.5 GiB, the RTX 3090 writes
-93 tok/s with it, 49 without drafts, and reads prompts at 1,400 tok/s.
+So for a dense model take a version that fits whole. ISTA-DASLab's GSQ-RCO `IQ3_S-mtp` of the same Qwen3.8-27B (12.1 GB,
+with the head that guesses tokens) needs 14.3 GiB of VRAM with a context of 8,192 tokens. Held to 14.9 GiB, the RTX 3090
+writes **116** tok/s with it (0.1.1: 93), 51 without drafts, and reads prompts at about 1,400 tok/s. Each of the eight
+chats counts with the best of three runs here, because the PC had other work too.
+
+What made the difference since 0.1.1: weights are sorted for the tensor cores when they are loaded, which helps the
+formats that take long to unpack. Checking six tokens against `IQ3_S`, `IQ3_XXS` or `Q2_K` takes a third to half less
+time. `Q4_K` was already as fast as the memory allows: Gemma 4 12B at UD-Q4_K_XL gains 1% with drafts and reads prompts 3%
+slower. LFM3-1.7B at Q8_0 gains 5% with drafts, and loses 2% without them and 7% with prompts.
 
 ## Long contexts
 

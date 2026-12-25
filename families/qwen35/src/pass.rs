@@ -17,9 +17,9 @@ use crate::weights::{Head, Layer, Mixer, Weights};
 
 /// Most tokens to draft per pass, if nothing else is said. Each takes room for a copy of the recurrent state.
 const DRAFTS: usize = 5;
-/// How long a pass takes without drafts, in units of what each draft adds: on an RTX 3090, 27 ms and 2.5 for a model of
-/// 17 GB. Most of the first is reading the weights, and most of the second computing with them.
-const PASS: f32 = 10.5;
+/// How long a pass takes without drafts, in units of what each draft adds: on an RTX 3090, 24 ms and 1.3 for a model of
+/// 12 GB. Most of the first is reading the weights, and most of the second the head.
+const PASS: f32 = 18.0;
 
 pub struct Model {
     cfg: Config,

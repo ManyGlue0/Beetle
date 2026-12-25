@@ -37,6 +37,9 @@ pub const Q2_0: u32 = 42;
 /// group of 32 starts 16-byte aligned. Same size as Q8_0.
 pub const Q8_0R: u32 = 108;
 
+/// Added to a format whose rows are woven on the GPU, 16 at a time (`beetle_cuda::woven`); no decoder here reads those.
+pub const WOVEN: u32 = 200;
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct G32 {
     pub q: [i8; 32],
@@ -64,6 +67,7 @@ pub fn is_float(fmt: u32) -> bool {
 
 /// Bytes of a row of `k` values. Panics on an unknown format or a partial block.
 pub fn row_bytes(fmt: u32, k: usize) -> usize {
+    let fmt = if fmt >= WOVEN { fmt - WOVEN } else { fmt };
     let ty = GgmlType::from_id(if fmt == Q8_0R { Q8_0 } else { fmt });
     ty.and_then(|t| t.row_bytes(k as u64)).unwrap_or_else(|| panic!("no rows of {k} values in format {fmt}")) as usize
 }

@@ -3,7 +3,7 @@
 
 use beetle_core::codecs::{self, BF16, F16, F32, QUANTIZED};
 use beetle_cuda::ops::{self, GroupBuf, Matrix, Q8, Q8Buf, Routed, Rows, SharedExpert, Weights};
-use beetle_cuda::{DevBuf, Gpu, Limits};
+use beetle_cuda::{DevBuf, Gpu, Limits, woven};
 
 /// Not a multiple of the 512 that a wide tile takes the offsets of at once.
 const K: usize = 768;
@@ -99,6 +99,52 @@ fn dense_batches_match_single_products() {
             check(&format!("tiles of {width}"), t);
         }
     }
+}
+
+/// Woven, a matrix has the same products, whole and of its first rows, alone and with others.
+#[test]
+fn woven_matrices_match_single_products() {
+    let t = 137;
+    let b = Bench::new(t);
+    let mut formats = 0;
+    for &fmt in QUANTIZED {
+        let rows = codecs::random_rows(fmt, K, N, fmt as u64);
+        let whole = Matrix::upload(&b.gpu, fmt, K, &rows).unwrap();
+        let (first, last) = rows.split_at(64 * rows.len() / N);
+        let w = Matrix::for_products(&b.gpu, fmt, K, &[first, last]).unwrap();
+        if !w.is_woven() {
+            continue;
+        }
+        formats += 1;
+        let want: Vec<f32> = (0..t).flat_map(|row| b.product(*whole, row)).collect();
+        let check = |what: &str, t: usize| {
+            let e = error(&b.result(t), &want[..t * N]);
+            // offsets as halves, as above
+            let limit = if t > 64 && [12, 13].contains(&fmt) { 1e-4 } else { 1e-5 };
+            assert!(e < limit, "format {fmt}, {t} tokens, {what}: {e}");
+            b.clear();
+        };
+        for t in [1, 2, 3, 5, 8, 9, 40, t] {
+            ops::matmul(&b.gpu, &w, b.q.q8(), b.y(), t, None).unwrap();
+            check("whole", t);
+            ops::matmul(&b.gpu, &w, b.q.q8(), b.y(), t, Some(&b.scratch)).unwrap();
+            check("split along K", t);
+            let parts = [w.rows(64, N - 64), w.rows(0, 64)];
+            let ys = [Rows { ptr: b.y.at(64 * 4), stride: N }, b.y()];
+            ops::matmuls(&b.gpu, &[(parts[0], ys[0]), (parts[1], ys[1])], b.q.q8(), t, None).unwrap();
+            check("two parts", t);
+        }
+        for split in [1, 2] {
+            woven::few(&b.gpu, &[(*w, b.y())], b.q.q8(), 7, split).unwrap();
+            check(&format!("{split} parts of K"), 7);
+        }
+        assert!(error(&b.product(*w, 5), &want[5 * N..6 * N]) < 1e-5, "format {fmt}, matvec");
+        let two = [(w.rows(0, 64), b.y.ptr), (w.rows(64, N - 64), b.y.at(64 * 4))];
+        ops::matvecs(&b.gpu, &two, b.x.ptr, b.q.q8()).unwrap();
+        check("matvecs", 1);
+    }
+    let expected = if b.gpu.info.compute_capability.0 >= 8 { 11 } else { 0 };
+    assert_eq!(formats, expected);
 }
 
 #[test]
@@ -333,33 +379,65 @@ fn large_products_of_a_few_rows_equal_single_ones() {
     }
 }
 
-/// Prints how the time of a product grows with the number of tokens: `cargo test --release -p beetle-cuda --test
-/// products -- --ignored --nocapture`.
+/// As in the file, or woven with `WOVEN` in the environment.
+fn weights(gpu: &Gpu, fmt: u32, k: usize, rows: &[u8]) -> Matrix {
+    match std::env::var_os("WOVEN") {
+        Some(_) => Matrix::for_products(gpu, fmt, k, &[rows]).unwrap(),
+        None => Matrix::upload(gpu, fmt, k, rows).unwrap(),
+    }
+}
+
+/// Numbers separated by commas from the environment.
+fn list(name: &str, usual: &str) -> Vec<usize> {
+    let given = std::env::var(name).unwrap_or(usual.into());
+    given.split(',').map(|v| v.parse().unwrap()).collect()
+}
+
+/// Prints how the time of a product grows with the number of tokens, and how fast a matvec reads W: `cargo test
+/// --release -p beetle-cuda --test products -- --ignored --nocapture`. `FORMATS` and `SHAPES` (rows, values to a row,
+/// and so on) in the environment say which. The best of many rounds counts, in case something else uses the GPU too.
 #[test]
 #[ignore = "a measurement"]
 fn speed_of_short_products() {
     let gpu = Gpu::new(0, &[], Limits::default()).unwrap();
-    for (n, k) in [(17408, 5120), (5120, 17408), (1024, 2048)] {
+    let split = list("SPLIT", "0")[0];
+    if split > 0 {
+        let free = |fmt: &usize| gpu.blocks_at_once(&format!("bt_wv_{fmt}"), 256).unwrap();
+        println!("blocks at once: {:?}", list("FORMATS", "12").iter().map(free).collect::<Vec<_>>());
+    }
+    for shape in list("SHAPES", "17408,5120,5120,17408,1024,2048").chunks(2) {
+        let (n, k) = (shape[0], shape[1]);
         let q = Q8Buf::new(&gpu, 9 * k).unwrap();
         q.q8().quantize(&gpu, gpu.upload(&noise(9 * k, 1)).unwrap().ptr, 9 * k).unwrap();
         let y = gpu.alloc(9 * n * 4).unwrap();
-        for fmt in [11, 12, 13, 14, 23, 108] {
-            let w = Matrix::upload(&gpu, fmt, k, &codecs::random_rows(fmt, k, n, 1)).unwrap();
+        for fmt in list("FORMATS", "11,12,13,14,23,108") {
+            let fmt = fmt as u32;
+            let rows = codecs::random_rows(fmt, k, n, 1);
+            let w = weights(&gpu, fmt, k, &rows);
             let time = |t: usize| {
-                let rounds = 200;
-                let go = || match t {
+                let once = || match t {
+                    1..=8 if split > 0 => {
+                        woven::few(&gpu, &[(*w, Rows { ptr: y.ptr, stride: n })], q.q8(), t, split).unwrap()
+                    }
                     0 => ops::matvec(&gpu, &w, 0, q.q8(), y.ptr, false).unwrap(),
                     _ => ops::matmul(&gpu, &w, q.q8(), Rows { ptr: y.ptr, stride: n }, t, None).unwrap(),
                 };
-                (0..20).for_each(|_| go());
-                gpu.sync().unwrap();
-                let start = std::time::Instant::now();
-                (0..rounds).for_each(|_| go());
-                gpu.sync().unwrap();
-                start.elapsed().as_secs_f64() * 1e6 / rounds as f64
+                let round = |_| {
+                    let start = std::time::Instant::now();
+                    (0..20).for_each(|_| once());
+                    gpu.sync().unwrap();
+                    start.elapsed().as_secs_f64() * 1e6 / 20.0
+                };
+                (0..40).map(round).fold(f64::MAX, f64::min)
             };
-            let times: Vec<String> = (0..=9).map(|t| format!("{:>6.1}", time(t))).collect();
-            println!("{n:>5} x {k:>5}, format {fmt:>3}: matvec {} us, then 1 to 9 tokens {}", times[0], times[1..].join(" "));
+            let times: Vec<f64> = (0..=9).map(time).collect();
+            let all: Vec<String> = times[1..].iter().map(|t| format!("{t:>6.1}")).collect();
+            let speed = rows.len() as f64 / times[0] / 1e3;
+            println!(
+                "{n:>5} x {k:>5}, format {fmt:>3}: matvec {:>6.1} us, {speed:>4.0} GB/s, then 1 to 9 tokens {}",
+                times[0],
+                all.join(" ")
+            );
         }
     }
 }
@@ -369,10 +447,6 @@ fn speed_of_short_products() {
 #[test]
 #[ignore = "a measurement"]
 fn speed_of_batches() {
-    let list = |name: &str, usual: &str| -> Vec<usize> {
-        let given = std::env::var(name).unwrap_or(usual.into());
-        given.split(',').map(|v| v.parse().unwrap()).collect()
-    };
     let gpu = Gpu::new(0, &[], Limits::default()).unwrap();
     let tokens = list("TOKENS", "1,8,16,32,64,256,1024");
     let most = *tokens.iter().max().unwrap();
@@ -382,7 +456,7 @@ fn speed_of_batches() {
         q.q8().quantize(&gpu, gpu.upload(&noise(most * k, 1)).unwrap().ptr, most * k).unwrap();
         let (y, parts) = (gpu.alloc(most * n * 4).unwrap(), gpu.alloc(1024 * 2048 * 4).unwrap());
         for fmt in list("FORMATS", "12") {
-            let w = Matrix::upload(&gpu, fmt as u32, k, &codecs::random_rows(fmt as u32, k, n, 1)).unwrap();
+            let w = weights(&gpu, fmt as u32, k, &codecs::random_rows(fmt as u32, k, n, 1));
             for &t in &tokens {
                 let go = || {
                     let y = Rows { ptr: y.ptr, stride: n };
@@ -390,14 +464,15 @@ fn speed_of_batches() {
                 };
                 go();
                 gpu.sync().unwrap();
-                let (start, mut rounds) = (std::time::Instant::now(), 0);
-                while start.elapsed().as_secs_f64() < 0.3 {
-                    // many at once, because to wait for the GPU takes a while on Windows
-                    (0..50).for_each(|_| go());
+                // the best of many rounds; several products each, because to wait for the GPU takes a while on Windows
+                let (begin, mut s) = (std::time::Instant::now(), f64::MAX);
+                let round = (200 / t).clamp(2, 20);
+                while begin.elapsed().as_secs_f64() < 0.5 {
+                    let start = std::time::Instant::now();
+                    (0..round).for_each(|_| go());
                     gpu.sync().unwrap();
-                    rounds += 50;
+                    s = s.min(start.elapsed().as_secs_f64() / round as f64);
                 }
-                let s = start.elapsed().as_secs_f64() / rounds as f64;
                 let rate = (n * k * t) as f64 / s / 1e12;
                 println!("{n:>5} x {k:>5}, format {fmt:>3}, {t:>4} tokens: {:>7.3} ms {rate:>6.1}", s * 1e3);
             }

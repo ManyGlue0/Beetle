@@ -10,7 +10,7 @@ use beetle_core::codecs::{self, Q8_0R};
 use beetle_core::{Gguf, TensorInfo};
 
 use crate::lora::Change;
-use crate::{DevBuf, Gpu, HostBuf, Param, args};
+use crate::{DevBuf, Gpu, HostBuf, Param, args, woven};
 
 /// Zero bytes kept after a matrix: the decoders' unaligned loads read up to 4 bytes past the last row.
 pub const PAD: usize = 16;
@@ -32,8 +32,14 @@ pub struct Weights {
 }
 
 impl Weights {
-    /// `n` rows from row `first` on.
+    /// Whether the rows are woven together, which only products can read.
+    pub fn is_woven(&self) -> bool {
+        self.fmt >= codecs::WOVEN
+    }
+
+    /// `n` rows from row `first` on, a multiple of 16 if they are woven.
     pub fn rows(&self, first: usize, n: usize) -> Self {
+        assert!(!self.is_woven() || first % woven::TOGETHER == 0, "woven rows from row {first} on");
         assert!(first + n <= self.n, "rows {first}..{} of a matrix of {}", first + n, self.n);
         Self { ptr: self.ptr + (first * codecs::row_bytes(self.fmt, self.k)) as u64, n, ..*self }
     }
@@ -84,6 +90,17 @@ impl Matrix {
             weights.fmt = packed;
             at += data.len();
         }
+        Ok(Self { weights, changes: Vec::new(), _memory: Memory::Vram { _buf: buf } })
+    }
+
+    /// `stack` for a matrix that is only used for products: woven if that is possible, which makes them faster.
+    pub fn for_products(gpu: &Gpu, fmt: u32, k: usize, pieces: &[&[u8]]) -> Result<Self> {
+        let rows = pieces.iter().map(|data| whole_rows(fmt, k, data)).collect::<Result<Vec<_>>>()?;
+        let joined = rows[..rows.len().saturating_sub(1)].iter().all(|n| n % woven::TOGETHER == 0);
+        if !joined || !woven::fits(gpu, fmt, k) {
+            return Self::stack(gpu, fmt, k, pieces);
+        }
+        let (weights, buf) = woven::weave(gpu, fmt, k, pieces)?;
         Ok(Self { weights, changes: Vec::new(), _memory: Memory::Vram { _buf: buf } })
     }
 
@@ -177,6 +194,10 @@ pub fn matvec(gpu: &Gpu, w: &Weights, x: u64, q: Q8, y: u64, add: bool) -> Resul
         let args = args![w.ptr, w.fmt as i32, x, y, w.n as i32, w.k as i32, add as i32];
         return gpu.launch("bt_mv_f", w.n.div_ceil(8), 256, args);
     }
+    if w.is_woven() {
+        ensure!(!add, "no kernel adds a woven matrix's product");
+        return woven::products(gpu, &[(*w, Rows { ptr: y, stride: w.n })], q, 1, None);
+    }
     matvec_with(gpu, w, q, y, add, threads_per_row(gpu, w.n, w.k, 1))
 }
 
@@ -242,6 +263,10 @@ fn matvecs_alike(gpu: &Gpu, products: &[(Weights, u64)], x: u64, q: Q8) -> Resul
     let first = products[0].0;
     let product = |i: usize| products.get(i).map_or((0, 0, 0), |&(w, y)| (w.ptr, y, w.n as i32));
     let (a, b, c, d) = (product(0), product(1), product(2), product(3));
+    if first.is_woven() {
+        let products: Vec<_> = products.iter().map(|&(w, y)| (w, Rows { ptr: y, stride: w.n })).collect();
+        return woven::products(gpu, &products, q, 1, None);
+    }
     if products.len() == 2 && codecs::is_float(first.fmt) {
         let blocks = products.iter().map(|(w, _)| w.n.div_ceil(8)).sum::<usize>();
         let args = args![first.fmt as i32, x, first.k as i32, a.0, a.1, a.2, b.0, b.1, b.2];
@@ -400,7 +425,7 @@ fn tile_width(t: usize) -> usize {
 
 /// How many of a product's tiles are computed whole, and in how many slices of K the others: those that are left over
 /// when all multiprocessors have had the same number of them. `room` is how many slices the scratch can take.
-fn slices(sms: usize, tiles: usize, k: usize, room: usize) -> (usize, usize) {
+pub(crate) fn slices(sms: usize, tiles: usize, k: usize, room: usize) -> (usize, usize) {
     let left = tiles % sms;
     // how long they take, in tiles, and a little for adding up
     let time = |slices: usize| (left * slices).div_ceil(sms) as f64 / slices as f64 + 0.01 * (slices - 1) as f64;
@@ -416,7 +441,7 @@ const FEW: usize = 16;
 /// multiprocessor. The fewer run at once, the less of the memory's bandwidth they get: n blocks n / (n + half as many
 /// as there are multiprocessors) of it, so the last ones take long. Adding up takes as long as reading 3 MB (all
 /// measured on an RTX 3090).
-fn slices_of_all(sms: usize, tiles: usize, bytes: usize, k: usize, room: usize) -> (usize, usize) {
+pub(crate) fn slices_of_all(sms: usize, tiles: usize, bytes: usize, k: usize, room: usize) -> (usize, usize) {
     let time = |slices: usize| {
         let rounds = (tiles * slices).div_ceil(2 * sms) as f64;
         let adding = if slices > 1 { 3e6 / bytes as f64 } else { 0.0 };
@@ -524,6 +549,9 @@ pub fn matmuls(gpu: &Gpu, products: &[(Weights, Rows)], q: Q8, t: usize, scratch
 
 fn matmuls_alike(gpu: &Gpu, products: &[(Weights, Rows)], q: Q8, t: usize, scratch: Option<&DevBuf>) -> Result<()> {
     let first = &products[0].0;
+    if first.is_woven() {
+        return woven::products(gpu, products, q, t, scratch);
+    }
     if !has_matmul(first) {
         ensure!(!codecs::is_float(first.fmt), "matmul takes quantized weights, not format {}", first.fmt);
         return products.iter().try_for_each(|(w, y)| {

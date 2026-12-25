@@ -136,7 +136,7 @@ impl Loader<'_> {
         let both = if !of.gating.is_gated() {
             None
         } else if self.model.tensor(&gate_up).is_some() {
-            Some(self.quantized_at(home.as_mut(), &gate_up, 2 * rows, width)?)
+            Some(self.quantized_parts(home.as_mut(), &gate_up, 2 * rows, width)?)
         } else {
             self.interleaved_at(home.as_mut(), [&gate, &up], of.count)?
         };
@@ -146,7 +146,7 @@ impl Loader<'_> {
                 vec![both]
             }
             None => {
-                let mut one = |name| self.quantized_at(home.as_mut(), name, rows, width);
+                let mut one = |name| self.quantized_parts(home.as_mut(), name, rows, width);
                 if of.gating.is_gated() { vec![one(&gate)?, one(&up)?] } else { vec![one(&up)?] }
             }
         };
@@ -157,7 +157,7 @@ impl Loader<'_> {
             bias,
             shares,
             gate_up,
-            down: self.quantized_at(home.as_mut(), &down, of.count * width, of.inner)?,
+            down: self.quantized_parts(home.as_mut(), &down, of.count * width, of.inner)?,
         };
         // every token goes to other experts, and there are no kernels that change their products
         let changed = experts.gate_up.iter().chain([&experts.down]).any(|w| !w.changes.is_empty());

@@ -58,6 +58,15 @@ pub struct FeedForward {
     pub gating: Gating,
 }
 
+/// What reads a matrix.
+#[derive(Clone, Copy)]
+enum Used {
+    /// Only products with all of its rows, or the first ones.
+    Whole,
+    /// Also kernels that take rows out of it: those of an expert, or the embeddings of tokens.
+    InParts,
+}
+
 const EMBEDDINGS: &str = "token_embd.weight";
 const OUTPUT: &str = "output.weight";
 /// More embeddings, which are no output matrix.
@@ -168,8 +177,12 @@ impl<'a> Loader<'a> {
     }
 
     /// One matrix from pieces of `k` values to a row, in RAM if there is a home for it.
-    fn put(&self, home: Option<&mut Packed>, fmt: u32, k: usize, pieces: &[&[u8]]) -> Result<Matrix> {
-        home.map_or_else(|| Matrix::stack(self.gpu, fmt, k, pieces), |home| home.stack(fmt, k, pieces))
+    fn put(&self, home: Option<&mut Packed>, fmt: u32, k: usize, pieces: &[&[u8]], used: Used) -> Result<Matrix> {
+        match (home, used) {
+            (Some(home), _) => home.stack(fmt, k, pieces),
+            (None, Used::Whole) => Matrix::for_products(self.gpu, fmt, k, pieces),
+            (None, Used::InParts) => Matrix::stack(self.gpu, fmt, k, pieces),
+        }
     }
 
     /// The embeddings, the output and the norm before it.
@@ -179,7 +192,11 @@ impl<'a> Loader<'a> {
         if let Some(m) = &embeddings {
             check(m, vocab, width, EMBEDDINGS)?;
         }
-        let output = self.quantized(if tied { EMBEDDINGS } else { OUTPUT }, vocab, width)?;
+        let output = if tied {
+            self.quantized_parts(None, EMBEDDINGS, vocab, width)?
+        } else {
+            self.quantized(OUTPUT, vocab, width)?
+        };
         let norm = OUTPUT_NORMS.iter().find(|name| self.model.tensor(name).is_some()).unwrap_or(&OUTPUT_NORMS[0]);
         let norm = self.vector(norm, width)?;
         let never = self.model.arr("tokenizer.ggml.suppress_tokens").unwrap_or(&[]).iter().filter_map(Value::as_u64);
@@ -194,7 +211,7 @@ impl<'a> Loader<'a> {
     }
 
     pub(crate) fn matrix_at(&self, home: Option<&mut Packed>, name: &str, n: usize, k: usize) -> Result<Matrix> {
-        self.matrix_in(home, name, n, k, false)
+        self.matrix_in(home, name, n, k, false, Used::Whole)
     }
 
     /// `quantized`: not in a float format, whatever the file has.
@@ -205,12 +222,13 @@ impl<'a> Loader<'a> {
         n: usize,
         k: usize,
         quantized: bool,
+        used: Used,
     ) -> Result<Matrix> {
         let t = self.model.require(name)?;
         let data = &mut self.read.borrow_mut()[0];
         let rows = self.model.read(t, data)?;
         let (fmt, rows) = if quantized { quantized_rows(t, rows)? } else { (t.ty.id(), rows.into()) };
-        let mut matrix = self.put(home, fmt, t.row_len(), &[&rows])?;
+        let mut matrix = self.put(home, fmt, t.row_len(), &[&rows], used)?;
         check(&matrix, n, k, name)?;
         self.change(&mut matrix, name, 0)?;
         Ok(matrix)
@@ -218,11 +236,12 @@ impl<'a> Loader<'a> {
 
     /// A matrix whose kernels only exist for quantized formats here; in Q8_0 if the file has it in a float format.
     pub fn quantized(&self, name: &str, n: usize, k: usize) -> Result<Matrix> {
-        self.quantized_at(None, name, n, k)
+        self.matrix_in(None, name, n, k, true, Used::Whole)
     }
 
-    pub(crate) fn quantized_at(&self, home: Option<&mut Packed>, name: &str, n: usize, k: usize) -> Result<Matrix> {
-        self.matrix_in(home, name, n, k, true)
+    /// The same for one of which some rows are read alone.
+    pub(crate) fn quantized_parts(&self, home: Option<&mut Packed>, name: &str, n: usize, k: usize) -> Result<Matrix> {
+        self.matrix_in(home, name, n, k, true, Used::InParts)
     }
 
     pub fn pinned(&self, name: &str) -> Result<Matrix> {
@@ -255,7 +274,7 @@ impl<'a> Loader<'a> {
         }
         let mut read = self.read.borrow_mut();
         let pieces = tensors.iter().zip(read.iter_mut()).map(|(t, data)| self.model.read(t, data));
-        let mut matrix = self.put(home, ty.id(), k, &pieces.collect::<Result<Vec<_>>>()?)?;
+        let mut matrix = self.put(home, ty.id(), k, &pieces.collect::<Result<Vec<_>>>()?, Used::Whole)?;
         for (i, name) in names.iter().enumerate() {
             self.change(&mut matrix, name, rows[..i].iter().sum())?;
         }
@@ -288,7 +307,7 @@ impl<'a> Loader<'a> {
         let (_, second) = quantized_rows(b, self.model.read(b, second)?)?;
         let experts = first.chunks_exact(first.len() / count).zip(second.chunks_exact(second.len() / count));
         let pieces: Vec<&[u8]> = experts.flat_map(|(a, b)| [a, b]).collect();
-        Ok(Some(self.put(home, fmt, a.row_len(), &pieces)?))
+        Ok(Some(self.put(home, fmt, a.row_len(), &pieces, Used::InParts)?))
     }
 
     /// `n` values as f32: norm weights, biases and conv kernels.

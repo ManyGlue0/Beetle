@@ -549,7 +549,7 @@ fn main() -> Result<()> {
                 return decide::bench(&mut *engine, &prompts, runs as usize);
             }
             if profile {
-                return generate::profile(&mut *engine, prompts[0], 8);
+                return generate::profile(&mut *engine, prompts[0], 60);
             }
             generate::bench(&mut *engine, &prompts, n, runs as usize)
         }

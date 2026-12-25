@@ -337,40 +337,54 @@ pub fn replay(engine: &mut dyn Engine, recording: &Recording) -> Result<()> {
     Ok(())
 }
 
-/// Time every kernel of a prompt of `length` tokens, of `steps` decode steps after it, and of as many with drafts.
+/// Time every kernel of a prompt of `length` tokens, of a decode step after it, and of one with drafts: the fastest of
+/// `steps`, in case something else uses the GPU too.
 pub fn profile(engine: &mut dyn Engine, length: usize, steps: usize) -> Result<()> {
     let prompt = Input::from(long_prompt(engine.tokenizer(), length)?);
     engine.wait_ready()?;
     engine.report();
     read(engine, &prompt)?;
-    engine.gpu().profile_start();
-    read(engine, &prompt)?;
-    let times = engine.gpu().profile_stop()?;
-    print_profile(&format!("a prompt of {length} tokens"), &times, 1);
-    engine.gpu().profile_start();
-    for _ in 0..steps {
-        engine.decode(&[ONE], &mut |_, _| true)?;
-    }
-    let times = engine.gpu().profile_stop()?;
-    print_profile("a step", &times, steps);
+    let (times, ms) = fastest(engine, 3, |engine| read(engine, &prompt).map(drop))?;
+    print_profile(&format!("a prompt of {length} tokens"), &times, ms);
+    let (times, ms) = fastest(engine, steps, |engine| engine.decode(&[ONE], &mut |_, _| true).map(drop))?;
+    print_profile("a step", &times, ms);
     if engine.drafts() > 0 {
-        engine.drafted(0);
-        engine.gpu().profile_start();
-        for _ in 0..steps {
-            engine.decode(&[Row { most: usize::MAX, ..ONE }], &mut |_, _| true)?;
-        }
-        let times = engine.gpu().profile_stop()?;
-        print_profile("drafts and the pass that checks them", &times, engine.drafted(0).passes.max(1));
+        let row = [Row { most: usize::MAX, ..ONE }];
+        let (times, ms) = fastest(engine, steps, |engine| engine.decode(&row, &mut |_, _| true).map(drop))?;
+        print_profile("drafts and the pass that checks them", &times, ms);
     }
     Ok(())
 }
 
-fn print_profile(what: &str, times: &[beetle_cuda::KernelTime], runs: usize) {
+/// The kernels of the fastest of `runs`, and how many ms it took with the waits between them. Of runs with different
+/// numbers of launches, as with more or fewer drafts, those with the most count.
+fn fastest(
+    engine: &mut dyn Engine,
+    runs: usize,
+    mut run: impl FnMut(&mut dyn Engine) -> Result<()>,
+) -> Result<(Vec<beetle_cuda::KernelTime>, f64)> {
+    let mut best: Option<(usize, f64, Vec<beetle_cuda::KernelTime>, f64)> = None;
+    for _ in 0..runs.max(1) {
+        engine.gpu().profile_start();
+        let start = Instant::now();
+        run(engine)?;
+        let ms = start.elapsed().as_secs_f64() * 1e3;
+        let times = engine.gpu().profile_stop()?;
+        let launches = times.iter().map(|k| k.launches).sum();
+        let total = times.iter().map(|k| k.ms).sum();
+        if best.as_ref().is_none_or(|b| launches > b.0 || launches == b.0 && total < b.1) {
+            best = Some((launches, total, times, ms));
+        }
+    }
+    let (_, _, times, ms) = best.expect("at least one run");
+    Ok((times, ms))
+}
+
+fn print_profile(what: &str, times: &[beetle_cuda::KernelTime], ms: f64) {
     let total: f64 = times.iter().map(|k| k.ms).sum();
     let launches: usize = times.iter().map(|k| k.launches).sum();
-    println!("\n{what}: {} launches, {:.3} ms in kernels", launches / runs, total / runs as f64);
+    println!("\n{what}: {launches} launches, {total:.3} ms in kernels, {ms:.3} ms in all");
     for k in times {
-        let (ms, share) = (k.ms / runs as f64, 100.0 * k.ms / total);
-        println!("{:<28} {:>6} {ms:>9.3} ms {share:>5.1}%", k.kernel, k.launches / runs);
+        println!("{:<28} {:>6} {:>9.3} ms {:>5.1}%", k.kernel, k.launches, k.ms, 100.0 * k.ms / total);
     }
 }
