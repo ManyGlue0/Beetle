@@ -13,32 +13,52 @@ get the same files, one after the other. All numbers are tokens per second, high
 Writing is the mean of eight chat prompts, from code to a story, with 300 tokens each. "With drafts" is speculative decoding
 with the model's own head or drafter, with the number of drafts that is fastest in llama.cpp, and with Beetle's own
 choice. Prompts have 4096 tokens, and llama.cpp reads them with `-ub 1024 -fa 1`, which is faster than its defaults. Beetle's
-numbers with drafts are those of 0.1.1, from a day when the same PC was up to 4% slower; the others are from 0.1.0, and 0.1.1
-writes as fast without drafts, within 1%.
+numbers with drafts are those of 0.1.2, but of 0.1.1 for Qwen4 and Inkling, which have not changed since. The others are from
+0.1.0: 0.1.2 writes as fast without drafts, within 2%, and reads the prompts of dense models 3 to 4% slower.
 
 | | Size | Writing, llama.cpp | Beetle | With drafts, llama.cpp | Beetle | Prompt, llama.cpp | Beetle |
 |---|--:|--:|--:|--:|--:|--:|--:|
 | Qwen4-35B, UD-IQ4_XS | 32.0 GB | 110 | **183** | 138 | **250** | 3,150 | **3,730** |
 | Inkling 2 Mini, UD-Q4_K_XL | 17.6 GB | 89 | **125** | 100 | **152** | 2,620 | **4,290** |
-| Gemma 4 E2B, UD-Q4_K_XL | 3.2 GB | 213 | **256** | 240 | **352** | 23,800 | **28,500** |
-| Gemma 4 E4B, UD-Q4_K_XL | 5.1 GB | 124 | **162** | 209 | **255** | 10,000 | **11,000** |
-| Gemma 4 12B, UD-Q4_K_XL | 7.4 GB | 78 | **87** | 137 | **188** | 2,590 | **2,980** |
-| Gemma 4 26B-A4B, UD-Q4_K_XL | 17.0 GB | 121 | **156** | 169 | **236** | 4,590 | **5,590** |
-| Gemma 4 31B, UD-Q4_K_XL | 18.8 GB | 34.5 | **37.3** | 74 | **93** | 945 | **1,060** |
-| Qwen3.8-27B, UD-Q4_K_XL | 17.4 GB | 41.2 | **42.6** | 77 | **85** | **1,580** | 1,410 |
-| Muse Glimmer 1.5, UD-Q4_K_XL | 15.7 GB | 45.0 | **47.1** | 111 | **124** | **1,600** | 1,570 |
+| Gemma 4 E2B, UD-Q4_K_XL | 3.2 GB | 213 | **256** | 240 | **365** | 23,800 | **28,500** |
+| Gemma 4 E4B, UD-Q4_K_XL | 5.1 GB | 124 | **162** | 209 | **262** | 10,000 | **11,000** |
+| Gemma 4 12B, UD-Q4_K_XL | 7.4 GB | 78 | **87** | 137 | **203** | 2,590 | **2,980** |
+| Gemma 4 26B-A4B, UD-Q4_K_XL | 17.0 GB | 121 | **156** | 169 | **241** | 4,590 | **5,590** |
+| Gemma 4 31B, UD-Q4_K_XL | 18.8 GB | 34.5 | **37.3** | 74 | **99** | 945 | **1,060** |
+| Qwen3.8-27B, UD-Q4_K_XL | 17.4 GB | 41.2 | **42.6** | 77 | **97** | **1,580** | 1,410 |
+| Muse Glimmer 1.5, UD-Q4_K_XL | 15.7 GB | 45.0 | **47.1** | 111 | **115** | **1,600** | 1,570 |
 | LFM2-1.2B, Q4_K_M | 0.7 GB | 626 | **784** | | | **30,600** | 29,500 |
-| LFM3-1.7B, Q8_0 | 1.8 GB | 251 | **328** | 329 | **567** | **20,700** | 19,500 |
+| LFM3-1.7B, Q8_0 | 1.8 GB | 251 | **328** | 329 | **587** | **20,700** | 19,500 |
 | LFM2.5-8B-A1B, UD-Q4_K_XL | 5.4 GB | 349 | **436** | | | 15,900 | **16,700** |
 | LFM2.5-24B-A2B, UD-Q4_K_XL | 14.9 GB | 213 | **274** | | | **9,540** | 9,410 |
 
 Of Qwen4's 32 GB, 11.5 are a table that both programs look up in the file, which stays in RAM as far as there is room.
 
 Beetle writes faster with all of them: without drafts by 3 to 5% with the two large dense models that the card itself
-limits, and by 8 to 66% with the others; with drafts by 10 to 81%. llama.cpp is ahead with the prompts of five models, by 12%
+limits, and by 8 to 66% with the others; with drafts by 4 to 81%. llama.cpp is ahead with the prompts of five models, by 12%
 for Qwen3.8, 6% for LFM3 at Q8_0, and 1 to 4% for the others.
 
-What 0.1.1 changed, both versions one after the other on the same day, with drafts:
+What 0.1.2 changed, both versions one after the other on the same day, with drafts, as the mean of 24 chats:
+
+| | 0.1.1 | 0.1.2 |
+|---|--:|--:|
+| Qwen3.8-27B, GSQ-RCO `IQ3_S-mtp` | 90 | **109** |
+| Qwen3.8-27B, UD-Q4_K_XL | 85 | **97** |
+| Gemma 4 12B | 178 | **188** |
+| Gemma 4 31B | 88 | **93** |
+| LFM3-1.7B, Q8_0 | 552 | **574** |
+| Gemma 4 E4B | 243 | **250** |
+| Gemma 4 E2B | 334 | **342** |
+| Gemma 4 26B-A4B | 228 | 228 |
+| Muse Glimmer 1.5 | 113 | 111 |
+
+These are 24 chats and not eight, because rounding changes some of the texts, and how many drafts fit a text matters more for
+its speed than anything else. In the large table that can move a number by some percent either way.
+
+Weights are now sorted for the tensor cores when they are loaded. Checking six tokens against `IQ3_S`, `IQ3_XXS` or `Q2_K`
+takes a third to half less time than before, and other formats gain too.
+
+What 0.1.1 changed, with eight chats:
 
 | | 0.1.0 | 0.1.1 |
 |---|--:|--:|
@@ -109,22 +129,7 @@ blocks in RAM writes 8 tok/s in both programs, and Beetle reads prompts at 1,215
 
 So for a dense model take a version that fits whole. ISTA-DASLab's GSQ-RCO `IQ3_S-mtp` of the same Qwen3.8-27B (12.1 GB,
 with the head that guesses tokens) needs 14.3 GiB of VRAM with a context of 8,192 tokens. The RTX 3090 writes **109** tok/s
-with it, 48 without drafts, and reads prompts at 1,420 tok/s.
-
-That is faster than with 0.1.1, because weights are now sorted for the tensor cores when they are loaded. Checking six
-tokens against `IQ3_S`, `IQ3_XXS` or `Q2_K` takes a third to half less time, and other formats gain too. Writing with
-drafts, the mean of 24 chats with up to 300 tokens each:
-
-| | 0.1.1 | Now |
-|---|--:|--:|
-| Qwen3.8-27B, GSQ-RCO `IQ3_S-mtp` | 90 | **109** |
-| Qwen3.8-27B, UD-Q4_K_XL | 85 | **97** |
-| Gemma 4 12B, UD-Q4_K_XL | 178 | **188** |
-| LFM3-1.7B, Q8_0 | 552 | **574** |
-
-These are 24 chats and not eight, because rounding changes some of the texts, and how many drafts fit a text matters more
-for its speed than anything else. Without drafts nothing changes by more than 2%. Prompts are read 3 to 4% slower, but 3%
-faster with the GSQ-RCO file.
+with it (0.1.1: 90), 48 without drafts, and reads prompts at 1,420 tok/s.
 
 ## Long contexts
 
