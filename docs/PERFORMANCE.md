@@ -107,6 +107,10 @@ A smaller card also computes more slowly, so take these as the most that it coul
 suffer much more, because all of their weights are needed for every token: the Qwen3.8-27B with 24 of its 64 feed-forward
 blocks in RAM writes 8 tok/s in both programs, and Beetle reads prompts at 1,215 tok/s where llama.cpp reads 658.
 
+So for a dense model take a version that fits whole. ISTA-DASLab's GSQ-RCO `IQ3_S-mtp` of the same Qwen3.8-27B (12.1 GB, with
+the head that guesses tokens) needs 14.3 GiB of VRAM with a context of 8,192 tokens. Held to 14.5 GiB, the RTX 3090 writes
+93 tok/s with it, 49 without drafts, and reads prompts at 1,400 tok/s.
+
 ## Long contexts
 
 Qwen4-35B, UD-IQ4_XS, with the KV cache at 6 bits, which is the default:
