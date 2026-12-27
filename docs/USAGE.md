@@ -123,8 +123,9 @@ Inkling, Muse, Gemma, LFM3-1.7B and LFM3-VL-2B write faster with a second, small
 For Inkling that is a DSpark file (`dspark-*.gguf`) or the folder of a DFlash2, for Muse and LFM a DFlash or DFlash2 file
 (`*dflash*.gguf`), and for Gemma the assistant of its size (`mtp-*.gguf`). `pull` downloads it with the model. One in the
 model's folder or the one above is used without asking;
-`--drafter` names another, and `--draft 0` does without. Mistral 5 Nano has one too (`mtp-*.gguf`), but on a card with
-24 GB its experts need the room more, and it writes faster without.
+`--drafter` names another, and `--draft 0` does without. Mistral 5 Nano has one too (`mtp-*.gguf`), used if enough of its
+experts still fit in VRAM beside it: on a card with 24 GB, `UD-IQ2_XXS` writes about 150 tokens per second with it and 130
+without.
 
 ## LoRA adapters
 

@@ -423,7 +423,8 @@ mean of three chat prompts with 200 tokens each, through the servers, after both
 
 The loss is that of `beetle dev loss` over 4000 tokens of this project's texts and code; lower is better. With the 53 GB
 file packed (45 GB more on the SSD), prompts of 2048 and 8192 tokens go from 630 and 910 to 930 and 1,100 tok/s, and
-writing gets 7 to 10% faster. Drafts do not pay: with 27 GB it writes 60 to 73 tok/s with them.
+writing gets 7 to 10% faster. All of this is of 0.1.0, where drafts did not pay. Since 0.1.1
+the 27 GB file writes about 130 tok/s without them and 150 with them.
 
 - **Logits:** after 6000 tokens of plain text, where the attention picks 2048 of the positions, the most likely token is the
   same 24 times out of 24 with 27 GB, with a KL divergence of 0.0007 on average; llama.cpp differs from itself by 0.0005
